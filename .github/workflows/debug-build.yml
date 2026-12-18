@@ -1,0 +1,58 @@
+# Debug build: the three APKs (normal, LD, PG), signed only with the debug key that tools/build_apk.py makes itself
+# (alias androiddebugkey, password "android"). No secret, no key check, no release, no Linux tool.
+#
+# Run it: Actions -> Debug build -> Run workflow. The APKs are in the run's artifact "machlator-debug-apks".
+# Android installs no unsigned APK, so the debug key stays; it is kept between runs (cache below), so a newer debug
+# build installs over an older one. A build signed with another key (the author's release, or a debug build from another
+# repository) cannot be installed over: uninstall that one first (export the saves before).
+name: Debug build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: debug-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain cache (JDK, Kotlin, Android SDK / NDK)
+        uses: actions/cache@v4
+        with:
+          path: .deps
+          key: apk-toolchain-${{ hashFiles('tools/toolchain.py') }}
+
+      # Without this every run would make a new debug key, and Android refuses an update signed with another key.
+      # Delete this step if that does not matter to you.
+      - name: Debug key (kept between runs)
+        uses: actions/cache@v4
+        with:
+          path: work/debug.keystore
+          key: machlator-debug-keystore-v1
+
+      - name: Build the three APKs (debug)
+        env:
+          MACHLATOR_FULL_SPEED: "1"
+        run: python3 tools/build_apk.py --keep-version --ludashi --pubg --accept-licenses
+
+      - name: Name the APKs
+        run: |
+          version=$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' android-app/src/main/AndroidManifest.xml)
+          mkdir -p out
+          cp work/Machlator.apk "out/Machlator-$version-debug.apk"
+          cp work/Machlator-ludashi.apk "out/Machlator-$version-ludashi-debug.apk"
+          cp work/Machlator-pubg.apk "out/Machlator-$version-pubg-debug.apk"
+          sha256sum out/*.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: machlator-debug-apks
+          path: out/*.apk
+          if-no-files-found: error
