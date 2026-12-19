@@ -104,6 +104,9 @@ struct MlrMTLTexture : objc::ObjcObject {
     // view reported the width, height and mipmapLevelCount of its parent.
     uint32_t view_levels = 0;
     uint32_t view_layers = 0;
+    // Texture size limit (texture_mip_skip): how many of the game's first levels the image does not have. The image's
+    // level 0 is the game's level mip_skip; width / height / mipmap_level_count stay the game's. 0 for nearly everything.
+    uint32_t mip_skip = 0;
     // Color images of a format with an sRGB twin (both members of the pair) are created MUTABLE_FORMAT, listing the two
     // formats, so Metal's sRGB <-> UNORM texture views work; an sRGB image that is shader-writable also gets
     // EXTENDED_USAGE, and storage access then goes through the UNORM view.

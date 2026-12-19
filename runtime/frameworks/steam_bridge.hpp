@@ -27,6 +27,18 @@ bool steam_bridge_enabled();
 // must not be registered, so the game's own libsteam_api.dylib is mapped.
 bool register_steam_bridge(loader::SymbolResolver& resolver, loader::DyldRuntime& dyld);
 
+// The C calls of Valve's client, for the runtime's own use of it (steam_cloud.cpp): the client loaded now if the game
+// has not loaded it yet. False without a client (not Steam mode, or the library did not load).
+struct SteamClientCalls {
+    void* (*create_interface)(const char*, int*);
+    bool (*get_callback)(int32_t, void*);
+    bool (*free_last_callback)(int32_t);
+    bool (*get_call_result)(int32_t, uint64_t, void*, int32_t, int32_t, bool*);
+};
+bool steam_bridge_client(SteamClientCalls& out);
+// The runtime's crash handlers put back where a call into Valve's client replaced them.
+void steam_bridge_restore_signals(const char* where);
+
 // mach_msg on the ipctool port: true when handled (*rc is the result), false for any other port.
 bool steam_bridge_mach_msg(void* msg, int option, uint32_t send_size, uint32_t rcv_size, uint32_t rcv_name, int* rc);
 

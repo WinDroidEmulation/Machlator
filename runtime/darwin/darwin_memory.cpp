@@ -10,7 +10,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
+#include <map>
 #include <mutex>
+#include <string>
+#include <vector>
 
 #include "../core/logger.hpp"
 #include "../vfs/net_vfs.hpp"
@@ -28,6 +32,77 @@ constexpr const char* kTag = "MLR_MEM";
 // Anonymous memory the game maps itself carries this name in /proc/self/smaps ("[anon:mlr_guest]"), so
 // darwin_log_memory_owners() can tell the engine's own pools from the runtime's allocations.
 constexpr char kGuestVmaName[] = "mlr_guest";
+
+// The anonymous memory the game has mapped, by who in the game mapped it (the "Game mappings" line; 2026-12-19, Assassin's
+// Creed Shadows: 1.9 GiB of them at its title screen, 4.2 GiB a minute into loading the world, and nothing said which
+// allocator). The key is three return addresses up the stack: engines map through one wrapper, so one address says little.
+struct MapCaller {
+    uintptr_t pc[3] = {};
+    bool operator<(const MapCaller& o) const { return std::lexicographical_compare(pc, pc + 3, o.pc, o.pc + 3); }
+};
+struct GuestMap {
+    size_t len = 0;
+    MapCaller by;
+};
+std::mutex g_guest_map_mtx;                  // a leaf
+std::map<uintptr_t, GuestMap> g_guest_maps;  // start -> live range
+uint64_t g_guest_mapped = 0, g_guest_unmapped = 0, g_guest_map_calls = 0, g_guest_unmap_calls = 0;  // run
+
+// Up the frame-pointer chain from `fp` (the Apple arm64 ABI keeps frame records); `first` is the innermost address.
+MapCaller map_caller(const void* first, uintptr_t fp) {
+    MapCaller c;
+    c.pc[0] = reinterpret_cast<uintptr_t>(first);
+    int n = 1;
+    const auto own = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+    if (fp <= own || fp - own > (1ULL << 20)) return c;  // not a frame of this stack
+    for (int depth = 0; depth < 8 && n < 3 && fp != 0 && !(fp & 0xF); ++depth) {
+        const auto* rec = reinterpret_cast<const uintptr_t*>(fp);
+        const uintptr_t next = rec[0], lr = rec[1] & 0x0000FFFFFFFFFFFFULL;
+        if (lr != 0 && lr != c.pc[0]) c.pc[n++] = lr;
+        if (next <= fp || next - fp > (1ULL << 20)) break;  // frames go up the stack
+        fp = next;
+    }
+    return c;
+}
+
+// [start, start + len) is no longer (what it was) mapped: g_guest_map_mtx held.
+uint64_t guest_unmap_locked(uintptr_t start, size_t len) {
+    const uintptr_t end = start + len;
+    uint64_t gone = 0;
+    auto it = g_guest_maps.lower_bound(start);
+    if (it != g_guest_maps.begin()) {
+        auto prev = std::prev(it);
+        if (prev->first + prev->second.len > start) it = prev;
+    }
+    while (it != g_guest_maps.end() && it->first < end) {
+        const uintptr_t s = it->first, e = s + it->second.len;
+        const MapCaller by = it->second.by;
+        gone += std::min(e, end) - std::max(s, start);
+        it = g_guest_maps.erase(it);
+        if (s < start) g_guest_maps[s] = GuestMap{start - s, by};
+        if (e > end) it = g_guest_maps.emplace(end, GuestMap{e - end, by}).first;
+    }
+    return gone;
+}
+void note_guest_map(void* p, size_t len, bool anonymous, const MapCaller& by) {
+    const size_t pg = static_cast<size_t>(getpagesize());
+    len = (len + pg - 1) / pg * pg;
+    std::lock_guard lock(g_guest_map_mtx);
+    g_guest_unmapped += guest_unmap_locked(reinterpret_cast<uintptr_t>(p), len);  // mapped over with MAP_FIXED
+    if (!anonymous) return;
+    g_guest_maps[reinterpret_cast<uintptr_t>(p)] = GuestMap{len, by};
+    g_guest_mapped += len;
+    ++g_guest_map_calls;
+}
+void note_guest_unmap(void* p, size_t len) {
+    const size_t pg = static_cast<size_t>(getpagesize());
+    len = (len + pg - 1) / pg * pg;
+    std::lock_guard lock(g_guest_map_mtx);
+    const uint64_t gone = guest_unmap_locked(reinterpret_cast<uintptr_t>(p), len);
+    if (!gone) return;
+    g_guest_unmapped += gone;
+    ++g_guest_unmap_calls;
+}
 
 // madvise() calls of the game by Darwin advice value (0..15): how often and over how many bytes. Shows whether
 // the engine hands memory back at all, and which advice values it really uses.
@@ -331,6 +406,11 @@ extern "C" void* darwin_mmap(void* addr, size_t len, int prot, int flags, int fd
     } else {
         // A name for the memory statistics only; a kernel without anonymous VMA names refuses it and nothing changes.
         if (lflags & MAP_ANONYMOUS) ::prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, p, len, kGuestVmaName);
+        if (lflags & (MAP_ANONYMOUS | MAP_FIXED)) {
+            // This function's own frame record holds the return address already taken: the walk starts at its caller's.
+            const auto* fp = static_cast<const uintptr_t*>(__builtin_frame_address(0));
+            note_guest_map(p, len, (lflags & MAP_ANONYMOUS) != 0, map_caller(__builtin_return_address(0), fp[0]));
+        }
         if (len >= (64ULL << 20)) MLR_LOGI(kTag, "mmap(len=%zu [0x%zx], prot=0x%x) -> %p", len, len, prot, p);
     }
     return p;
@@ -343,10 +423,24 @@ extern "C" int darwin_munmap(void* addr, size_t len) {
         return -1;
     }
     int r = ::munmap(addr, len);
-    if (r < 0) sync_darwin_errno_from_host();
-    else jit_region_remove(reinterpret_cast<uintptr_t>(addr), len);
+    if (r < 0) {
+        sync_darwin_errno_from_host();
+    } else {
+        jit_region_remove(reinterpret_cast<uintptr_t>(addr), len);
+        note_guest_unmap(addr, len);
+    }
     return r;
 }
+
+// Memory the game got or gave back through Mach calls (mach_vm_allocate, mach_vm_deallocate): counted and named as its
+// own mappings, like mmap's.
+extern "C" void darwin_note_vm_allocate(void* p, size_t len, const void* caller) {
+    ::prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, p, len, kGuestVmaName);
+    MapCaller by;
+    by.pc[0] = reinterpret_cast<uintptr_t>(caller);
+    note_guest_map(p, len, true, by);
+}
+extern "C" void darwin_note_vm_deallocate(void* p, size_t len) { note_guest_unmap(p, len); }
 
 extern "C" int darwin_mprotect(void* addr, size_t len, int prot) {
     if (in_art_low_range(addr, len)) {
@@ -448,10 +542,55 @@ extern "C" int darwin_madvise(void* addr, size_t len, int advice) {
     return r;
 }
 
+// "Game mappings" line: what the game has mapped anonymously by who mapped it (address space, reservations included; how
+// much of it is in use is in "Memory by owner").
+static void log_guest_maps() {
+    struct Sum {
+        MapCaller by;
+        uint64_t bytes = 0, n = 0, largest = 0;
+    };
+    std::map<MapCaller, Sum> sums;
+    uint64_t live = 0, n = 0, mapped, unmapped, map_calls, unmap_calls;
+    {
+        std::lock_guard lock(g_guest_map_mtx);
+        for (const auto& [start, m] : g_guest_maps) {
+            Sum& s = sums[m.by];
+            s.by = m.by;
+            s.bytes += m.len;
+            ++s.n;
+            s.largest = std::max<uint64_t>(s.largest, m.len);
+            live += m.len;
+            ++n;
+        }
+        mapped = g_guest_mapped;
+        unmapped = g_guest_unmapped;
+        map_calls = g_guest_map_calls;
+        unmap_calls = g_guest_unmap_calls;
+    }
+    if (!n) return;
+    std::vector<Sum> top;
+    for (const auto& [by, s] : sums) top.push_back(s);
+    std::sort(top.begin(), top.end(), [](const Sum& a, const Sum& b) { return a.bytes > b.bytes; });
+    std::string line;
+    char b[160];
+    for (size_t i = 0; i < top.size() && i < 10; ++i) {
+        std::snprintf(b, sizeof(b), " | %.1f MiB in %llu (largest %.1f) from %#llx<%#llx<%#llx", top[i].bytes / 1048576.0,
+                      static_cast<unsigned long long>(top[i].n), top[i].largest / 1048576.0,
+                      static_cast<unsigned long long>(top[i].by.pc[0]), static_cast<unsigned long long>(top[i].by.pc[1]),
+                      static_cast<unsigned long long>(top[i].by.pc[2]));
+        line += b;
+    }
+    MLR_LOGI(kTag, "Game mappings: %llu live, %.1f MiB of address space (run: %.1f MiB mapped in %llu calls, %.1f MiB "
+             "unmapped in %llu), %zu callers, the largest%s", static_cast<unsigned long long>(n), live / 1048576.0,
+             mapped / 1048576.0, static_cast<unsigned long long>(map_calls), unmapped / 1048576.0,
+             static_cast<unsigned long long>(unmap_calls), top.size(), line.c_str());
+}
+
 // One line with the process's memory by owner: resident and swapped megabytes of every kind of mapping in
 // /proc/self/smaps. Reading that file takes tens of milliseconds in a process this size, so the caller runs this on
 // a thread of its own, about once a minute.
 extern "C" void darwin_log_memory_owners() {
+    log_guest_maps();
     FILE* f = std::fopen("/proc/self/smaps", "re");
     if (!f) {
         MLR_LOGW(kTag, "Memory by owner: /proc/self/smaps is not readable (errno %d)", errno);
@@ -460,7 +599,7 @@ extern "C" void darwin_log_memory_owners() {
     enum Owner { kGuest, kHeap, kGpu, kGameFiles, kOtherAnon, kOtherFiles, kOwners };
     // LazyFree: pages given back with MADV_FREE (Darwin FREE / FREE_REUSABLE) that the kernel has not reclaimed yet.
     // They still count in Rss but are free memory; the resident figures below leave them out.
-    unsigned long long rss[kOwners] = {}, swap[kOwners] = {}, lazy[kOwners] = {};
+    unsigned long long rss[kOwners] = {}, swap[kOwners] = {}, lazy[kOwners] = {}, huge = 0;
     Owner cur = kOtherAnon;
     char line[768];
     while (std::fgets(line, sizeof(line), f)) {
@@ -481,6 +620,7 @@ extern "C" void darwin_log_memory_owners() {
         if (std::sscanf(line, "Rss: %llu kB", &kb) == 1) rss[cur] += kb;
         else if (std::sscanf(line, "Swap: %llu kB", &kb) == 1) swap[cur] += kb;
         else if (std::sscanf(line, "LazyFree: %llu kB", &kb) == 1) lazy[cur] += kb;
+        else if (cur == kGuest && std::sscanf(line, "AnonHugePages: %llu kB", &kb) == 1) huge += kb;
     }
     std::fclose(f);
     unsigned long long lazy_other = 0;
@@ -497,11 +637,13 @@ extern "C" void darwin_log_memory_owners() {
                                                   used ? ", " : "", i, static_cast<unsigned long long>(n),
                                                   static_cast<unsigned long long>(g_madv_bytes[i].load(std::memory_order_relaxed) >> 20)));
     }
-    MLR_LOGI(kTag, "Memory by owner, resident + swapped MiB: game's own mappings %llu + %llu | malloc heap %llu + %llu | "
+    MLR_LOGI(kTag, "Memory by owner, resident + swapped MiB: game's own mappings %llu + %llu (%llu in 2 MiB pages) | "
+             "malloc heap %llu + %llu | "
              "GPU memory mapped %llu + %llu | game files %llu | other anonymous %llu + %llu | other files %llu | "
              "lazily freed (MADV_FREE, not counted above): game %llu, rest %llu | "
              "madvise from the game (Darwin advice numbers): %s",
-             rss[kGuest] >> 10, swap[kGuest] >> 10, rss[kHeap] >> 10, swap[kHeap] >> 10, rss[kGpu] >> 10, swap[kGpu] >> 10,
+             rss[kGuest] >> 10, swap[kGuest] >> 10, huge >> 10, rss[kHeap] >> 10, swap[kHeap] >> 10, rss[kGpu] >> 10,
+             swap[kGpu] >> 10,
              rss[kGameFiles] >> 10, rss[kOtherAnon] >> 10, swap[kOtherAnon] >> 10, rss[kOtherFiles] >> 10,
              lazy[kGuest] >> 10, lazy_other >> 10, madv[0] ? madv : "none so far");
 }
@@ -521,6 +663,29 @@ extern "C" void darwin_memset_pattern16(void* b, const void* pattern16, size_t l
 
 extern "C" void darwin_bzero(void* s, size_t n) {
     std::memset(s, 0, n);
+}
+
+// sbrk as macOS emulates it: a 4 MiB region reserved on the first call, handed out in order and never returned. A zero
+// or negative increment answers the current break; one past the region fails with ENOMEM, and an allocator built on it
+// (dlmalloc's MORECORE) then falls back to mmap.
+extern "C" void* darwin_sbrk(int incr) {
+    constexpr size_t kSize = 4u << 20;
+    static std::mutex s_mtx;
+    static char* s_base = nullptr;
+    static size_t s_used = 0;
+    std::lock_guard lock(s_mtx);
+    if (!s_base) {
+        void* p = ::mmap(nullptr, kSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p != MAP_FAILED) s_base = static_cast<char*>(p);
+    }
+    if (!s_base || (incr > 0 && static_cast<size_t>(incr) > kSize - s_used)) {
+        errno = ENOMEM;
+        sync_darwin_errno_from_host();
+        return reinterpret_cast<void*>(-1);
+    }
+    char* old = s_base + s_used;
+    if (incr > 0) s_used += static_cast<size_t>(incr);
+    return old;
 }
 
 }  // namespace machlator::darwin

@@ -47,6 +47,7 @@
 #include "../core/thread_annotations.hpp"
 #include "../darwin/darwin_abi.hpp"
 #include "../darwin/darwin_libsystem_ext.hpp"
+#include "../darwin/shell_open.hpp"
 #include "../darwin/thread_policy.hpp"
 #include "../objc/objc_runtime.hpp"
 #include "../vfs/net_vfs.hpp"
@@ -68,6 +69,11 @@ extern "C" void* darwin_dispatch_get_global_queue(long identifier, unsigned long
 extern "C" void darwin_dispatch_async_f(void* queue, void* context, void (*fn)(void*));
 
 namespace machlator::frameworks {
+// A window's content view was set: windows shown at the screen's size are told so on the next run loop tick
+// (frameworks_controls.inl).
+void note_shown_resize();
+std::vector<void*> ui_take_shown_resizes();
+bool ui_window_asked_size(const void* w, double* width, double* height);
 namespace {
 
 constexpr const char* kTag = "MLR_FW";
@@ -1076,6 +1082,32 @@ std::atomic<bool> g_window_occluded{false};
 // The window the player saw was closed (-[NSWindow close]) at g_window_closed_ms; a window made or shown since clears it.
 std::atomic<int64_t> g_window_closed_ms{0};
 
+// A window AppKit shows holds a reference of its own while it is on screen: a game that releases its last reference right
+// after -makeKeyAndOrderFront: / -orderFront: still finds its window through [NSApp mainWindow], as on a Mac. The Forge's
+// openWindow in No Man's Sky 4.70 releases its window at once; without this the runtime freed it, its memory was reused
+// and the next message to it found no class (mac-experiment/recon/02-fault-2026-12-17.md). -close and a window made
+// invisible drop the reference again.
+std::mutex g_shown_windows_mtx;
+std::unordered_set<void*> g_shown_windows;
+
+void window_hold_reference(void* w) {
+    if (!w) return;
+    {
+        std::lock_guard lock(g_shown_windows_mtx);
+        if (!g_shown_windows.insert(w).second) return;
+    }
+    objc::retain_object(static_cast<objc::ObjcObject*>(w));
+}
+
+void window_drop_reference(void* w) {
+    if (!w) return;
+    {
+        std::lock_guard lock(g_shown_windows_mtx);
+        if (g_shown_windows.erase(w) == 0) return;
+    }
+    objc::release_object(static_cast<objc::ObjcObject*>(w));
+}
+
 // The window key events belong to (-[NSEvent window]): the key window, else the one about to become key, else the
 // main window, else `fallback` (the last window created).
 void* event_window(void* fallback) {
@@ -1102,7 +1134,14 @@ void send_window_event(void* w, const char* delegate_sel, const char* note_name)
 // tells an app whose display mode or window size changed.
 std::atomic<uint64_t> g_display_resize_pending{0};
 
+std::atomic<bool> g_shown_resize_pending{false};
+
 void deliver_pending_window_events() {
+    // As AppKit tells a window the system resized: SDL takes its window's size (and its GL drawable's) from it, and
+    // Into the Breach drew in the 1280x720 corner it had asked for.
+    if (g_shown_resize_pending.exchange(false, std::memory_order_acq_rel)) {
+        for (void* w : ui_take_shown_resizes()) send_window_event(w, "windowDidResize:", "NSWindowDidResizeNotification");
+    }
     if (const uint64_t rs = g_display_resize_pending.exchange(0, std::memory_order_acq_rel)) {
         const uint32_t nw = static_cast<uint32_t>(rs >> 32), nh = static_cast<uint32_t>(rs);
         const uint32_t ow = g_display.width, oh = g_display.height;
@@ -1323,8 +1362,14 @@ bool cf_dict_get_value_if_present(void* dict_raw, const void* key, const void** 
     return true;
 }
 
+// CFRelease of an Objective-C object sends it -release on macOS (toll-free bridging), so an NSAutoreleasePool released
+// this way is drained. Until 0.4.73 the pool object was just freed: its pool stayed open on the thread and everything
+// autoreleased in it waited for good. Found with Assassin's Creed Shadows, whose Metal backend closes its pools with
+// CFRelease(pool) (scope helper at game vm 0x10002f9f8): 0.4.72 log 16:39, ~170 objects a frame (render pass
+// descriptors, render / compute encoders, command buffers) never released, 5.7 million live objects and 7.5 GB swapped
+// after 5 minutes, then the low memory killer.
 void cf_release(void* obj) {
-    objc::release_object(static_cast<objc::ObjcObject*>(obj));
+    objc::release_as_objc_release(static_cast<objc::ObjcObject*>(obj));
 }
 
 // --- NSString / NSData / NSArray / NSProcessInfo / NSApplication / NSScreen / NSWindow ObjC IMPs ---
@@ -1692,6 +1737,41 @@ void* nspi_processInfo(objc::ObjcClass*, objc::SEL) {
     if (!g_process_info) g_process_info = objc::alloc_object(g_cls_nsprocessinfo, sizeof(objc::ObjcObject));
     return g_process_info;
 }
+
+// +[NSHost currentHost] and its -name / -addresses / -address: the device's own host, as a Mac answers it. The class did
+// not exist at all until 2026-12-17 (the loader logged "UNRESOLVED ObjC class ... NSHost: placeholder NSObject subclass"
+// and every message came back nil), and No Man's Sky 4.70 asks for it while it builds its device/telemetry identity:
+// a nil host left the host and address strings empty in the data it sends to the Hello Games / PlayFab services. The
+// name is the one `kern.hostname` and SCDynamicStoreCopyComputerName answer ("Machlator"); the address is loopback,
+// which is what a single-homed Mac reports for itself when no interface address is wanted.
+void* nshost_currentHost(objc::ObjcClass* cls, objc::SEL) {
+    static objc::ObjcObject* s_host = nullptr;
+    if (!s_host) {
+        s_host = objc::alloc_object(cls ? cls : objc::lookup_class("NSHost"), sizeof(objc::ObjcObject));
+    }
+    return s_host;
+}
+void* nshost_cls_hostWithName(objc::ObjcClass* cls, objc::SEL, void* name) {
+    // Metal/Foundation answer a host for any name (a lookup may fail later): ours is always the local one.
+    if (!name) return nullptr;
+    return nshost_currentHost(cls, nullptr);
+}
+void* nshost_name(objc::ObjcObject*, objc::SEL) { return make_nsstring("machlator"); }
+void* nshost_localizedName(objc::ObjcObject*, objc::SEL) { return make_nsstring("Machlator"); }
+void* nshost_address(objc::ObjcObject*, objc::SEL) { return make_nsstring("127.0.0.1"); }
+void* nshost_addresses(objc::ObjcObject*, objc::SEL) {
+    auto* arr = static_cast<CFArrayObj*>(objc::alloc_object(g_cls_nsarray, sizeof(CFArrayObj)));
+    new (&arr->items) std::vector<void*>();
+    objc::set_object_dtor(arr, &cf_array_obj_dtor);
+    arr->items.push_back(make_nsstring("127.0.0.1"));
+    arr->items.push_back(make_nsstring("::1"));
+    // An NSArray holds a reference to each element (make_owning_array retains them): releasing the strings in this
+    // array's dtor without that reference freed them under the game, and the autorelease pool drain after a main-queue
+    // block then crashed in rt_objc_release (No Man's Sky, reaching the planet: the device identity asks for -addresses).
+    return make_owning_array(arr);
+}
+bool nshost_isEqualToHost(objc::ObjcObject*, objc::SEL, void* other) { return other != nullptr; }
+void* nshost_description(objc::ObjcObject*, objc::SEL) { return make_nsstring("<NSHost: machlator (127.0.0.1)>"); }
 extern "C" uint64_t darwin_reported_memory_override();  // darwin_sysctl_env.cpp: 0 = no override
 
 uint64_t nspi_physicalMemory(objc::ObjcObject*, objc::SEL) {
@@ -2137,6 +2217,14 @@ NSRect nsscreen_frame(objc::ObjcObject*, objc::SEL) {
     }
     return {0.0, 0.0, static_cast<double>(g_display.width), static_cast<double>(g_display.height)};
 }
+
+#ifndef __ANDROID__  // Android: -frame is the screen's (register_framework_shims)
+NSRect nswindow_frame(objc::ObjcObject* w, objc::SEL) {
+    double width = 0.0, height = 0.0;
+    if (ui_window_asked_size(w, &width, &height)) return NSRect{0.0, 0.0, width, height};
+    return nsscreen_frame(nullptr, nullptr);
+}
+#endif
 double nsscreen_backingScaleFactor(objc::ObjcObject*, objc::SEL) {
     return g_display.scale_factor;
 }
@@ -2338,6 +2426,34 @@ void darwin_nslog(void* fmt, ...) {
 
 void* foundation_temp_dir() { return make_nsstring(g_docs_dir + "/tmp/"); }
 
+// --- The GameController category constants -------------------------------------------------------------------------
+// On a Mac -[GCController productCategory] answers the GameController framework's own constant object, and a game may
+// compare it by pointer (`cat == GCProductCategoryXboxOne`), not only by string. register_framework_shims binds
+// _GCProductCategory* to a slot holding one object; these keep that same object so every -productCategory can hand it
+// back. No Man's Sky's controller UI drew its "missing glyph" placeholder for every button label because the category
+// it compared against the framework's constant did not match.
+struct GcCategoryConstant {
+    const char* text;
+    void* obj;
+};
+GcCategoryConstant g_gc_category_constants[8];
+std::atomic<int> g_gc_category_count{0};
+// The object the constant for `text` resolves to (nullptr until register_framework_shims has run).
+void* gc_category_constant(const char* text) {
+    const int n = g_gc_category_count.load(std::memory_order_acquire);
+    for (int i = 0; i < n; ++i) {
+        if (std::strcmp(g_gc_category_constants[i].text, text) == 0) return g_gc_category_constants[i].obj;
+    }
+    return nullptr;
+}
+void note_gc_category_constant(const char* text, void* obj) {
+    const int i = g_gc_category_count.load(std::memory_order_relaxed);
+    if (i >= 8 || !obj) return;
+    g_gc_category_constants[i].text = text;
+    g_gc_category_constants[i].obj = obj;
+    g_gc_category_count.store(i + 1, std::memory_order_release);
+}
+
 // --- GameController.framework: one virtual controller fed by the Android on-screen pad ---
 // CP2077 never polls -value. -[GameApplicationDelegate setupController:] (0x100030c5c) installs
 // -setValueChangedHandler: blocks on every extendedGamepad element (buttons/dpad/triggers/sticks) and
@@ -2366,6 +2482,7 @@ struct GCElementObj : objc::ObjcObject {
 struct GCGamepadObj : objc::ObjcObject {
     GCElementObj* buttons[kSlotPadBase];  // indexed by GcSlot (A..RT)
     GCElementObj* pads[3];                // dpad, leftThumbstick, rightThumbstick
+    void* profile[4];                     // -elements, -buttons, -axes, -dpads by GCInput name
     void* value_handler;
     void* controller;
     bool is_snap;              // a -capture snapshot: elements read `snap`, not the live values
@@ -2922,6 +3039,34 @@ void register_virtual_game_controller() {
         for (int k = 4; k < 6; ++k) pad->parts[k] = new_elem(cls_axis, kGcAxis, base + k, kPartNames[p][k], gp);
         gp->pads[p] = pad;
     }
+    // -physicalInputProfile's dictionaries, by the names GameController gives (its GCInput constants and, for the
+    // parts of a direction pad, "<pad> Up" ... "<pad> Y Axis"). SDL has looked up the DualShock touchpad in them since
+    // 2.0.14, and 2.30 and later list a pad's axes and d-pads from them (Hades II's SDL 2.32).
+    static const char* kInputNames[kSlotPadBase] = {
+        "Button A", "Button B", "Button X", "Button Y", "Left Shoulder", "Right Shoulder", "Left Thumbstick Button",
+        "Right Thumbstick Button", "Button Menu", "Button Options", "Button Home", "Left Trigger", "Right Trigger"};
+    static const char* kPadInputNames[3] = {"Direction Pad", "Left Thumbstick", "Right Thumbstick"};
+    static const char* kPartInputNames[6] = {" Up", " Down", " Left", " Right", " X Axis", " Y Axis"};
+    enum { kElements, kButtons, kAxes, kDpads };
+    std::vector<const void*> keys[4], vals[4];
+    auto add = [&](std::initializer_list<int> dicts, const std::string& name, GCElementObj* e) {
+        for (int d : dicts) {
+            keys[d].push_back(framework_string_constant(name.c_str()));
+            vals[d].push_back(e);
+        }
+    };
+    for (int s = 0; s < kSlotPadBase; ++s) add({kElements, kButtons}, kInputNames[s], gp->buttons[s]);
+    for (int p = 0; p < 3; ++p) {
+        add({kElements, kDpads}, kPadInputNames[p], gp->pads[p]);
+        for (int k = 0; k < 6; ++k) {
+            add({kElements, k < 4 ? kButtons : kAxes}, std::string(kPadInputNames[p]) + kPartInputNames[k],
+                gp->pads[p]->parts[k]);
+        }
+    }
+    for (int d = 0; d < 4; ++d) {
+        gp->profile[d] = cf_dict_create(nullptr, keys[d].data(), vals[d].data(), static_cast<long>(keys[d].size()),
+                                        nullptr, nullptr);
+    }
     auto* ctrl = static_cast<GCControllerObj*>(objc::alloc_object(cls_ctrl, sizeof(GCControllerObj)));
     ctrl->gamepad = gp;
     ctrl->player_index = -1;  // GCControllerPlayerIndexUnset
@@ -3028,6 +3173,18 @@ void register_virtual_game_controller() {
     objc::register_method(cls_gp, "lastEventTimestamp", reinterpret_cast<IMP>(+[](GCGamepadObj*, objc::SEL) -> double {
         return gc_last_event(kGcDevPad);
     }));
+    static const char* kProfileSels[4] = {"elements", "buttons", "axes", "dpads"};
+    static const IMP kProfileImps[4] = {
+        reinterpret_cast<IMP>(+[](GCGamepadObj* g, objc::SEL) -> void* { return g ? g->profile[0] : nullptr; }),
+        reinterpret_cast<IMP>(+[](GCGamepadObj* g, objc::SEL) -> void* { return g ? g->profile[1] : nullptr; }),
+        reinterpret_cast<IMP>(+[](GCGamepadObj* g, objc::SEL) -> void* { return g ? g->profile[2] : nullptr; }),
+        reinterpret_cast<IMP>(+[](GCGamepadObj* g, objc::SEL) -> void* { return g ? g->profile[3] : nullptr; }),
+    };
+    for (int d = 0; d < 4; ++d) objc::register_method(cls_gp, kProfileSels[d], kProfileImps[d]);
+    objc::register_method(cls_gp, "objectForKeyedSubscript:", reinterpret_cast<IMP>(+[](GCGamepadObj* g, objc::SEL, void* key) -> void* {
+        const void* e = nullptr;
+        return g && cf_dict_get_value_if_present(g->profile[0], key, &e) ? const_cast<void*>(e) : nullptr;
+    }));
     objc::register_method(cls_gp, "hasRemappedElements", reinterpret_cast<IMP>(+[](GCGamepadObj*, objc::SEL) -> bool { return false; }));
     // GCXboxGamepad: the Elite paddles and the Series share button are nil on an Xbox One controller.
     for (const char* nil_sel : {"paddleButton1", "paddleButton2", "paddleButton3", "paddleButton4", "buttonShare"}) {
@@ -3081,8 +3238,9 @@ void register_virtual_game_controller() {
             return s_name;
         }));
         objc::register_method(cls_mouse, "productCategory", reinterpret_cast<IMP>(+[](GCMouseObj*, objc::SEL) -> void* {
-            static void* s_cat = make_nsstring("Mouse");  // == GCProductCategoryMouse
-            return s_cat;
+            static void* const s_fallback = make_nsstring("Mouse");
+            void* cat = gc_category_constant("Mouse");
+            return cat ? cat : s_fallback;  // the framework constant (== GCProductCategoryMouse)
         }));
         objc::register_method(cls_mouse, "handlerQueue", reinterpret_cast<IMP>(+[](GCMouseObj* m, objc::SEL) -> void* { return m ? m->handler_queue : nullptr; }));
         objc::register_method(cls_mouse, "setHandlerQueue:", reinterpret_cast<IMP>(+[](GCMouseObj* m, objc::SEL, void* q) {
@@ -3139,8 +3297,9 @@ void register_virtual_game_controller() {
             return s_name;
         }));
         objc::register_method(cls_kb, "productCategory", reinterpret_cast<IMP>(+[](GCKeyboardObj*, objc::SEL) -> void* {
-            static void* s_cat = make_nsstring("Keyboard");  // == GCProductCategoryKeyboard
-            return s_cat;
+            static void* const s_fallback = make_nsstring("Keyboard");
+            void* cat = gc_category_constant("Keyboard");
+            return cat ? cat : s_fallback;  // the framework constant (== GCProductCategoryKeyboard)
         }));
         objc::register_method(cls_kb, "handlerQueue", reinterpret_cast<IMP>(+[](GCKeyboardObj* k, objc::SEL) -> void* { return k ? k->handler_queue : nullptr; }));
         objc::register_method(cls_kb, "setHandlerQueue:", reinterpret_cast<IMP>(+[](GCKeyboardObj* k, objc::SEL, void* q) {
@@ -3222,8 +3381,16 @@ void register_virtual_game_controller() {
     }));
     objc::register_method(cls_ctrl, "microGamepad", reinterpret_cast<IMP>(+[](GCControllerObj*, objc::SEL) -> void* { return nullptr; }));
     objc::register_method(cls_ctrl, "productCategory", reinterpret_cast<IMP>(+[](GCControllerObj*, objc::SEL) -> void* {
-        static void* s_cat = make_nsstring("Xbox One");  // == GCProductCategoryXboxOne
-        return s_cat;
+        // The framework's own constant object, not a fresh string: a game may compare the category by pointer
+        // (gc_category_constant; register_framework_shims binds _GCProductCategoryXboxOne to it). A string is answered
+        // only if this is asked before those shims have run.
+        static void* const s_fallback = make_nsstring("Xbox One");
+        void* cat = gc_category_constant("Xbox One");
+        if (log_first_time("mlr-gc-controller-category")) {
+            MLR_LOGI(kTag, "GCController -productCategory: \"Xbox One\" (%s the framework constant %p)",
+                     cat ? "is" : "is NOT", cat);
+        }
+        return cat ? cat : s_fallback;
     }));
     objc::register_method(cls_ctrl, "vendorName", reinterpret_cast<IMP>(+[](GCControllerObj*, objc::SEL) -> void* {
         static void* s_name = make_nsstring("Machlator Virtual Controller");
@@ -3274,6 +3441,9 @@ void register_virtual_game_controller() {
         if (c) c->handler_queue = q;
         if (q) MLR_LOGW(kTag, "GameController: custom handlerQueue %p ignored, handlers run on the main run loop", q);
     }));
+    // macOS 10.9's way to hear of the pause button; the menu button reports it here like any other.
+    objc::register_method(cls_ctrl, "setControllerPausedHandler:", reinterpret_cast<IMP>(+[](GCControllerObj*, objc::SEL, void*) {}));
+    objc::register_method(cls_ctrl, "controllerPausedHandler", reinterpret_cast<IMP>(+[](GCControllerObj*, objc::SEL) -> void* { return nullptr; }));
     for (const char* nil_sel : {"haptics", "light", "motion", "battery"}) {
         objc::register_method(cls_ctrl, nil_sel, reinterpret_cast<IMP>(+[](GCControllerObj*, objc::SEL) -> void* { return nullptr; }));
     }
@@ -3826,6 +3996,7 @@ void set_app_identity(const std::string& bundle_id, const std::string& executabl
     g_executable_name = executable_name;
 }
 const std::string& app_executable_name() { return g_executable_name; }
+const std::string& app_bundle_id() { return g_bundle_id; }
 const std::string& app_bundle_dir() { return g_bundle_dir; }
 void set_run_loop_max_ms(uint64_t max_ms) { g_run_loop_max_ms.store(max_ms, std::memory_order_relaxed); }
 void request_app_quit() {
@@ -3871,6 +4042,13 @@ objc::ObjcObject* make_char_set(objc::ObjcClass* cls, bool alnum, const char* ex
 #include "frameworks_foundation_more.inl"
 #include "frameworks_controls.inl"
 
+void note_shown_resize() {
+#ifndef __ANDROID__
+    g_shown_resize_pending.store(true, std::memory_order_release);
+    wake_main_run_loop();
+#endif
+}
+
 void register_framework_shims(loader::SymbolResolver& resolver) {
     objc::ObjcClass* nsobj = objc::lookup_class("NSObject");
 
@@ -3882,6 +4060,9 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     objc::register_method(g_cls_nsstring, "initWithUTF8String:", reinterpret_cast<objc::IMP>(&nsstr_initWithUTF8String));
     objc::register_method(g_cls_nsstring, "initWithCString:encoding:", reinterpret_cast<objc::IMP>(&nsstr_initWithCStringEncoding));
     objc::register_method(g_cls_nsstring, "UTF8String", reinterpret_cast<objc::IMP>(&nsstr_UTF8String));
+    // -cString (deprecated in 10.4, still asked for): The Forge's crash handler calls it on every string it reports,
+    // and an unimplemented one answers nil into the middle of that report (No Man's Sky 4.70, recon/03-boot-log.md).
+    objc::register_method(g_cls_nsstring, "cString", reinterpret_cast<objc::IMP>(&nsstr_UTF8String));
     objc::register_method(g_cls_nsstring, "fileSystemRepresentation", reinterpret_cast<objc::IMP>(&nsstr_UTF8String));
     objc::register_method(g_cls_nsstring, "cStringUsingEncoding:", reinterpret_cast<objc::IMP>(&nsstr_UTF8String));
     objc::register_method(g_cls_nsstring, "getFileSystemRepresentation:maxLength:", reinterpret_cast<objc::IMP>(&nsstr_getFileSystemRepresentation));
@@ -4032,6 +4213,48 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     }));
     objc::register_method(g_cls_nsdict, "objectForKey:", reinterpret_cast<objc::IMP>(&nsdict_objectForKey));
     objc::register_method(g_cls_nsdict, "objectForKeyedSubscript:", reinterpret_cast<objc::IMP>(&nsdict_objectForKey));
+    // +[NSDictionary dictionaryWithContentsOfFile:]: the file's top-level <key>/<string> pairs, XML or binary (the
+    // reader Info.plist uses). No game asked for one until No Man's Sky 4.70, and it crashed there: PlayFab Party reads
+    // /System/Library/CoreServices/SystemVersion.plist for "ProductVersion" and builds a std::string from
+    // [[dictionary objectForKey:@"ProductVersion"] UTF8String] with no nil check, so an unimplemented selector (nil
+    // dictionary -> nil string -> a null c_str) was a strlen(NULL) in Party's event tracer ~16 s into the game
+    // (mac-experiment/recon/03-boot-log.md, standalone: the framework was linked, so the offline-Party dlsym stub could
+    // not answer it). Every Mac has that file and the runtime has no /System, so the standard contents - the version
+    // the rest of the runtime reports (kern.osproductversion "15.5", kern.osversion "24F74",
+    // -[NSProcessInfo operatingSystemVersion]) - are answered for it when the disk has no copy.
+    static constexpr char kSystemVersionPlist[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\">\n<dict>\n"
+        "  <key>ProductBuildVersion</key><string>24F74</string>\n"
+        "  <key>ProductCopyright</key><string>1983-2025 Apple Inc.</string>\n"
+        "  <key>ProductName</key><string>macOS</string>\n"
+        "  <key>ProductUserVisibleVersion</key><string>15.5</string>\n"
+        "  <key>ProductVersion</key><string>15.5</string>\n"
+        "</dict>\n</plist>\n";
+    objc::register_class_method(g_cls_nsdict, "dictionaryWithContentsOfFile:",
+        reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* cls, objc::SEL, void* path) -> void* {
+            if (!path) return nullptr;
+            const std::string t = cf_string_utf8(path);
+            if (t.empty()) return nullptr;
+            const bool standard = t == "/System/Library/CoreServices/SystemVersion.plist";
+            bool synthetic = false;
+            std::string bytes = read_file_bytes(darwin::remap_darwin_path(t.c_str()));
+            if (bytes.empty() && standard) {
+                bytes = kSystemVersionPlist;
+                synthetic = true;
+            }
+            if (bytes.empty()) {
+                MLR_LOGW(kTag, "+[NSDictionary dictionaryWithContentsOfFile:'%s']: not readable, nil", t.c_str());
+                return nullptr;
+            }
+            auto* d = static_cast<CFDictObj*>(nsdict_cls_dict(cls, nullptr));
+            for (const auto& [k, v] : plist_top_strings(bytes)) d->kv[k] = make_nsstring(v);
+            MLR_LOGI(kTag, "+[NSDictionary dictionaryWithContentsOfFile:'%s']: %zu string key(s)%s", t.c_str(),
+                     d->kv.size(),
+                     synthetic ? " (the standard macOS SystemVersion.plist; the runtime has no /System)" : "");
+            return d;
+        }));
     // @{...} of constants (-fobjc-constant-literals): {isa, options, count, keys, objects}. Rewritten in place to the
     // dictionary every function here reads; like a constant array, it is never changed or freed.
     resolver.register_host_symbol("_OBJC_CLASS_$_NSConstantDictionary",
@@ -4131,6 +4354,18 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     objc::register_method(g_cls_nsprocessinfo, "operatingSystemVersion", reinterpret_cast<objc::IMP>(&nspi_operatingSystemVersion));
     objc::register_method(g_cls_nsprocessinfo, "operatingSystemVersionString", reinterpret_cast<objc::IMP>(&nspi_operatingSystemVersionString));
 
+    // NSHost (see nshost_currentHost): the class No Man's Sky asks for while it builds its device identity.
+    objc::ObjcClass* g_cls_nshost = objc::register_class("NSHost", nsobj);
+    objc::register_class_method(g_cls_nshost, "currentHost", reinterpret_cast<objc::IMP>(&nshost_currentHost));
+    objc::register_class_method(g_cls_nshost, "hostWithName:", reinterpret_cast<objc::IMP>(&nshost_cls_hostWithName));
+    objc::register_class_method(g_cls_nshost, "hostWithAddress:", reinterpret_cast<objc::IMP>(&nshost_cls_hostWithName));
+    objc::register_method(g_cls_nshost, "name", reinterpret_cast<objc::IMP>(&nshost_name));
+    objc::register_method(g_cls_nshost, "localizedName", reinterpret_cast<objc::IMP>(&nshost_localizedName));
+    objc::register_method(g_cls_nshost, "address", reinterpret_cast<objc::IMP>(&nshost_address));
+    objc::register_method(g_cls_nshost, "addresses", reinterpret_cast<objc::IMP>(&nshost_addresses));
+    objc::register_method(g_cls_nshost, "isEqualToHost:", reinterpret_cast<objc::IMP>(&nshost_isEqualToHost));
+    objc::register_method(g_cls_nshost, "description", reinterpret_cast<objc::IMP>(&nshost_description));
+
     g_cls_nsfilemanager = objc::register_class("NSFileManager", nsobj);
     objc::register_class_method(g_cls_nsfilemanager, "defaultManager", reinterpret_cast<objc::IMP>(&nsfm_defaultManager));
 
@@ -4227,6 +4462,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             uint64_t style_mask = 0;
             uint64_t collection_behavior = 0;
             bool visible = true;
+            bool opaque = true;  // AppKit's default
         };
         struct ViewState {
             void* layer = nullptr;
@@ -4300,8 +4536,16 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         std::lock_guard lock(AppKitState::mtx());
         return AppKitState::windows()[w].content_view;
     }));
+#ifdef __ANDROID__
+    // On Android a window keeps answering the screen's size, and no windowDidResize: follows (note_shown_resize):
+    // every game there runs at the launcher's resolution, and its Unreal, Unity and Civ VI windows asked for a saved
+    // size are not told a resize they never had.
     objc::register_method(g_cls_nswindow, "frame", reinterpret_cast<objc::IMP>(&nsscreen_frame));
     objc::register_method(g_cls_nswindow, "contentLayoutRect", reinterpret_cast<objc::IMP>(&nsscreen_frame));
+#else
+    objc::register_method(g_cls_nswindow, "frame", reinterpret_cast<objc::IMP>(&nswindow_frame));
+    objc::register_method(g_cls_nswindow, "contentLayoutRect", reinterpret_cast<objc::IMP>(&nswindow_frame));
+#endif
     objc::register_method(g_cls_nswindow, "convertRectToBacking:", reinterpret_cast<objc::IMP>(&nsrect_to_backing));
     objc::register_method(g_cls_nswindow, "convertRectFromBacking:", reinterpret_cast<objc::IMP>(&nsrect_from_backing));
     objc::register_method(g_cls_nswindow, "convertPointFromScreen:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSPoint pt) -> NSPoint { return pt; }));
@@ -4334,6 +4578,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         wake_main_run_loop();
         MLR_LOGI(kTag, "NSWindow makeKeyAndOrderFront: window=%p (becomes key on next run loop tick)", w);
         window_shown(w);
+        window_hold_reference(w);
     }));
     // NSWindowOcclusionStateVisible = 1 << 1.
     objc::register_method(g_cls_nswindow, "occlusionState", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> uint64_t {
@@ -4359,15 +4604,21 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     objc::register_method(g_cls_nswindow, "orderFront:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL, void*) {
         g_window_closed_ms.store(0, std::memory_order_release);
         window_shown(w);
+        window_hold_reference(w);
     }));
     objc::register_method(g_cls_nswindow, "orderFrontRegardless", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL) {
         g_window_closed_ms.store(0, std::memory_order_release);
         window_shown(w);
+        window_hold_reference(w);
+    }));
+    objc::register_method(g_cls_nswindow, "orderOut:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL, void*) {
+        window_drop_reference(w);
     }));
     // A closed window is no longer key or main (a splash window closed and released must not stay the window of the
     // key events).
     objc::register_method(g_cls_nswindow, "close", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL) {
         if (!w) return;
+        window_drop_reference(w);
         void* expected = w;
         g_key_window_pending.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
         expected = w;
@@ -4392,6 +4643,9 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         if (v) {
             g_window_closed_ms.store(0, std::memory_order_release);
             window_shown(w);
+            window_hold_reference(w);
+        } else {
+            window_drop_reference(w);
         }
     }));
     objc::register_method(g_cls_nswindow, "isVisible", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL) -> bool {
@@ -4502,7 +4756,17 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         }));
         objc::register_method(g_cls_nswindow, "setFrame:display:animate:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSRect, bool, bool) {}));
         objc::register_method(g_cls_nswindow, "standardWindowButton:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, uint64_t) -> void* { return nullptr; }));
-        objc::register_method(g_cls_nswindow, "setOpaque:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, bool) {}));
+        // A window is opaque until the game says otherwise. SDL 3 takes one that answers NO for a transparent window, and
+        // its GPU API does not draw into those ("The GPU API doesn't support transparent windows", FNA games).
+        objc::register_method(g_cls_nswindow, "setOpaque:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL, bool v) {
+            std::lock_guard lock(AppKitState::mtx());
+            AppKitState::windows()[w].opaque = v;
+        }));
+        objc::register_method(g_cls_nswindow, "isOpaque", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL) -> bool {
+            std::lock_guard lock(AppKitState::mtx());
+            const auto it = AppKitState::windows().find(w);
+            return it == AppKitState::windows().end() || it->second.opaque;
+        }));
         objc::register_method(g_cls_nswindow, "setBackgroundColor:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void*) {}));
         objc::register_method(g_cls_nswindow, "setRestorable:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, bool) {}));
         objc::register_method(g_cls_nswindow, "setTitleVisibility:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, int64_t) {}));
@@ -4605,9 +4869,9 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     objc::register_class_method(g_cls_nswindow, "frameRectForContentRect:styleMask:", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, NSRect r, uint64_t) -> NSRect { return r; }));
     // Path of Exile works its window's size out with this one: the content of a window here is the whole window.
     objc::register_class_method(g_cls_nswindow, "contentRectForFrameRect:styleMask:", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, NSRect r, uint64_t) -> NSRect { return r; }));
-    // Key-value observing of a window or a view (MoltenVK watches its view's "layer"): what they are asked to watch does
-    // not change here, so no notification ever comes.
-    for (objc::ObjcClass* c : {g_cls_nswindow, g_cls_nsview}) {
+    // Key-value observing of a window, a view (MoltenVK watches its view's "layer") or the application (SDL 3 watches
+    // its "effectiveAppearance"): what they are asked to watch does not change here, so no notification ever comes.
+    for (objc::ObjcClass* c : {g_cls_nswindow, g_cls_nsview, g_cls_nsapp}) {
         objc::register_method(c, "addObserver:forKeyPath:options:context:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void*, void*, uint64_t, void*) {}));
         objc::register_method(c, "removeObserver:forKeyPath:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void*, void*) {}));
         objc::register_method(c, "removeObserver:forKeyPath:context:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void*, void*, void*) {}));
@@ -6651,7 +6915,11 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         resolver.register_host_library_symbol(lib, sym, slot);
     };
     auto reg_cf_new_str = [&](const char* lib, const char* sym, const char* text) {
-        auto** slot = new void*(make_nsstring(text));
+        void* obj = make_nsstring(text);
+        auto** slot = new void*(obj);
+        // A GameController category constant: -productCategory answers this same object (gc_category_constant), so a
+        // game that compares the category by pointer matches, as it does on a Mac.
+        if (std::strncmp(sym, "_GCProductCategory", 18) == 0) note_gc_category_constant(text, obj);
         resolver.register_host_library_symbol(lib, sym, slot);
     };
     auto reg_cf = [&](const char* name, auto ptr) {
@@ -6706,6 +6974,10 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         resolver.register_host_library_symbol("AppKit", name, reinterpret_cast<void*>(ptr));
     };
     reg_ak("_NSApp", &g_shared_app);
+    // AppKit's version as on the macOS 15 the runtime reports. Unresolved it read 0, older than 10.6: an older SDL 2
+    // then took its pre-10.6 display mode path, added no display and could not start its video (Baldur's Gate EE).
+    static double s_appkit_version = 2575.0;
+    reg_ak("_NSAppKitVersionNumber", &s_appkit_version);
     reg_ak("_NSApplicationMain", &ns_application_main);
     reg_cf_str_ptr("AppKit", "_NSEventTrackingRunLoopMode", &g_ns_event_tracking_mode);
 
@@ -6767,6 +7039,8 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     reg_cf_new_str("GameController", "_GCProductCategoryDualSense", "DualSense");
     reg_cf_new_str("GameController", "_GCProductCategoryDualShock4", "DualShock 4");
     reg_cf_new_str("GameController", "_GCProductCategoryXboxOne", "Xbox One");
+    reg_cf_new_str("GameController", "_GCProductCategoryMouse", "Mouse");
+    reg_cf_new_str("GameController", "_GCProductCategoryKeyboard", "Keyboard");
     reg_cf_new_str("GameController", "_GCMouseDidConnectNotification", "GCMouseDidConnectNotification");
     reg_cf_new_str("GameController", "_GCMouseDidDisconnectNotification", "GCMouseDidDisconnectNotification");
     // NSString constants of GameController and CoreHaptics, one string per name (Control's input.dylib, 0.1.67 log
@@ -6779,6 +7053,28 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
                             "_GCHapticsLocalityLeftTrigger", "_GCHapticsLocalityRightTrigger",
                             "_GCHapticsLocalityTriggers"}) {
         resolver.register_host_library_symbol("GameController", sym, new void*(framework_string_constant(sym + 1)));
+    }
+    // The element names, the keys of -physicalInputProfile's dictionaries. SDL 2 imports them weakly: a missing one
+    // is a null pointer, which it reads (Hades II's SDL 2.32 crashed on _GCInputDualShockTouchpadButton).
+    struct GcInputName {
+        const char* sym;
+        const char* name;
+    };
+    static constexpr GcInputName kGcInputNames[] = {
+        {"_GCInputButtonA", "Button A"}, {"_GCInputButtonB", "Button B"}, {"_GCInputButtonX", "Button X"},
+        {"_GCInputButtonY", "Button Y"}, {"_GCInputButtonHome", "Button Home"}, {"_GCInputButtonMenu", "Button Menu"},
+        {"_GCInputButtonOptions", "Button Options"}, {"_GCInputButtonShare", "Button Share"},
+        {"_GCInputDirectionPad", "Direction Pad"}, {"_GCInputLeftShoulder", "Left Shoulder"},
+        {"_GCInputRightShoulder", "Right Shoulder"}, {"_GCInputLeftTrigger", "Left Trigger"},
+        {"_GCInputRightTrigger", "Right Trigger"}, {"_GCInputLeftThumbstick", "Left Thumbstick"},
+        {"_GCInputRightThumbstick", "Right Thumbstick"}, {"_GCInputLeftThumbstickButton", "Left Thumbstick Button"},
+        {"_GCInputRightThumbstickButton", "Right Thumbstick Button"},
+        {"_GCInputDualShockTouchpadOne", "Touchpad 1"}, {"_GCInputDualShockTouchpadTwo", "Touchpad 2"},
+        {"_GCInputDualShockTouchpadButton", "Touchpad Button"}, {"_GCInputXboxPaddleOne", "Paddle 1"},
+        {"_GCInputXboxPaddleTwo", "Paddle 2"}, {"_GCInputXboxPaddleThree", "Paddle 3"},
+        {"_GCInputXboxPaddleFour", "Paddle 4"}};
+    for (const auto& n : kGcInputNames) {
+        resolver.register_host_library_symbol("GameController", n.sym, new void*(framework_string_constant(n.name)));
     }
     {
         static float s_gc_haptic_duration_infinite = __FLT_MAX__;
@@ -6848,6 +7144,14 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     }
     reg_cf_new_str("AVFAudio", "_AVAudioEngineConfigurationChangeNotification", "AVAudioEngineConfigurationChangeNotification");
     reg_cf_new_str("Metal", "_MTLCommandBufferEncoderInfoErrorKey", "MTLCommandBufferEncoderInfoErrorKey");
+    // Error domains a game compares an NSError's domain with (Stray, 0.4.58: its command buffer handler read the weak
+    // import _MTLCommandBufferErrorDomain, left null, and crashed at address 0 on the first GPU error). The runtime's
+    // own NSErrors carry the same text (make_ns_error), so -isEqualToString: matches.
+    reg_cf_new_str("Metal", "_MTLCommandBufferErrorDomain", "MTLCommandBufferErrorDomain");
+    reg_cf_new_str("Metal", "_MTLLibraryErrorDomain", "MTLLibraryErrorDomain");
+    reg_cf_new_str("Metal", "_MTLBinaryArchiveDomain", "MTLBinaryArchiveDomain");
+    reg_cf_new_str("Metal", "_MTLDynamicLibraryDomain", "MTLDynamicLibraryDomain");
+    reg_cf_new_str("Metal", "_MTLCaptureErrorDomain", "MTLCaptureErrorDomain");
     reg_cf_new_str("Metal", "_MTLCounterErrorDomain", "MTLCounterErrorDomain");
     reg_cf_new_str("Metal", "_MTLIOErrorDomain", "MTLIOErrorDomain");
     reg_cf_new_str("Metal", "_MTLLogStateErrorDomain", "MTLLogStateErrorDomain");

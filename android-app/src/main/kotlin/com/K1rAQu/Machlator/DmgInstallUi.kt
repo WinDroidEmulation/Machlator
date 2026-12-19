@@ -38,7 +38,22 @@ internal object DmgLog {
 
     /** The words for an error ([DmgTrouble]) and, below them, its own text. */
     fun words(e: Throwable): String {
-        val said = when (DmgTrouble.of(e)) {
+        val m = e.message ?: ""
+        // Files that differ from the hashes the game's publisher signed: the image may be exact (its own checksum holds)
+        // and only changed after signing; the player may install it all the same (Settings).
+        val sealOnly = "hashes their publisher signed" in m && "no checksum of its own" !in m
+        val said = if (sealOnly) tr("Some files of the game differ from the ones its publisher signed (the image was changed after " +
+            "signing, or it is damaged). If you trust this image, turn on \"Install even if files differ from the signature\" in " +
+            "Settings > Installing games and install again: those files are then installed as the image holds them, and the game " +
+            "may lack sound or close.",
+            "Часть файлов игры отличается от подписанных издателем (образ изменили после подписи или он повреждён). Если вы " +
+                "доверяете этому образу, включите «Ставить, даже если файлы не совпадают с подписью» в Настройки > Установка игр и " +
+                "установите снова: эти файлы встанут такими, какие они в образе, и в игре может не быть звука или она может закрыться.",
+            "Частина файлів гри відрізняється від підписаних видавцем (образ змінили після підпису або він пошкоджений). Якщо ви " +
+                "довіряєте цьому образу, увімкніть «Встановлювати, навіть якщо файли не збігаються з підписом» у Налаштування > " +
+                "Встановлення ігор і встановіть знову: ці файли стануть такими, які вони в образі, і в грі може не бути звуку або " +
+                "вона може закритися.")
+        else when (DmgTrouble.of(e)) {
             DmgTrouble.DRIVE -> tr("The drive answered with an input/output error: it could not read or write the file. Check the cable and " +
                 "the port; if it happens again, check the drive for errors on a computer.",
                 "Накопитель ответил ошибкой ввода-вывода: он не смог прочитать или записать файл. Проверьте кабель и разъём; если " +
@@ -155,9 +170,11 @@ object DmgInstallJob {
             fun seconds() = (System.nanoTime() - began) / 1_000_000_000
             try {
                 val installer = installer(app)
+                installer.acceptSealMismatch = DmgInstallUi.acceptSealMismatch(app)
                 DmgLog.i(app, "${if (installer.pending() == null) "installing" else "going on with"} ${plan.image.name} -> ${plan.dest.path}: " +
                     "${plan.files.size} files, ${plan.totalBytes} bytes, the image is ${if (plan.keepImage) "kept" else "used up"}" +
-                    (if (plan.forward) ", from its start" else ""))
+                    (if (plan.forward) ", from its start" else "") +
+                    (if (installer.acceptSealMismatch) ", files that differ from the publisher's hashes are accepted (setting)" else ""))
                 DmgLog.i(app, "   image: ${DmgLog.place(plan.image)}")
                 DmgLog.i(app, "   game: ${DmgLog.place(plan.dest)}")
                 var last = 0L
@@ -180,10 +197,37 @@ object DmgInstallJob {
                     }
                 }) { stopRequested }
                 DmgLog.i(app, "${plan.dest.name}: $outcome after ${seconds()} s" +
-                    (installer.lastVerified?.let { v -> "; checksum of the image ${v.crc ?: "none"}, ${v.sealFiles} files match their publisher's hashes" } ?: ""))
+                    (installer.lastVerified?.let { v -> "; checksum of the image ${v.crc ?: "none"}, " +
+                        "${v.sealFiles - v.mismatched.size} of ${v.sealFiles} files match their publisher's hashes" } ?: ""))
+                if (installer.acceptedMismatch.isNotEmpty()) {
+                    DmgLog.i(app, "${plan.dest.name}: installed although ${installer.acceptedMismatch.size} files differ from their " +
+                        "publisher's hashes (setting): ${installer.acceptedMismatch.joinToString("; ")}" +
+                        (installer.lastVerified?.mismatchNotes?.let { " | $it" } ?: ""))
+                }
                 if (outcome == DmgInstaller.Outcome.DONE) {
+                    if (installer.acceptedMismatch.isNotEmpty()) {
+                        val n = installer.acceptedMismatch.size
+                        notice = tr("Installed, but $n file(s) differ from the ones the publisher signed and were installed as the " +
+                            "image holds them. If the game lacks sound or closes, these are the first suspects:\n",
+                            "Установлено, но файлов, отличающихся от подписанных издателем: $n. Они поставлены такими, какие в " +
+                                "образе. Если в игре нет звука или она закрывается, причина скорее всего в них:\n",
+                            "Встановлено, але файлів, що відрізняються від підписаних видавцем: $n. Їх поставлено такими, які в " +
+                                "образі. Якщо в грі немає звуку або вона закривається, причина найімовірніше в них:\n") +
+                            installer.acceptedMismatch.take(5).joinToString("\n") { it.substringAfterLast('/') } + (if (n > 5) "\n…" else "")
+                    }
+                    if (installer.leftOutEmpty.isNotEmpty()) {
+                        val n = installer.leftOutEmpty.size
+                        DmgLog.i(app, "${plan.dest.name}: $n files empty in the image but signed with contents are left out " +
+                            "(a missing file is what a game without that part has): ${installer.leftOutEmpty.joinToString("; ")}")
+                        notice = (notice?.let { "$it\n\n" } ?: "") + tr("$n of them are empty in the image and were left out, so " +
+                            "the game sees them as not installed (an empty data file can stop a game at its start).",
+                            "Пустых в образе из них: $n. Они не поставлены, и игра считает их отсутствующими (пустой файл " +
+                                "данных может остановить игру на старте).",
+                            "Порожніх в образі з них: $n. Їх не встановлено, і гра вважає їх відсутніми (порожній файл даних " +
+                                "може зупинити гру на старті).")
+                    }
                     if (installer.linksNotMade.isNotEmpty()) {
-                        notice = tr("Installed, but ${installer.linksNotMade.size} link(s) inside the game could not be made as " +
+                        notice = (notice?.let { "$it\n\n" } ?: "") + tr("Installed, but ${installer.linksNotMade.size} link(s) inside the game could not be made as " +
                             "copies; the game may miss them:\n", "Установлено, но ссылок внутри игры, которые не удалось " +
                             "сделать копиями: ${installer.linksNotMade.size}. Игре их может не хватить:\n",
                                 "Встановлено, але посилань усередині гри, які не вдалося зробити копіями: " +
@@ -217,6 +261,15 @@ class DmgInstallUi(
 ) {
     companion object {
         private const val KEY_INSTALL_DIR = "install_dir"
+        private const val KEY_ACCEPT_SEAL = "dmg_accept_seal_mismatch"
+
+        /** Install an image whose files differ from their publisher's hashes, when its own checksum holds (off by default). */
+        fun acceptSealMismatch(ctx: Context): Boolean =
+            ctx.getSharedPreferences(LogStorage.PREFS_NAME, Context.MODE_PRIVATE).getBoolean(KEY_ACCEPT_SEAL, false)
+
+        fun setAcceptSealMismatch(ctx: Context, on: Boolean) {
+            ctx.getSharedPreferences(LogStorage.PREFS_NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_ACCEPT_SEAL, on).apply()
+        }
 
         /** Where games are installed unless the player chose otherwise: <shared storage>/Games. */
         fun builtInInstallDir(): File = File(Environment.getExternalStorageDirectory(), "Games")

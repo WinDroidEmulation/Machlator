@@ -50,6 +50,7 @@ void set_app_paths(const std::string& bundle_dir, const std::string& docs_dir);
 // (-[NSBundle executablePath], NSProcessInfo, getprogname). Set by the runner before the frameworks are registered.
 void set_app_identity(const std::string& bundle_id, const std::string& executable_name);
 const std::string& app_executable_name();
+const std::string& app_bundle_id();  // CFBundleIdentifier the game is told (set_app_identity)
 void set_run_loop_max_ms(uint64_t max_ms);
 // The player ends the game: it is asked to end as by Cmd+Q on a Mac, on its main thread (any thread may call this).
 void request_app_quit();

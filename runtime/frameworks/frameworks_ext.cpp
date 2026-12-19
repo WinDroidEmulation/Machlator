@@ -687,6 +687,14 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
         return static_cast<long>(objc::retain_count(static_cast<const objc::ObjcObject*>(obj)));
     });
     reg_cf("_CFDataCreate", &cf_data_create);
+    // Mutable data (Assassin's Creed Shadows reads a file into one, 2026-12-18): the same object as CFData, it grows.
+    reg_cf("_CFDataCreateMutable", +[](void* alloc, long) -> void* { return cf_data_create(alloc, nullptr, 0); });
+    reg_cf("_CFDataAppendBytes", +[](CFMutableData* d, const uint8_t* bytes, long len) {
+        if (d && bytes && len > 0) d->bytes.insert(d->bytes.end(), bytes, bytes + len);
+    });
+    reg_cf("_CFDataGetMutableBytePtr", +[](CFMutableData* d) -> uint8_t* {
+        return d && !d->bytes.empty() ? d->bytes.data() : nullptr;
+    });
     reg_cf("_CFDataGetBytePtr", &cf_data_get_ptr);
     reg_cf("_CFDataGetLength", &cf_data_get_len);
     reg_cf("_CFDataGetTypeID", &cf_data_type_id);
@@ -754,6 +762,10 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
     reg_cf("_CFGetTypeID", &cf_get_type_id);
     reg_cf("_CFArrayCreateMutable", &cf_array_create_mutable);
     reg_cf("_CFArrayAppendValue", &cf_array_append);
+    reg_cf("_CFArrayExchangeValuesAtIndices", +[](CFMutableArr* a, int64_t i, int64_t j) {
+        if (!a || i < 0 || j < 0 || static_cast<size_t>(i) >= a->items.size() || static_cast<size_t>(j) >= a->items.size()) return;
+        std::swap(a->items[static_cast<size_t>(i)], a->items[static_cast<size_t>(j)]);
+    });
     reg_cf("_CFArraySortValues", &cf_array_sort_values);
     reg_cf("_CFLocaleCopyPreferredLanguages", &cf_locale_preferred_langs);
     reg_cf("_CFBundleGetVersionNumber", &cf_bundle_version_number);
@@ -824,6 +836,12 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
              "_NSWindowDidExitFullScreenNotification", "_NSWindowDidMoveNotification", "_NSWindowWillMoveNotification",
              "_NSWindowWillStartLiveResizeNotification", "_NSWindowWillEnterFullScreenNotification",
              "_NSWindowDidChangeScreenNotification", "_NSWindowDidChangeOcclusionStateNotification",
+             // SDL 3's window listener. A nil name asks for EVERY notification of the window: each one would have been
+             // "the window was miniaturized" as well.
+             "_NSWindowDidExposeNotification", "_NSWindowWillMiniaturizeNotification", "_NSWindowDidMiniaturizeNotification",
+             "_NSWindowDidDeminiaturizeNotification", "_NSWindowDidChangeBackingPropertiesNotification",
+             "_NSWindowDidChangeScreenProfileNotification", "_NSBackingPropertyOldScaleFactorKey",
+             "_NSBackingPropertyOldColorSpaceKey", "_NSDeviceRGBColorSpace", "_NSFilenamesPboardType",
              "_NSWorkspaceActiveSpaceDidChangeNotification", "_NSWorkspaceSessionDidBecomeActiveNotification",
              "_NSWorkspaceSessionDidResignActiveNotification"}) {
         reg_ak(s, new void*(framework_string_constant(s + 1)));
@@ -836,6 +854,10 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
     };
     static void* g_cg_color_black_ptr = g_cg_color_black;
     reg_cg("_kCGColorBlack", &g_cg_color_black_ptr);
+    static uint8_t s_cg_color_clear[sizeof(g_cg_color_black)] = {};
+    static void* s_cg_color_clear_ptr = s_cg_color_clear;
+    reg_cg("_kCGColorClear", &s_cg_color_clear_ptr);
+    reg_cg("_CGDisplayIDToOpenGLDisplayMask", +[](uint32_t display) -> uint32_t { return display == 1 ? 1u : 0u; });
     // The names CGColorSpaceCreateWithName takes: strings, as on macOS (_kCGColorSpaceITUR_2100_PQ held the colour space
     // itself until 0.3.81). Names registered elsewhere (sRGB, Display P3) keep their text too.
     for (const char* s : {"_kCGColorSpaceITUR_2100_PQ", "_kCGColorSpaceITUR_2100_HLG", "_kCGColorSpaceAdobeRGB1998",
@@ -963,6 +985,31 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
             if (moved) *moved = 0;
             return -4304;  // kCCUnimplemented
         }));
+    // The incremental form, refused the same way: no cryptor is made, so Update / Final / Release get NULL. Unresolved
+    // until 0.4.63 (stubs returning 0 = kCCSuccess with the out pointer left as it was; Assassin's Creed Shadows).
+    // CCCryptorCreateWithMode has 12 arguments: the last four (tweakLength, numRounds, options, cryptorRef) are on the
+    // stack, packed by their size on Darwin (cryptorRef at sp+16) and in 8-byte slots here: the out pointer is not
+    // written (it would be read from the wrong place); the caller is told to give up.
+    resolver.register_host_symbol("_CCCryptorCreateWithMode", reinterpret_cast<void*>(
+        +[](uint32_t, uint32_t, uint32_t, uint32_t, const void*, const void*, size_t, const void*) -> int32_t {
+            return -4304;
+        }));
+    resolver.register_host_symbol("_CCCryptorCreate", reinterpret_cast<void*>(
+        +[](uint32_t, uint32_t, uint32_t, const void*, size_t, const void*, void** cryptor) -> int32_t {
+            if (cryptor) *cryptor = nullptr;
+            return -4304;
+        }));
+    resolver.register_host_symbol("_CCCryptorUpdate", reinterpret_cast<void*>(
+        +[](void*, const void*, size_t, void*, size_t, size_t* moved) -> int32_t {
+            if (moved) *moved = 0;
+            return -4301;  // kCCParamError: no cryptor
+        }));
+    resolver.register_host_symbol("_CCCryptorFinal", reinterpret_cast<void*>(
+        +[](void*, void*, size_t, size_t* moved) -> int32_t {
+            if (moved) *moved = 0;
+            return -4301;
+        }));
+    resolver.register_host_symbol("_CCCryptorRelease", reinterpret_cast<void*>(+[](void*) -> int32_t { return 0; }));
 
     auto reg_sec = [&](const char* name, auto ptr) {
         resolver.register_host_library_symbol("Security", name, reinterpret_cast<void*>(ptr));

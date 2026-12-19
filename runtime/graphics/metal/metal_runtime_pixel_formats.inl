@@ -154,6 +154,10 @@ VkFormat format_the_device_has(const MtlFormatEntry& e) {
 VkFormat mtl_pixel_format_to_vk(uint64_t mtl_fmt) {
     // BC formats on a driver without BC: the uncompressed format the GPU decoder writes (metal_runtime_bcn.inl).
     if (const auto* e = find_mtl_format(mtl_fmt)) return bcn::decoded_format(mtl_fmt, format_the_device_has(*e));
+    // MTLPixelFormatInvalid: a texture made without a format and only used through views that name one (seen: a
+    // 1280x720 render target viewed as BGRA8Unorm, the format of a window's drawable). As RGBA8Unorm its BGRA views fell
+    // back to the image's format, so a blit to the drawable would swap red and blue.
+    if (mtl_fmt == 0) return VK_FORMAT_B8G8R8A8_UNORM;
     static std::atomic<uint32_t> warn{0};
     if (warn.fetch_add(1, std::memory_order_relaxed) < 20) {
         MLR_LOGW(kTag, "Unmapped MTLPixelFormat %llu -> RGBA8Unorm (add it to kMtlFormats)",

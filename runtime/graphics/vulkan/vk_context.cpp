@@ -1,3 +1,4 @@
+#include "../vela/vela_fsr4.hpp"
 #include "vk_context.hpp"
 
 #include <fcntl.h>
@@ -53,6 +54,57 @@ bool create_xcb_surface(VkInstance instance, ANativeWindow* window, VkSurfaceKHR
 
 // GpuAllocator's reserve thread: its vkAllocateMemory / vkFreeMemory are background work (VkContext::note_alloc_call).
 thread_local bool t_background_alloc = false;
+
+// VK_KHR_map_memory2 and VK_EXT_map_memory_placed (sparse placement heaps, VkContext::sparse_heaps): declared here
+// because the NDK's headers (1.3.275) predate the second and Linux headers may predate the first. Same layouts and
+// values as the registry's (extension 272 / 273).
+constexpr const char* kMapMemory2Ext = "VK_KHR_map_memory2";
+constexpr const char* kMapPlacedExt = "VK_EXT_map_memory_placed";
+constexpr VkStructureType kStypeMapInfo = static_cast<VkStructureType>(1000271000);
+constexpr VkStructureType kStypeUnmapInfo = static_cast<VkStructureType>(1000271001);
+constexpr VkStructureType kStypeMapPlacedFeatures = static_cast<VkStructureType>(1000272000);
+constexpr VkStructureType kStypeMapPlacedProps = static_cast<VkStructureType>(1000272001);
+constexpr VkStructureType kStypeMapPlacedInfo = static_cast<VkStructureType>(1000272002);
+constexpr VkFlags kMapPlacedBit = 0x1;     // VK_MEMORY_MAP_PLACED_BIT_EXT
+constexpr VkFlags kUnmapReserveBit = 0x1;  // VK_MEMORY_UNMAP_RESERVE_BIT_EXT
+struct MlrMemoryMapInfo {
+    VkStructureType sType;
+    const void* pNext;
+    VkFlags flags;
+    VkDeviceMemory memory;
+    VkDeviceSize offset;
+    VkDeviceSize size;
+};
+struct MlrMemoryUnmapInfo {
+    VkStructureType sType;
+    const void* pNext;
+    VkFlags flags;
+    VkDeviceMemory memory;
+};
+struct MlrMapPlacedFeatures {
+    VkStructureType sType;
+    void* pNext;
+    VkBool32 memoryMapPlaced;
+    VkBool32 memoryMapRangePlaced;
+    VkBool32 memoryUnmapReserve;
+};
+struct MlrMapPlacedProps {
+    VkStructureType sType;
+    void* pNext;
+    VkDeviceSize minPlacedMemoryMapAlignment;
+};
+struct MlrMapPlacedInfo {
+    VkStructureType sType;
+    const void* pNext;
+    void* pPlacedAddress;
+};
+using MlrMapMemory2 = VkResult(VKAPI_PTR*)(VkDevice, const MlrMemoryMapInfo*, void**);
+using MlrUnmapMemory2 = VkResult(VKAPI_PTR*)(VkDevice, const MlrMemoryUnmapInfo*);
+}  // namespace
+
+thread_local bool t_image_uncompressed = false;  // vk_context.hpp
+
+namespace {
 
 // Bytes a sub-allocated resource holds in its block (GpuAllocator rounds every range up to its granule).
 VkDeviceSize pooled_bytes(VkDeviceSize req_size) {
@@ -636,9 +688,54 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         *query_tail = &as_feat;
         query_tail = &rq_feat.pNext;
     }
+    // Sparse placement heaps (launcher runtime switch MACHLATOR_SPARSE_HEAPS=1): placed memory maps give the heap's
+    // host-visible memory one address range although it is many allocations.
+    const char* sparse_env = std::getenv("MACHLATOR_SPARSE_HEAPS");
+    const bool sparse_wanted = sparse_env && std::strcmp(sparse_env, "1") == 0;
+    const bool placed_ext = avail_set.count(kMapMemory2Ext) != 0 && avail_set.count(kMapPlacedExt) != 0;
+    MlrMapPlacedFeatures mp_feat{kStypeMapPlacedFeatures, nullptr, VK_FALSE, VK_FALSE, VK_FALSE};
+    if (sparse_wanted && placed_ext) {
+        *query_tail = &mp_feat;
+        query_tail = &mp_feat.pNext;
+    }
     VkPhysicalDeviceFeatures2 feat2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     feat2.pNext = &vk11;
     vkGetPhysicalDeviceFeatures2(physical_device_, &feat2);
+    {
+        // Sparse resources (2026-12-18): whether a Metal heap could be backed only where the game uses it (the
+        // "Placement heap use" lines say how much that would save). Used by sparse placement heaps (switch above).
+        VkPhysicalDeviceProperties sp_props{};
+        vkGetPhysicalDeviceProperties(physical_device_, &sp_props);
+        uint32_t n_qf = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(physical_device_, &n_qf, nullptr);
+        std::vector<VkQueueFamilyProperties> sp_qfs(n_qf);
+        vkGetPhysicalDeviceQueueFamilyProperties(physical_device_, &n_qf, sp_qfs.data());
+        const bool qf_sparse = graphics_qf_ < n_qf && (sp_qfs[graphics_qf_].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT);
+        const VkPhysicalDeviceSparseProperties& spp = sp_props.sparseProperties;
+        MLR_LOGI(kTag, "Sparse resources: sparseBinding=%u sparseResidencyBuffer=%u sparseResidencyImage2D=%u "
+                 "sparseResidencyAliased=%u | graphics queue binds sparse=%u | residencyNonResidentStrict=%u "
+                 "residencyStandard2DBlockShape=%u residencyAlignedMipSize=%u | placed memory maps %u (unmap reserve "
+                 "%u)",
+                 feat2.features.sparseBinding, feat2.features.sparseResidencyBuffer,
+                 feat2.features.sparseResidencyImage2D, feat2.features.sparseResidencyAliased, qf_sparse ? 1u : 0u,
+                 spp.residencyNonResidentStrict, spp.residencyStandard2DBlockShape, spp.residencyAlignedMipSize,
+                 mp_feat.memoryMapPlaced, mp_feat.memoryUnmapReserve);
+        if (sparse_wanted) {
+            const char* why = !feat2.features.sparseBinding || !feat2.features.sparseResidencyBuffer
+                                  ? "no sparse buffers"
+                              : !feat2.features.sparseResidencyAliased ? "no aliased sparse residency"
+                              : !qf_sparse                             ? "the graphics queue binds no sparse memory"
+                              : !spp.residencyNonResidentStrict        ? "unbound memory is not read as zero"
+                              : !placed_ext || !mp_feat.memoryMapPlaced ? "no placed memory maps (VK_EXT_map_memory_placed)"
+                              // Without it an unmapped chunk leaves a hole in the heap's reservation that another
+                              // mapping could take before the reservation goes.
+                              : !mp_feat.memoryUnmapReserve ? "placed maps cannot be undone into a reservation"
+                                                            : nullptr;
+            sparse_heaps_ = why == nullptr;
+            unmap_reserve_ = sparse_heaps_;
+            if (why) MLR_LOGW(kTag, "Sparse placement heaps (runtime switch): off, %s", why);
+        }
+    }
 
     has_dynamic_rendering_ = (vk13.dynamicRendering == VK_TRUE);
     has_bda_ = (vk12.bufferDeviceAddress == VK_TRUE);
@@ -819,6 +916,10 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     en12.scalarBlockLayout = vk12.scalarBlockLayout;
     en12.samplerMirrorClampToEdge = vk12.samplerMirrorClampToEdge;
     has_mirror_clamp_ = vk12.samplerMirrorClampToEdge == VK_TRUE;
+    // Executions of Metal indirect command buffers draw as many commands as the GPU found in their range
+    // (metal_runtime_icb.inl); without it they draw the whole buffer, the unused entries zero.
+    en12.drawIndirectCount = vk12.drawIndirectCount;
+    has_draw_indirect_count_ = vk12.drawIndirectCount == VK_TRUE;
     en12.descriptorIndexing = vk12.descriptorIndexing;
     en12.timelineSemaphore = vk12.timelineSemaphore;
     en12.shaderFloat16 = vk12.shaderFloat16;
@@ -1096,6 +1197,39 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     if (!vk11.shaderDrawParameters) {
         MLR_LOGE(kTag, "shaderDrawParameters unsupported: vertex shaders reading [[base_vertex]] / [[base_instance]] will fail");
     }
+    // An OpenGL game's frames (graphics/gl) come from the host's GL as dma-buf images shared with this device: on
+    // Linux the system's GL, on Android the APK's Mesa (Zink on the same driver, e.g. Turnip). Only where the driver
+    // offers all three extensions; otherwise OpenGL frames cannot be shown (logged).
+    {
+        static constexpr const char* kShare[] = {VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
+                                                 VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+                                                 VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME};
+        has_dmabuf_export_ = std::all_of(std::begin(kShare), std::end(kShare),
+                                         [&](const char* e) { return avail_set.count(e) != 0; });
+        for (const char* e : kShare) {
+            if (!has_dmabuf_export_) break;
+            if (std::none_of(dev_exts.begin(), dev_exts.end(), [e](const char* x) { return std::strcmp(x, e) == 0; })) {
+                dev_exts.push_back(e);
+            }
+        }
+        MLR_LOGI(kTag, "dma-buf export (OpenGL frames): %s", has_dmabuf_export_ ? "on" : "off (an extension is missing)");
+    }
+    // Sparse placement heaps: sparse buffers that alias each other's memory, and placed memory maps.
+    MlrMapPlacedFeatures en_mp{kStypeMapPlacedFeatures, nullptr, VK_FALSE, VK_FALSE, VK_FALSE};
+    if (sparse_heaps_) {
+        enable_feat2.features.sparseBinding = VK_TRUE;
+        enable_feat2.features.sparseResidencyBuffer = VK_TRUE;
+        enable_feat2.features.sparseResidencyAliased = VK_TRUE;
+        for (const char* e : {kMapMemory2Ext, kMapPlacedExt}) {
+            if (std::none_of(dev_exts.begin(), dev_exts.end(), [e](const char* x) { return std::strcmp(x, e) == 0; })) {
+                dev_exts.push_back(e);
+            }
+        }
+        en_mp.memoryMapPlaced = VK_TRUE;
+        en_mp.memoryUnmapReserve = unmap_reserve_ ? VK_TRUE : VK_FALSE;
+        *enable_tail = &en_mp;
+        enable_tail = &en_mp.pNext;
+    }
     if (game_vulkan_) {
         // Before the chain is linked: the 1.1 / 1.2 / 1.3 structures are replaced whole, their links put back below.
         widen_for_game_vulkan(feat2.features, vk11, vk12, vk13, avail_set, enable_feat2.features, en11, en12, en13,
@@ -1117,7 +1251,22 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     dci.enabledExtensionCount = static_cast<uint32_t>(dev_exts.size());
     dci.ppEnabledExtensionNames = dev_exts.empty() ? nullptr : dev_exts.data();
 
-    if (vkCreateDevice(physical_device_, &dci, nullptr, &device_) != VK_SUCCESS) {
+    // Vela FSR 4 (MLR_VELA_FSR4=1): its provider adds the extensions / features it needs to this create info.
+    namespace vela = ::machlator::gfx::vela;
+    const VkDeviceCreateInfo* dci_used = vela::prepare_device(instance_, physical_device_, &dci, VK_API_VERSION_1_3);
+    VkResult dev_rc = vkCreateDevice(physical_device_, dci_used, nullptr, &device_);
+    if (dci_used != &dci) {
+        if (dev_rc == VK_SUCCESS) {
+            vela::device_ready() = true;
+        } else {
+            MLR_LOGW(kTag, "vkCreateDevice with Vela FSR 4's requirements failed (%d): created without them", dev_rc);
+            vela::restore_source();
+            dev_rc = vkCreateDevice(physical_device_, &dci, nullptr, &device_);
+        }
+        vela::release_device();
+    }
+    if (!vela::device_prep().note.empty()) MLR_LOGI(kTag, "%s", vela::device_prep().note.c_str());
+    if (dev_rc != VK_SUCCESS) {
         MLR_LOGE(kTag, "vkCreateDevice failed");
         return false;
     }
@@ -1126,6 +1275,19 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     // One device per process (the game's), so the global pointers may belong to it.
     load_vulkan_device_functions(device_);
     vkGetDeviceQueue(device_, graphics_qf_, 0, &graphics_queue_);
+    if (sparse_heaps_) {
+        map_memory2_ = vkGetDeviceProcAddr(device_, "vkMapMemory2KHR");
+        unmap_memory2_ = vkGetDeviceProcAddr(device_, "vkUnmapMemory2KHR");
+        MlrMapPlacedProps mp_props{kStypeMapPlacedProps, nullptr, 0};
+        VkPhysicalDeviceProperties2 mp2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        mp2.pNext = &mp_props;
+        vkGetPhysicalDeviceProperties2(physical_device_, &mp2);
+        placed_map_align_ = std::max<VkDeviceSize>(4096, mp_props.minPlacedMemoryMapAlignment);
+        sparse_heaps_ = map_memory2_ && unmap_memory2_ && vkQueueBindSparse;
+        MLR_LOGI(kTag, "Sparse placement heaps (runtime switch): %s, placed map alignment %llu",
+                 sparse_heaps_ ? "on" : "off (vkMapMemory2KHR / vkUnmapMemory2KHR / vkQueueBindSparse missing)",
+                 static_cast<unsigned long long>(placed_map_align_));
+    }
     if (game_vulkan_) {
         game_vulkan_info_.core = enable_feat2.features;
         game_vulkan_info_.v11 = en11;
@@ -2135,16 +2297,30 @@ bool VkContext::create_buffer(
         bci.usage |= VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
     }
     bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    // A sparse placement heap's buffer (MemoryPlacer::sparse): bound by the placer to the memory it backs the heap with.
+    bool sparse = sparse_heaps_ && placer && placer->place && placer->sparse && placer->sparse(placer->ctx);
+    if (sparse) {
+        bci.flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT |
+                    VK_BUFFER_CREATE_SPARSE_ALIASED_BIT;
+    }
 
-    if (vkCreateBuffer(device_, &bci, nullptr, &out_buf.buffer) != VK_SUCCESS) return false;
+    if (vkCreateBuffer(device_, &bci, nullptr, &out_buf.buffer) != VK_SUCCESS) {
+        if (!sparse) return false;
+        sparse = false;  // as a plain buffer then
+        bci.flags = 0;
+        if (vkCreateBuffer(device_, &bci, nullptr, &out_buf.buffer) != VK_SUCCESS) return false;
+    }
 
     VkMemoryRequirements req{};
-    vkGetBufferMemoryRequirements(device_, out_buf.buffer, &req);
-    // Constant buffers as UBOs (EXP): the runtime binds a buffer at its address rounded down to 256 bytes, which must
-    // not fall before the buffer's start.
-    if (ubo_cbuffers_ && (usage & VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)) {
-        req.alignment = std::max<VkDeviceSize>(req.alignment, 256);
-    }
+    auto query_req = [&] {
+        vkGetBufferMemoryRequirements(device_, out_buf.buffer, &req);
+        // Constant buffers as UBOs (EXP): the runtime binds a buffer at its address rounded down to 256 bytes, which
+        // must not fall before the buffer's start.
+        if (ubo_cbuffers_ && (usage & VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)) {
+            req.alignment = std::max<VkDeviceSize>(req.alignment, 256);
+        }
+    };
+    query_req();
     uint32_t mem_type = find_memory_type(req.memoryTypeBits, mem_props);
     if (mem_type == UINT32_MAX) {
         mem_type = find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
@@ -2157,6 +2333,8 @@ bool VkContext::create_buffer(
 
     out_buf.suballoc = 0;
     out_buf.memory_bytes = 0;
+    out_buf.alias_addr = 0;
+    out_buf.sparse_span = false;
     out_buf.lazily_mapped = false;
     out_buf.host_mappable = (memory_type_flags(mem_type) & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
     if (placer && placer->place) {
@@ -2166,9 +2344,27 @@ bool VkContext::create_buffer(
         pr.mem_type = mem_type;
         pr.is_buffer = true;
         pr.need_map = (mem_props & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+        pr.sparse = sparse;
         MemoryPlacement pl;
         if (placer->place(placer->ctx, pr, pl)) {
-            if ((!pr.need_map || pl.mapped) &&
+            if (sparse && pl.sparse && (!pr.need_map || pl.mapped)) {
+                out_buf.memory = VK_NULL_HANDLE;        // the placer's
+                out_buf.bound_memory = VK_NULL_HANDLE;  // many allocations: nothing can be bound over its bytes
+                out_buf.alias_addr = pl.alias_addr;
+                out_buf.sparse_span = pl.sparse_span;
+                out_buf.bound_offset = 0;
+                out_buf.mem_type = mem_type;
+                out_buf.size = size;
+                out_buf.alloc_bytes = req.size;
+                out_buf.mapped = pl.mapped;
+                if (has_bda_) {
+                    VkBufferDeviceAddressInfo bda_info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+                    bda_info.buffer = out_buf.buffer;
+                    out_buf.device_address = vkGetBufferDeviceAddress(device_, &bda_info);
+                }
+                return true;
+            }
+            if (!sparse && !pl.sparse && (!pr.need_map || pl.mapped) &&
                 vkBindBufferMemory(device_, out_buf.buffer, pl.memory, pl.offset) == VK_SUCCESS) {
                 out_buf.memory = VK_NULL_HANDLE;  // the placer's
                 out_buf.bound_memory = pl.memory;
@@ -2187,6 +2383,18 @@ bool VkContext::create_buffer(
             if (placer->cancel) placer->cancel(placer->ctx, pr.handle);
             // A failed bind leaves the buffer unbound: a dedicated allocation below.
         }
+    }
+    if (sparse) {
+        // Not placed: a sparse buffer takes no vkBindBufferMemory, so it is made again as a plain one.
+        vkDestroyBuffer(device_, out_buf.buffer, nullptr);
+        out_buf.buffer = VK_NULL_HANDLE;
+        bci.flags = 0;
+        if (vkCreateBuffer(device_, &bci, nullptr, &out_buf.buffer) != VK_SUCCESS) {
+            out_buf.buffer = VK_NULL_HANDLE;
+            return false;
+        }
+        query_req();
+        sparse = false;
     }
 
     // A buffer that is not bound, or asked for host-visible memory and has no mapping, is no buffer: many callers
@@ -2388,6 +2596,178 @@ void* VkContext::map_block(VkDeviceMemory mem, VkDeviceSize size) {
     if (vkMapMemory(device_, mem, 0, VK_WHOLE_SIZE, 0, &p) != VK_SUCCESS) return nullptr;
     mem_heaps_mapped_.fetch_add(size, std::memory_order_relaxed);
     return p;
+}
+
+bool VkContext::map_block_at(VkDeviceMemory mem, VkDeviceSize size, void* addr) {
+    if (!sparse_heaps_ || device_ == VK_NULL_HANDLE || mem == VK_NULL_HANDLE || !addr) return false;
+    MlrMapPlacedInfo placed{kStypeMapPlacedInfo, nullptr, addr};
+    MlrMemoryMapInfo mi{kStypeMapInfo, &placed, kMapPlacedBit, mem, 0, VK_WHOLE_SIZE};
+    void* p = nullptr;
+    const VkResult r = reinterpret_cast<MlrMapMemory2>(map_memory2_)(device_, &mi, &p);
+    if (r != VK_SUCCESS || p != addr) {
+        static std::atomic<uint32_t> s_n{0};
+        if (s_n.fetch_add(1, std::memory_order_relaxed) < 8) {
+            MLR_LOGE(kTag, "Placed memory map at %p of %llu B failed: %s (%d), got %p", addr,
+                     static_cast<unsigned long long>(size), result_name(r), static_cast<int>(r), p);
+        }
+        if (r == VK_SUCCESS) vkUnmapMemory(device_, mem);
+        return false;
+    }
+    mem_heaps_mapped_.fetch_add(size, std::memory_order_relaxed);
+    return true;
+}
+
+void VkContext::unmap_block_at(VkDeviceMemory mem, VkDeviceSize size) {
+    if (device_ == VK_NULL_HANDLE || mem == VK_NULL_HANDLE) return;
+    MlrMemoryUnmapInfo ui{kStypeUnmapInfo, nullptr, unmap_reserve_ ? kUnmapReserveBit : 0u, mem};
+    if (unmap_memory2_) {
+        reinterpret_cast<MlrUnmapMemory2>(unmap_memory2_)(device_, &ui);
+    } else {
+        vkUnmapMemory(device_, mem);
+    }
+    mem_heaps_mapped_.fetch_sub(size, std::memory_order_relaxed);
+}
+
+namespace {
+// MACHLATOR_SPARSE_SYNC=1: a bind waits until the GPU has finished everything queued before it. The kernel driver (KGSL)
+// changes the page tables as soon as the earlier command buffers were handed to the GPU, while it still runs them. To
+// tell whether a lost GPU without a page fault comes from that (Assassin's Creed Shadows, 0.4.87 and 0.4.91).
+bool bind_waits_for_idle() {
+    static const bool on = [] {
+        const char* v = std::getenv("MACHLATOR_SPARSE_SYNC");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    return on;
+}
+constexpr size_t kBindNotes = 4096;
+}  // namespace
+
+void VkContext::log_recent_binds(uint64_t finished) {
+    if (!sparse_heaps_) return;
+    std::lock_guard lk(bind_notes_mtx_);
+    const int64_t now = steady_ns();
+    const uint64_t have = std::min<uint64_t>(bind_note_count_, kBindNotes);
+    uint64_t calls = 0, bound = 0, unbound = 0, bytes = 0, images = 0;
+    std::vector<const BindNote*> first;
+    for (uint64_t i = bind_note_count_ - have; i < bind_note_count_; ++i) {
+        const BindNote& n = bind_notes_[i % kBindNotes];
+        if (n.after <= finished) continue;
+        ++calls;
+        bound += n.bound;
+        unbound += n.unbound;
+        images += n.images;
+        bytes += n.bytes;
+        if (first.size() < 12) first.push_back(&n);
+    }
+    MLR_LOGE(kTag, "Sparse binds queued after the command buffer the GPU did not finish (#%llu) or a later one: %llu calls, "
+             "%llu ranges bound, %llu unbound, %llu images, %.1f MiB (run: %llu calls%s)",
+             static_cast<unsigned long long>(finished + 1), static_cast<unsigned long long>(calls),
+             static_cast<unsigned long long>(bound), static_cast<unsigned long long>(unbound),
+             static_cast<unsigned long long>(images), static_cast<double>(bytes) / (1024.0 * 1024.0),
+             static_cast<unsigned long long>(bind_note_count_),
+             bind_waits_for_idle() ? "; every bind waited for the GPU" : "");
+    for (const BindNote* n : first) {
+        MLR_LOGE(kTag, "  %.1f ms ago, after #%llu: %u buffers, %u images, %u ranges bound, %u unbound, %llu KiB",
+                 static_cast<double>(now - n->ns) / 1e6, static_cast<unsigned long long>(n->after), n->buffers, n->images,
+                 n->bound, n->unbound, static_cast<unsigned long long>(n->bytes / 1024));
+    }
+    if (bind_waits_for_idle()) {
+        MLR_LOGE(kTag, "  MACHLATOR_SPARSE_SYNC=1: %llu waits, %.0f ms in all, %llu gave up after 250 ms",
+                 static_cast<unsigned long long>(bind_idle_waits_.load()), static_cast<double>(bind_idle_ns_.load()) / 1e6,
+                 static_cast<unsigned long long>(bind_idle_late_.load()));
+    }
+}
+
+bool VkContext::bind_sparse_buffers(std::vector<SparseBufferBind>& binds) {
+    if (binds.empty()) return true;
+    if (!sparse_heaps_ || device_ == VK_NULL_HANDLE) return false;
+    // Buffers first, then images; each resource's ranges together.
+    std::stable_sort(binds.begin(), binds.end(), [](const SparseBufferBind& a, const SparseBufferBind& b) {
+        const bool ai = a.image != VK_NULL_HANDLE, bi = b.image != VK_NULL_HANDLE;
+        if (ai != bi) return bi;
+        return ai ? reinterpret_cast<uintptr_t>(a.image) < reinterpret_cast<uintptr_t>(b.image)
+                  : reinterpret_cast<uintptr_t>(a.buffer) < reinterpret_cast<uintptr_t>(b.buffer);
+    });
+    std::vector<VkSparseMemoryBind> mb(binds.size());
+    std::vector<VkSparseBufferMemoryBindInfo> infos;
+    std::vector<VkSparseImageOpaqueMemoryBindInfo> iinfos;
+    for (size_t i = 0; i < binds.size(); ++i) {
+        mb[i].resourceOffset = binds[i].resource_offset;
+        mb[i].size = binds[i].size;
+        mb[i].memory = binds[i].memory;
+        mb[i].memoryOffset = binds[i].memory_offset;
+        mb[i].flags = 0;
+        if (binds[i].image != VK_NULL_HANDLE) {
+            if (iinfos.empty() || iinfos.back().image != binds[i].image) {
+                iinfos.push_back(VkSparseImageOpaqueMemoryBindInfo{binds[i].image, 0, &mb[i]});
+            }
+            ++iinfos.back().bindCount;
+            continue;
+        }
+        if (infos.empty() || infos.back().buffer != binds[i].buffer) {
+            infos.push_back(VkSparseBufferMemoryBindInfo{binds[i].buffer, 0, &mb[i]});
+        }
+        ++infos.back().bindCount;
+    }
+    VkBindSparseInfo bsi{VK_STRUCTURE_TYPE_BIND_SPARSE_INFO};
+    bsi.bufferBindCount = static_cast<uint32_t>(infos.size());
+    bsi.pBufferBinds = infos.data();
+    bsi.imageOpaqueBindCount = static_cast<uint32_t>(iinfos.size());
+    bsi.pImageOpaqueBinds = iinfos.data();
+    VkResult r;
+    {
+        std::lock_guard q(queue_mtx_);
+        if (bind_waits_for_idle()) {
+            // Not vkQueueWaitIdle: the queue may wait for something the calling thread would signal, so it gives up.
+            if (bind_idle_fence_ == VK_NULL_HANDLE) {
+                VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+                if (vkCreateFence(device_, &fci, nullptr, &bind_idle_fence_) != VK_SUCCESS) bind_idle_fence_ = VK_NULL_HANDLE;
+            }
+            if (bind_idle_fence_ != VK_NULL_HANDLE &&
+                vkQueueSubmit(graphics_queue_, 0, nullptr, bind_idle_fence_) == VK_SUCCESS) {
+                const int64_t t0 = steady_ns();
+                const VkResult w = vkWaitForFences(device_, 1, &bind_idle_fence_, VK_TRUE, 250'000'000ull);
+                bind_idle_ns_.fetch_add(static_cast<uint64_t>(steady_ns() - t0), std::memory_order_relaxed);
+                if (w == VK_SUCCESS) {
+                    vkResetFences(device_, 1, &bind_idle_fence_);
+                } else {
+                    bind_idle_fence_ = VK_NULL_HANDLE;  // still in use by the queue: left to it, the next bind makes another
+                    bind_idle_late_.fetch_add(1, std::memory_order_relaxed);
+                }
+                const uint64_t n = bind_idle_waits_.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n == 1 || n % 5000 == 0) {
+                    MLR_LOGI(kTag, "Sparse binds wait for the GPU (MACHLATOR_SPARSE_SYNC=1): %llu waits, %.0f ms in all, "
+                             "%llu gave up after 250 ms", static_cast<unsigned long long>(n),
+                             static_cast<double>(bind_idle_ns_.load()) / 1e6,
+                             static_cast<unsigned long long>(bind_idle_late_.load()));
+                }
+            }
+        }
+        {
+            BindNote note;
+            note.after = submit_mark_.load(std::memory_order_relaxed);
+            note.ns = steady_ns();
+            note.buffers = static_cast<uint32_t>(infos.size());
+            note.images = static_cast<uint32_t>(iinfos.size());
+            for (const VkSparseMemoryBind& b : mb) {
+                ++(b.memory != VK_NULL_HANDLE ? note.bound : note.unbound);
+                note.bytes += b.size;
+            }
+            std::lock_guard lk(bind_notes_mtx_);
+            if (bind_notes_.empty()) bind_notes_.resize(kBindNotes);
+            bind_notes_[bind_note_count_++ % kBindNotes] = note;
+        }
+        r = vkQueueBindSparse(graphics_queue_, 1, &bsi, VK_NULL_HANDLE);
+    }
+    if (r != VK_SUCCESS) {
+        static std::atomic<uint32_t> s_n{0};
+        if (s_n.fetch_add(1, std::memory_order_relaxed) < 8) {
+            MLR_LOGE(kTag, "vkQueueBindSparse of %zu ranges in %zu buffers and %zu images failed: %s (%d)",
+                     binds.size(), infos.size(), iinfos.size(), result_name(r), static_cast<int>(r));
+        }
+        return false;
+    }
+    return true;
 }
 
 void VkContext::free_block(VkDeviceMemory mem, VkDeviceSize size, bool mapped) {
@@ -2663,7 +3043,12 @@ bool VkContext::create_image(
     // while every level built from it by sampling level 0 and writing the next through a storage view stayed zero
     // (0.4.35 log 232155). The driver compresses R32Float storage images (UBWC); this takes that out for such chains.
     VkImageCompressionControlEXT icc{VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT};
-    if (has_img_compression_query_ && (usage & VK_IMAGE_USAGE_STORAGE_BIT) && ici.mipLevels > 1) {
+    // t_image_uncompressed: see vk_context.hpp (a placement heap's texture at the game's offset).
+    if (has_img_compression_query_ && t_image_uncompressed) {
+        icc.flags = VK_IMAGE_COMPRESSION_DISABLED_EXT;
+        icc.pNext = ici.pNext;
+        ici.pNext = &icc;
+    } else if (has_img_compression_query_ && (usage & VK_IMAGE_USAGE_STORAGE_BIT) && ici.mipLevels > 1) {
         icc.flags = VK_IMAGE_COMPRESSION_DISABLED_EXT;
         icc.pNext = ici.pNext;
         ici.pNext = &icc;
@@ -2674,7 +3059,20 @@ bool VkContext::create_image(
         }
     }
 
-    if (VkResult r = vkCreateImage(device_, &ici, nullptr, &out_img.image); r != VK_SUCCESS) {
+    // A sparse placement heap's texture (MemoryPlacer::sparse): a sparse-binding image the placer binds to the memory
+    // it backs the heap with, sharing it with the heap's other resources there as on a Mac.
+    bool sparse = sparse_heaps_ && placer && placer->place && placer->sparse && placer->sparse(placer->ctx);
+    constexpr VkImageCreateFlags kSparseImg = VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
+    if (sparse) {
+        ici.flags |= kSparseImg;
+        if (vkCreateImage(device_, &ici, nullptr, &out_img.image) != VK_SUCCESS) {
+            out_img.image = VK_NULL_HANDLE;
+            ici.flags &= ~kSparseImg;
+            sparse = false;
+        }
+    }
+    if (VkResult r = out_img.image != VK_NULL_HANDLE ? VK_SUCCESS : vkCreateImage(device_, &ici, nullptr, &out_img.image);
+        r != VK_SUCCESS) {
         static int warn = 0;
         if (warn++ < 20) {
             MLR_LOGW(kTag, "vkCreateImage failed (%d): fmt=%d %ux%ux%u mips=%u layers=%u usage=0x%x flags=0x%x",
@@ -2690,8 +3088,34 @@ bool VkContext::create_image(
     if (mem_type == UINT32_MAX) mem_type = find_memory_type(req.memoryTypeBits, 0);
 
     out_img.suballoc = 0;
+    bool placed = false;  // in the placer's memory (a MTLHeap's block)
+    if (sparse) {
+        MemoryPlaceRequest pr;
+        pr.handle = reinterpret_cast<uint64_t>(out_img.image);
+        pr.req = req;
+        pr.mem_type = mem_type;
+        pr.sparse = true;
+        MemoryPlacement pl;
+        if (mem_type != UINT32_MAX && placer->place(placer->ctx, pr, pl) && pl.sparse) {
+            placed = true;
+            out_img.memory = VK_NULL_HANDLE;  // the placer's
+            out_img.alloc_bytes = req.size;
+        } else {
+            // Not placed: a sparse image takes no vkBindImageMemory, so it is made again as a plain one.
+            vkDestroyImage(device_, out_img.image, nullptr);
+            out_img.image = VK_NULL_HANDLE;
+            ici.flags &= ~kSparseImg;
+            if (vkCreateImage(device_, &ici, nullptr, &out_img.image) != VK_SUCCESS) {
+                out_img.image = VK_NULL_HANDLE;
+                return false;
+            }
+            vkGetImageMemoryRequirements(device_, out_img.image, &req);
+            mem_type = find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            if (mem_type == UINT32_MAX) mem_type = find_memory_type(req.memoryTypeBits, 0);
+        }
+    }
     bool prefers_dedicated = false, requires_dedicated = false;
-    if (((placer && placer->place) || allocator_) && mem_type != UINT32_MAX && vkGetImageMemoryRequirements2) {
+    if (!placed && ((placer && placer->place) || allocator_) && mem_type != UINT32_MAX && vkGetImageMemoryRequirements2) {
         VkMemoryDedicatedRequirements dr{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS};
         VkMemoryRequirements2 r2{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
         r2.pNext = &dr;
@@ -2702,8 +3126,7 @@ bool VkContext::create_image(
         requires_dedicated = dr.requiresDedicatedAllocation == VK_TRUE;
     }
 
-    bool placed = false;  // in the placer's memory (a MTLHeap's block)
-    if (placer && placer->place && mem_type != UINT32_MAX) {
+    if (!placed && placer && placer->place && mem_type != UINT32_MAX) {
         MemoryPlaceRequest pr;
         pr.handle = reinterpret_cast<uint64_t>(out_img.image);
         pr.req = req;
@@ -2786,6 +3209,81 @@ bool VkContext::create_image(
     out_img.depth = ici.extent.depth;
     out_img.mip_levels = ici.mipLevels;
     out_img.array_layers = ici.arrayLayers;
+    out_img.current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    return true;
+}
+
+bool VkContext::create_dmabuf_image(uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage,
+                                    VkAllocatedImage& out_img, DmaBuf& out_buf) {
+    out_img = {};
+    out_buf = {};
+    if (device_ == VK_NULL_HANDLE || !has_dmabuf_export_) return false;
+    const auto get_fd = reinterpret_cast<PFN_vkGetMemoryFdKHR>(vkGetDeviceProcAddr(device_, "vkGetMemoryFdKHR"));
+    if (!get_fd) return false;
+
+    const uint64_t linear = 0;  // DRM_FORMAT_MOD_LINEAR
+    VkImageDrmFormatModifierListCreateInfoEXT mods{VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT};
+    mods.drmFormatModifierCount = 1;
+    mods.pDrmFormatModifiers = &linear;
+    VkExternalMemoryImageCreateInfo ext{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
+    ext.pNext = &mods;
+    ext.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ici.pNext = &ext;
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = format;
+    ici.extent = {std::max(1u, width), std::max(1u, height), 1};
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+    ici.usage = usage;
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (const VkResult r = vkCreateImage(device_, &ici, nullptr, &out_img.image); r != VK_SUCCESS) {
+        MLR_LOGE(kTag, "create_dmabuf_image: vkCreateImage %ux%u VkFormat %d failed (VkResult %d)", width, height,
+                 static_cast<int>(format), static_cast<int>(r));
+        out_img.image = VK_NULL_HANDLE;
+        return false;
+    }
+    VkMemoryRequirements req{};
+    vkGetImageMemoryRequirements(device_, out_img.image, &req);
+    VkMemoryDedicatedAllocateInfo ded{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+    ded.image = out_img.image;
+    VkExportMemoryAllocateInfo exp{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};
+    exp.pNext = &ded;
+    exp.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    mai.pNext = &exp;
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (mai.memoryTypeIndex == UINT32_MAX || alloc_memory(mai, out_img.memory, kAllocImage) != VK_SUCCESS) {
+        MLR_LOGE(kTag, "create_dmabuf_image: no exportable memory for %ux%u", width, height);
+        out_img.memory = VK_NULL_HANDLE;
+        destroy_image(out_img);
+        return false;
+    }
+    out_img.alloc_bytes = req.size;
+    mem_images_.fetch_add(req.size, std::memory_order_relaxed);
+    VkMemoryGetFdInfoKHR gfi{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR};
+    gfi.memory = out_img.memory;
+    gfi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    if (vkBindImageMemory(device_, out_img.image, out_img.memory, 0) != VK_SUCCESS ||
+        get_fd(device_, &gfi, &out_buf.fd) != VK_SUCCESS) {
+        MLR_LOGE(kTag, "create_dmabuf_image: binding or exporting the memory of %ux%u failed", width, height);
+        out_buf.fd = -1;
+        destroy_image(out_img);
+        return false;
+    }
+    // Plane 0 of a DRM-modifier image (single plane formats).
+    VkImageSubresource sub{VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT, 0, 0};
+    VkSubresourceLayout layout{};
+    vkGetImageSubresourceLayout(device_, out_img.image, &sub, &layout);
+    out_buf.offset = layout.offset;
+    out_buf.pitch = layout.rowPitch;
+    out_img.format = format;
+    out_img.width = ici.extent.width;
+    out_img.height = ici.extent.height;
     out_img.current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     return true;
 }
@@ -2879,6 +3377,34 @@ bool VkContext::create_linear_alias_image(const VkAllocatedBuffer& buf, VkDevice
     out_img.mip_levels = 1;
     out_img.array_layers = 1;
     out_img.current_layout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+    return true;
+}
+
+bool VkContext::uncompressed_image_requirements(VkImageType type, VkFormat format, VkExtent3D extent, uint32_t mips,
+                                                uint32_t layers, VkSampleCountFlagBits samples,
+                                                VkImageUsageFlags usage, VkImageCreateFlags flags,
+                                                VkMemoryRequirements& out) {
+    if (device_ == VK_NULL_HANDLE || format == VK_FORMAT_UNDEFINED) return false;
+    VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ici.flags = flags;
+    ici.imageType = type;
+    ici.format = format;
+    ici.extent = {std::max(1u, extent.width), std::max(1u, extent.height), std::max(1u, extent.depth)};
+    ici.mipLevels = std::max(1u, mips);
+    ici.arrayLayers = type == VK_IMAGE_TYPE_3D ? 1u : std::max(1u, layers);
+    ici.samples = samples;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = usage;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImageCompressionControlEXT icc{VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT};
+    if (has_img_compression_query_) {
+        icc.flags = VK_IMAGE_COMPRESSION_DISABLED_EXT;
+        ici.pNext = &icc;
+    }
+    VkImage img = VK_NULL_HANDLE;
+    if (vkCreateImage(device_, &ici, nullptr, &img) != VK_SUCCESS) return false;
+    vkGetImageMemoryRequirements(device_, img, &out);
+    vkDestroyImage(device_, img, nullptr);
     return true;
 }
 

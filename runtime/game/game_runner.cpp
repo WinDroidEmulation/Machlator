@@ -48,6 +48,7 @@
 #include "../audio/audio_shim.hpp"
 #include "../core/device_info.hpp"
 #include "../core/logger.hpp"
+#include "../core/memory_fault_hook.hpp"
 #include "../core/trampoline_pool.hpp"
 #include "../darwin/darwin_abi.hpp"
 #include "../darwin/playfab_party_stub.hpp"
@@ -62,6 +63,8 @@
 #include "../frameworks/frameworks_core.hpp"
 #include "../frameworks/frameworks_ext.hpp"
 #include "../frameworks/host_net.hpp"
+#include "../frameworks/steam_cloud.hpp"
+#include "../graphics/gl/gl_api.hpp"
 #include "../graphics/metal/metal_api.hpp"
 #include "../graphics/metal/metal_runtime_particles.hpp"
 #include "../graphics/metal/metal_shaders.hpp"
@@ -151,12 +154,36 @@ struct LaunchScriptSettings {
 };
 LaunchScriptSettings g_launch_script;  // guarded by g_store_args_mtx
 std::vector<std::string> g_script_args;  // this start's launch-script arguments (set before main, read once)
+std::vector<std::string> g_library_path;  // folders of its DYLD_LIBRARY_PATH (DyldRuntime::set_library_path)
+
+// The entries of a DYLD_LIBRARY_PATH. A relative one is kept twice: from the script's working folder, where the game is
+// started, and as it is, from wherever the game's working folder is later (Mono changes it before it loads anything).
+std::vector<std::string> library_path_dirs(const std::string& value, const std::string& base) {
+    std::vector<std::string> out;
+    for (size_t at = 0; at <= value.size();) {
+        const size_t end = std::min(value.find(':', at), value.size());
+        const std::string dir = value.substr(at, end - at);
+        at = end + 1;
+        if (dir.empty()) continue;
+        if (dir[0] != '/') out.push_back((std::filesystem::path(base) / dir).lexically_normal().string());
+        out.push_back(dir);
+    }
+    return out;
+}
 // This start's log file (RunnerConfig::log_file_path): Unity players get their own log next to it (run_game_main).
 std::string g_run_log_path;
 LaunchScriptSettings take_launch_script() {
     std::lock_guard lk(g_store_args_mtx);
     LaunchScriptSettings out;
     std::swap(out, g_launch_script);
+    return out;
+}
+// set_user_env: the debug settings' own variables for the next start. Guarded by g_store_args_mtx.
+std::vector<std::pair<std::string, std::string>> g_user_env;
+std::vector<std::pair<std::string, std::string>> take_user_env() {
+    std::lock_guard lk(g_store_args_mtx);
+    std::vector<std::pair<std::string, std::string>> out;
+    out.swap(g_user_env);
     return out;
 }
 loader::DyldRuntime* g_dyld_for_crash = nullptr;
@@ -462,6 +489,16 @@ bool g_prev_saved[NSIG] = {};
 std::atomic<pid_t> g_crash_tid{0};      // thread writing the report; 0 = none yet
 std::atomic<bool> g_crash_report_done{false};
 
+// A finished report lets its thread write another one (report_fault, the trace path): a guest's own signals are not
+// crashes and can come one after the other on one thread - No Man's Sky's HttpClient probes with SIGILL, the game
+// then takes a SIGSEGV, each wants its own report. Nothing is released while a report is being written, so a report
+// that faults into itself still stops at the first line.
+void release_report_gate() {
+    if (!g_crash_report_done.load(std::memory_order_acquire)) return;
+    pid_t self = static_cast<pid_t>(gettid());
+    g_crash_tid.compare_exchange_strong(self, 0, std::memory_order_acq_rel);
+}
+
 bool is_real_handler(const struct sigaction& sa) {
     return (sa.sa_flags & SA_SIGINFO) ? sa.sa_sigaction != nullptr
                                       : (sa.sa_handler != SIG_DFL && sa.sa_handler != SIG_IGN);
@@ -488,28 +525,17 @@ void chain_to_previous(int sig, siginfo_t* info, void* uctx) {
     }
 }
 
-void crash_handler(int sig, siginfo_t* info, void* uctx_raw) {
-    const int saved_errno = errno;
+// The runtime's crash report for a fatal signal: the faulting thread, every general register, the guest call chain,
+// the memory at the registers, the game's file IO and the pipeline(s) in flight. Written for the runtime's own
+// handlers, and - with MACHLATOR_TRACE_SIGNALS=1 - for a fatal signal a guest handler takes
+// (runtime/darwin/darwin_signals.cpp): that handler gets no siginfo and more than one has hung instead of writing its
+// own dump (No Man's Sky 4.70 blocks in pthread_mutex_lock inside it), so this report is then all there is.
+// `follow_up`: the sentence the report ends with (caller-supplied; nullptr = the runtime's own handler).
+// Async-signal-safe: raw log writes, probe-pipe reads, no locks.
+void write_fault_report(int sig, void* info_raw, void* uctx_raw, const char* follow_up) {
+    auto* info = static_cast<siginfo_t*>(info_raw);
     auto* uc = static_cast<ucontext_t*>(uctx_raw);
-#if defined(__aarch64__)
-    // A call into the zeroed data slot of an unresolved import (a function the image only took the address of): not
-    // a crash, the call goes to the logging trampoline ("CALL UNRESOLVED ...", returns 0) with its own return address.
-    if (uc && (sig == SIGSEGV || sig == SIGILL || sig == SIGBUS)) {
-        uint64_t x16 = 0, new_pc = 0;
-        if (redirect_data_slot_call(static_cast<uintptr_t>(uc->uc_mcontext.pc), &x16, &new_pc)) {
-            uc->uc_mcontext.regs[16] = x16;
-            uc->uc_mcontext.pc = new_pc;
-            errno = saved_errno;
-            return;
-        }
-    }
-#endif
-    // A fault in the guest's JIT code that the guest's own handler turns into an exception (Mono: a managed
-    // NullReferenceException): not a crash either.
-    if (darwin::guest_fault_dispatch(sig, info, uctx_raw)) {
-        errno = saved_errno;
-        return;
-    }
+    const int saved_errno = errno;
     const auto self = static_cast<pid_t>(gettid());
     // The KGSL power setting outlives the process: put it back first, whatever happens below.
     gfx::vk::restore_gpu_power_signal_safe();
@@ -533,7 +559,6 @@ void crash_handler(int sig, siginfo_t* info, void* uctx_raw) {
 #endif
         }
         errno = saved_errno;
-        chain_to_previous(sig, info, uctx_raw);
         return;
     }
 #if defined(__aarch64__)
@@ -618,12 +643,50 @@ void crash_handler(int sig, siginfo_t* info, void* uctx_raw) {
     }
     // A fault inside the Vulkan driver's shader compiler: name the pipeline(s) and dump the SPIR-V.
     gfx::metal::report_pipelines_in_flight(static_cast<int>(self), g_crash_dump_dir, emit_crash_line);
-    if (sig != SIGALRM) {
+    if (follow_up) {
+        emit_crash_line(follow_up);
+    } else if (sig != SIGALRM) {
         emit_crash_line("  (the signal goes on to the system's crash handler: the tombstone has every thread)\n");
     }
     int fd = get_log_file_fd();
     if (fd >= 0) ::fsync(fd);
     g_crash_report_done.store(true, std::memory_order_release);
+    errno = saved_errno;
+}
+
+// The runtime's own handler for the fatal signals in kCrashSignals: two fault kinds that are not crashes go first (a
+// call into an unresolved import's data slot, a fault in JIT code the guest turns into an exception), then
+// report_fault writes the report, and the signal goes on to the action before ours (debuggerd: the tombstone).
+void crash_handler(int sig, siginfo_t* info, void* uctx_raw) {
+    const int saved_errno = errno;
+    // Memory the runtime backs at its first touch (sparse placement heaps): backed now, the access runs again.
+    if (sig == SIGSEGV && info && info->si_code == SEGV_ACCERR) {
+        if (auto hook = core::g_memory_fault_hook.load(std::memory_order_acquire); hook && hook(info->si_addr)) {
+            errno = saved_errno;
+            return;
+        }
+    }
+    auto* uc = static_cast<ucontext_t*>(uctx_raw);
+#if defined(__aarch64__)
+    // A call into the zeroed data slot of an unresolved import (a function the image only took the address of): not
+    // a crash, the call goes to the logging trampoline ("CALL UNRESOLVED ...", returns 0) with its own return address.
+    if (uc && (sig == SIGSEGV || sig == SIGILL || sig == SIGBUS)) {
+        uint64_t x16 = 0, new_pc = 0;
+        if (redirect_data_slot_call(static_cast<uintptr_t>(uc->uc_mcontext.pc), &x16, &new_pc)) {
+            uc->uc_mcontext.regs[16] = x16;
+            uc->uc_mcontext.pc = new_pc;
+            errno = saved_errno;
+            return;
+        }
+    }
+#endif
+    // A fault in the guest's JIT code that the guest's own handler turns into an exception (Mono: a managed
+    // NullReferenceException): not a crash either.
+    if (darwin::guest_fault_dispatch(sig, info, uctx_raw)) {
+        errno = saved_errno;
+        return;
+    }
+    write_fault_report(sig, info, uctx_raw, nullptr);
     if (sig == SIGALRM) _exit(128 + sig);  // the test timer ends the run quietly, as before
     errno = saved_errno;
     chain_to_previous(sig, info, uctx_raw);
@@ -1568,10 +1631,18 @@ GamePaths prepare_process(const RunnerConfig& cfg, GameProfile* profile) {
     }
     {
         // The bundle's launch script (launcher.sh, Launch.sh), read by the launcher as data: its variables, working
-        // folder and arguments. Variables are set in this process (the game's own); DYLD_* ones are logged only: the
-        // runtime's loader finds a game's libraries next to its executable and in its bundle by itself.
+        // folder and arguments. Variables are set in this process (the game's own); of the DYLD_* ones the runtime's loader
+        // takes DYLD_LIBRARY_PATH, the others are logged only.
         LaunchScriptSettings ls = take_launch_script();
         for (const auto& [k, v] : ls.env) {
+            if (k == "DYLD_LIBRARY_PATH") {
+                g_library_path = library_path_dirs(v, ls.cwd.empty() ? cfg.game_root : ls.cwd);
+                std::string shown;
+                for (const std::string& d : g_library_path) shown += (shown.empty() ? "" : ", ") + d;
+                MLR_LOGI(kTag, "Launch script: %s=%s (libraries are also looked for in: %s)", k.c_str(), v.c_str(),
+                         shown.empty() ? "nothing" : shown.c_str());
+                continue;
+            }
             if (k.rfind("DYLD_", 0) == 0) {
                 MLR_LOGI(kTag, "Launch script: %s=%s (handled by the runtime's loader, not set)", k.c_str(), v.c_str());
                 continue;
@@ -1587,6 +1658,11 @@ GamePaths prepare_process(const RunnerConfig& cfg, GameProfile* profile) {
             }
         }
         g_script_args = std::move(ls.args);
+        // The player's own variables from the debug settings, after the script's so they win.
+        for (const auto& [k, v] : take_user_env()) {
+            setenv(k.c_str(), v.c_str(), 1);
+            MLR_LOGI(kTag, "Debug variable: %s=%s", k.c_str(), v.c_str());
+        }
     }
 
     darwin::set_path_mappings(cfg.game_root, cfg.data_dir);
@@ -1730,6 +1806,7 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m, GameProfi
     mdo.args_ring_delay = m.args_ring_delay;
     // Launcher Debug "Draw bounds check" (Adreno 830 DEVICE_LOST hunt): logged by the Metal layer when it turns on.
     mdo.draw_bounds_check = (cfg.ab_flags & RunnerConfig::kExpDrawBounds) != 0;
+    mdo.placement_heap_textures = (cfg.ab_flags & RunnerConfig::kExpHeapTextures) != 0;
     mdo.slot_quarantine = m.slot_quarantine;
     // 0.1.76 launcher Debug switch of the texture garbage hunt (Lies of P / Stray).
     if (cfg.ab_flags & RunnerConfig::kExpBarriersAll) mdo.sync_test_sites |= 15u;  // rpbegin, rpend, dispatch, blit
@@ -2038,6 +2115,7 @@ void register_host_symbols(loader::SymbolResolver& resolver, loader::DyldRuntime
     frameworks::register_discord_stub(resolver, dyld, discord_stub);
     audio::register_audio_shims(resolver);
     gfx::metal::register_metal_framework(resolver, &vk_ctx);
+    gfx::gl::register_opengl_framework(resolver, &vk_ctx);
 }
 
 // Android (targetSdk 30+) gives every malloc() pointer a tag in the top byte (0xb4..., "tagged pointers", TBI); on
@@ -2302,6 +2380,7 @@ loader::LoadedImage* load_game_image(const std::string& exe_path, loader::DyldRu
     if (profile) profile->patch_image(gi);
     strengthen_acquire_loads(main_img);
     objc::register_macho_objc_metadata(*main_img);
+    run_classes_hooks(*main_img);
     if (profile) profile->image_ready(gi);
     return main_img;
 }
@@ -2417,6 +2496,18 @@ void enter_exec_program(const ExecRequest& request, const RunnerConfig& cfg, Gam
 
 }  // namespace
 
+// The crash report of the handlers above, for a fatal signal that a guest crash handler takes
+// (MACHLATOR_TRACE_SIGNALS=1, runtime/darwin/darwin_signals.cpp). Such a handler is installed with a plain
+// handler(int): it gets no siginfo, so it cannot say where the fault was, and more than one has hung instead of
+// writing its own dump (No Man's Sky 4.70 blocks in pthread_mutex_lock inside it). Written before that handler runs;
+// async-signal-safe, like the handlers themselves.
+void report_fault(int sig, void* info_raw, void* uctx_raw, const char* follow_up) {
+    // A signal a guest handler takes is not a crash, and one thread can take several of them (an app's own probes):
+    // each gets its own report once the previous one finished.
+    if (follow_up) release_report_gate();
+    write_fault_report(sig, info_raw, uctx_raw, follow_up);
+}
+
 void copy_game_log(const std::string& path, const char* tag) { game_log_copy().start(path, tag); }
 
 void set_relaunch_sink(void (*sink)(const char* request_file)) { g_relaunch_sink = sink; }
@@ -2433,6 +2524,11 @@ void set_launch_script(std::vector<std::string> args, std::vector<std::pair<std:
     g_launch_script.args = std::move(args);
     g_launch_script.env = std::move(env);
     g_launch_script.cwd = std::move(cwd);
+}
+
+void set_user_env(std::vector<std::pair<std::string, std::string>> env) {
+    std::lock_guard lk(g_store_args_mtx);
+    g_user_env = std::move(env);
 }
 
 void set_hdr_output_setting(bool on) {
@@ -2494,6 +2590,7 @@ int run_game(const RunnerConfig& cfg) {
     loader::SymbolResolver& resolver = world->resolver;
     loader::DyldRuntime& dyld = world->dyld;
     g_dyld_for_crash = &dyld;
+    dyld.set_library_path(g_library_path);
     // When the world ends with this function, a late crash report must not read it.
     struct ClearDyld {
         const std::unique_ptr<GameWorld>& world;
@@ -2520,6 +2617,7 @@ int run_game(const RunnerConfig& cfg) {
         profile_image(cfg, img);
         strengthen_acquire_loads(&img);
         objc::register_macho_objc_metadata(img);
+        run_classes_hooks(img);
         MLR_LOGI(kTag, "ObjC metadata of %s registered", img.parsed.path.c_str());
     });
     // The Mac's en0 address for a Mac App Store game's receipt check (game setting; empty = no en0).
@@ -2548,6 +2646,8 @@ int run_game(const RunnerConfig& cfg) {
     // offline fallbacks of the same names above.
     frameworks::register_host_net_shims(resolver);
     if (warm_up_pso_library(cfg, engine ? engine->shader_libraries(paths.bundle_dir) : std::vector<std::string>{})) return 0;
+    // Steam Cloud saves into the home before the game reads them (MACHLATOR_CLOUD_SAVES=download, Steam mode only).
+    frameworks::steam_cloud_before_start(cfg.data_dir);
     if (!markers.no_shader_pretranslate) {
         // After the warm-up (which needs the cores) and in parallel with the game's start: every shader of the shader
         // caches the profile names goes into the SPIR-V cache, once per cache variant.

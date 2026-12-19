@@ -1619,6 +1619,17 @@ void dstr_ctor_sub(DarwinString* self, const DarwinString* other, size_t pos, si
     self->assign_bytes(other->data() + pos, std::min(n, osz - pos));
 }
 DarwinString d_to_string_d(double v) { return darwin_to_string_fmt("%f", v); }
+// std::filesystem::temp_directory_path: a path, which is one string in Apple's layout, returned through x8 like the
+// to_string results. TMPDIR (the runner sets one inside the game's data), as libc++ reads it; the error_code is left as
+// the caller made it (success). Assassin's Creed Shadows imports it (2026-12-18).
+DarwinString d_temp_directory_path(void* /*error_code*/) {
+    const char* dir = std::getenv("TMPDIR");
+    if (!dir || !*dir) dir = "/data/local/tmp";
+    DarwinString out;
+    out.init_empty();
+    out.assign_bytes(dir, std::strlen(dir));
+    return out;
+}
 char g_placeholder_1 = 0;  // std::placeholders::_1: an empty object, only its address is used
 
 
@@ -2308,6 +2319,8 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZNSt3__113basic_filebufIcNS_11char_traitsIcEEEC1Ev", &ThisReturning<&_ZNSt6__ndk113basic_filebufIcNS_11char_traitsIcEEEC1Ev>::call);
     reg("__ZNSt3__113basic_filebufIcNS_11char_traitsIcEEED1Ev", &ThisReturning<&_ZNSt6__ndk113basic_filebufIcNS_11char_traitsIcEEED1Ev>::call);
     reg("__ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE4openEPKcj", &d_filebuf_open);
+    // char is signed on Apple arm64, unsigned here.
+    reg("__ZNSt3__16__sortIRNS_6__lessIccEEPcEEvT0_S5_T_", &d_sort_less<signed char>);
     reg("__ZNSt3__16__sortIRNS_6__lessIaaEEPaEEvT0_S5_T_", &d_sort_less<signed char>);
     reg("__ZNSt3__16__sortIRNS_6__lessIddEEPdEEvT0_S5_T_", &d_sort_less<double>);
     reg("__ZNSt3__16__sortIRNS_6__lessIffEEPfEEvT0_S5_T_", &d_sort_less<float>);
@@ -2533,6 +2546,13 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
         &dstr_insert_iter_char);
     reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC1ERKS5_", &ThisReturning<&dstr_ctor_copy>::call);
     reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC1ERKS5_mmRKS4_", &ThisReturning<&dstr_ctor_sub>::call);
+    // The base-object forms (C2 / D2) of the same constructors and destructor: basic_string has no virtual base, so they
+    // are the complete-object ones. Assassin's Creed Shadows calls C2 of the substring constructor (2026-12-18: it was
+    // unresolved, the string stayed unset and the next strlen faulted on 0).
+    reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC2ERKS5_", &ThisReturning<&dstr_ctor_copy>::call);
+    reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC2ERKS5_mmRKS4_", &ThisReturning<&dstr_ctor_sub>::call);
+    reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED2Ev", &ThisReturning<&dstr_dtor>::call);
+    reg("__ZNSt3__14__fs10filesystem21__temp_directory_pathEPNS_10error_codeE", &d_temp_directory_path);
     reg("__ZNKSt3__121__basic_string_commonILb1EE20__throw_length_errorEv",
         +[](const void*) { std::__throw_length_error("basic_string"); });
     reg("__ZNKSt3__121__basic_string_commonILb1EE20__throw_out_of_rangeEv",  // IL2CPP's GameAssembly.dylib
@@ -2599,6 +2619,8 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZTVSt9exception", ndk_ztv_exception);
     reg("__ZNSt9exceptionD1Ev", &ThisReturning<&ndk_exception_d1>::call);
     reg("__ZSt15set_new_handlerPFvvE", &ndk_set_new_handler);
+    // The handler is the game's own code, called by the host's std::terminate as on a Mac.
+    reg("__ZSt13set_terminatePFvvE", +[](std::terminate_handler h) { return std::set_terminate(h); });
     reg("___cxa_get_exception_ptr", &ndk_cxa_get_exception_ptr);
     // std::wstring, the wchar_t streams, locales and facets, stream positions.
     add_host_streambuf_vtable(apple_stringbuf_vtable() + 2);

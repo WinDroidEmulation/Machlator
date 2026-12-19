@@ -112,10 +112,23 @@ class DmgInstaller(
         /** Files of the bundle the publisher's list does not cover (their contents are checked by [crc] alone). */
         val unsealedFiles: Int,
         val unsealedBytes: Long,
+        /** For the log when files differ: how each of them lies in the volume, and how the ones that match lie. */
+        val mismatchNotes: String = "",
     )
 
     /** The result of the last check in [run] (null: none was made in this object's life). */
     @Volatile var lastVerified: Verified? = null
+
+    /**
+     * The player's choice (launcher setting, off by default): an image whose files differ from their publisher's hashes
+     * is installed all the same, as the image holds them, provided the image's own checksum holds (it is whole, and
+     * unpacked right). Without a checksum in the image a difference may be damage, and it is refused as before.
+     * Seen with Assassin's Creed Shadows (2026-12-18): 15 sound patch files empty in an image that is otherwise exact.
+     */
+    @Volatile var acceptSealMismatch = false
+
+    /** The files that differed from their publisher's hashes and were installed all the same ([acceptSealMismatch]). */
+    @Volatile var acceptedMismatch: List<String> = emptyList()
         private set
 
     /** Links that could not be made as copies at the end of [run] (see [BundleLinks.materialize]). */
@@ -469,6 +482,21 @@ class DmgInstaller(
         }
         sealHook?.invoke(want)
 
+        // Files the volume lists as empty while their publisher's hash is not the hash of nothing: they cannot match,
+        // and that is known before a single byte is read (Assassin's Creed Shadows, 2026-12-18: 15 sound patch files of
+        // 0 bytes, found only after a 35-minute pass). Told at once, with how the volume stores them.
+        val emptyHash = java.security.MessageDigest.getInstance("SHA-256").digest()
+        val emptyButSigned = plan.files.filter { f -> !f.packed && f.size == 0L && want[f.path]?.contentEquals(emptyHash) == false }
+        // With [acceptSealMismatch] the whole pass still runs: the image's checksum decides afterwards.
+        if (emptyButSigned.isNotEmpty() && !acceptSealMismatch) {
+            throw InstallException("${emptyButSigned.size} of ${want.size} files read from the image do not match the hashes their " +
+                "publisher signed: the volume lists them as empty, while the publisher signed them with contents (first: " +
+                "${emptyButSigned.first().path}). The image was changed after the game was signed, or this version reads its " +
+                "file system wrongly. Nothing was changed. " + emptyButSigned.take(40).joinToString("; ") { f ->
+                    "${f.path}: " + (items[f.path]?.let { fs.describe(it) } ?: "not in the volume's listing")
+                })
+        }
+
         val digests = arrayOfNulls<java.security.MessageDigest>(plan.files.size)
         val fed = LongArray(plan.files.size)          // bytes of the file hashed so far
         val outOfOrder = BooleanArray(plan.files.size) // its pieces do not come in the order of the volume: hashed apart
@@ -577,7 +605,41 @@ class DmgInstaller(
             if (!got.contentEquals(wanted)) mismatched += f.path
         }
         val unsealed = plan.files.filter { !want.containsKey(it.path) }
-        Verified(part.crc32?.let { crc.value == it }, sealFiles, sealBytes, mismatched, unsealed.size, unsealed.sumOf { it.size })
+        Verified(part.crc32?.let { crc.value == it }, sealFiles, sealBytes, mismatched, unsealed.size, unsealed.sumOf { it.size },
+            if (mismatched.isEmpty()) "" else mismatchNotes(plan, want, mismatched.toHashSet(), outOfOrder))
+    }
+
+    /**
+     * How the files that differ from their publisher's hashes lie in the volume, next to the ones that match: whether
+     * the differing ones have something in common (very large, in many pieces, with holes, read out of order) that
+     * points at this reader, or nothing that sets them apart (then the files were more likely changed after signing,
+     * e.g. patched in place by a launcher, or the image is damaged where its checksum does not reach).
+     */
+    private fun mismatchNotes(plan: Plan, want: Map<String, ByteArray>, bad: Set<String>, outOfOrder: BooleanArray): String {
+        val count = IntArray(plan.files.size)
+        val stored = LongArray(plan.files.size)
+        for (x in plan.pieces) {
+            count[x.file]++
+            stored[x.file] += x.len
+        }
+        fun describe(i: Int): String {
+            val f = plan.files[i]
+            return "${f.path} (${f.size} bytes, ${if (f.packed) "compressed" else "${count[i]} pieces, ${f.size - stored[i]} bytes of holes" +
+                (if (outOfOrder[i]) ", out of volume order" else "")})"
+        }
+        val sb = StringBuilder()
+        val badIdx = plan.files.indices.filter { plan.files[it].path in bad }
+        sb.append("differ: ").append(badIdx.take(40).joinToString("; ") { describe(it) })
+        val good = plan.files.indices.filter { want.containsKey(plan.files[it].path) && plan.files[it].path !in bad }
+        if (good.isNotEmpty()) {
+            val big = good.maxByOrNull { plan.files[it].size }!!
+            val split = good.maxByOrNull { count[it] }!!
+            sb.append(" | match: ").append(good.size).append(" files; largest ").append(describe(big))
+                .append("; most pieces ").append(describe(split))
+                .append("; with holes ").append(good.count { !plan.files[it].packed && plan.files[it].size > stored[it] })
+                .append("; out of volume order ").append(good.count { outOfOrder[it] })
+        }
+        return sb.toString()
     }
 
     // ---------------------------------------------------------------- running
@@ -681,10 +743,19 @@ class DmgInstaller(
                     throw InstallException("the image does not match its own checksum: it is damaged (an incomplete download?) " +
                         "or holds data this version unpacks wrongly. Nothing was changed.")
                 }
-                if (v.mismatched.isNotEmpty()) {
+                if (v.mismatched.isNotEmpty() && acceptSealMismatch && v.crc == true) {
+                    // The player's choice: installed as the image holds them (the run's log names them).
+                    acceptedMismatch = v.mismatched
+                } else if (v.mismatched.isNotEmpty()) {
+                    if (acceptSealMismatch) {
+                        throw InstallException("${v.mismatched.size} of ${v.sealFiles} files read from the image do not match the " +
+                            "hashes their publisher signed, and the image carries no checksum of its own to show that it is whole: " +
+                            "it is not installed even with \"install all the same\" on (first: ${v.mismatched.first()}). Nothing was changed.")
+                    }
                     throw InstallException("${v.mismatched.size} of ${v.sealFiles} files read from the image do not match the hashes " +
                         "their publisher signed (first: ${v.mismatched.first()}): the image is damaged, or this version reads its " +
-                        "file system wrongly. Nothing was changed.")
+                        "file system wrongly. Nothing was changed. Checksum of the image: " +
+                        "${when (v.crc) { true -> "holds"; false -> "fails"; null -> "none in the image" }}; ${v.mismatchNotes}")
                 }
             }
             state.verified = true
@@ -877,6 +948,7 @@ class DmgInstaller(
             val out = File(plan.dest, f.path)
             if (out.length() != f.size) throw InstallException("${f.path} is ${out.length()} bytes instead of ${f.size}")
         }
+        if (acceptSealMismatch) leftOutEmpty = removeEmptyButSigned(plan)
         // Links of the bundle, as copies of what they point at. Made anew on every pass through here, so a run that was
         // stopped in the middle leaves nothing half-copied.
         linksNotMade = BundleLinks.materialize(plan.dest, plan.links)
@@ -884,6 +956,33 @@ class DmgInstaller(
         writeState(state)
         return finish(plan, progress)
     }
+
+    /**
+     * With [acceptSealMismatch]: the files that are empty in the image while their publisher signed them with contents
+     * are taken out of the installed game again. An empty file where the game expects data is worse than none: Assassin's
+     * Creed Shadows (2026-12-18) read its empty sound patch "DataMacOS_shared_00_sound_eng_patch_01.forge" for good at
+     * the start (its reader asks again after an end of file), while a missing patch is what an unpatched game has: it
+     * looks for patch_01, patch_02 ... and stops at the first one that is not there. Read from the installed bundle's
+     * own signature list, so a run continued after a pause does it too.
+     */
+    private fun removeEmptyButSigned(plan: Plan): List<String> {
+        val seal = File(plan.dest, SEAL_PATH)
+        if (!seal.isFile || seal.length() > 64L * 1024 * 1024) return emptyList()
+        val files2 = runCatching { Plist.parseDict(seal.readBytes())["files2"] as? Map<*, *> }.getOrNull() ?: return emptyList()
+        val emptyHash = java.security.MessageDigest.getInstance("SHA-256").digest()
+        val removed = ArrayList<String>()
+        for ((rel, v) in files2) {
+            val hash = (v as? Map<*, *>)?.get("hash2") as? ByteArray ?: continue
+            if (rel !is String || hash.size != 32 || hash.contentEquals(emptyHash)) continue
+            val f = File(plan.dest, "Contents/$rel")
+            if (f.isFile && f.length() == 0L && f.delete()) removed += "Contents/$rel"
+        }
+        return removed
+    }
+
+    /** Files left out by [removeEmptyButSigned] in the last run (empty in the image, signed with contents). */
+    @Volatile var leftOutEmpty: List<String> = emptyList()
+        private set
 
     /** The last step, after the state says "finished": the rest of the image and the journal go. */
     private fun finish(plan: Plan, progress: (Long, Long) -> Unit): Outcome {

@@ -1451,7 +1451,13 @@ void register_iokit_hid(loader::SymbolResolver& resolver) {
         if (out) *out = nullptr;
         return kFFErrNoInterface;
     });
-    reg(ff, "_FFReleaseDevice", +[](void*) -> int32_t { return kFFErrNoInterface; });
+    for (const char* s : {"_FFReleaseDevice", "_FFDeviceCreateEffect", "_FFDeviceReleaseEffect", "_FFDeviceGetForceFeedbackCapabilities",
+                          "_FFDeviceGetForceFeedbackProperty", "_FFDeviceSetForceFeedbackProperty",
+                          "_FFDeviceSendForceFeedbackCommand", "_FFDeviceGetForceFeedbackState", "_FFEffectGetEffectStatus",
+                          "_FFEffectSetParameters", "_FFEffectGetParameters", "_FFEffectStart", "_FFEffectStop", "_FFEffectDownload",
+                          "_FFEffectUnload"}) {
+        reg(ff, s, +[](void*) -> int32_t { return kFFErrNoInterface; });
+    }
 }
 
 }  // namespace machlator::frameworks

@@ -4,7 +4,9 @@
 #include "air_module.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -173,6 +175,75 @@ void apply_function_constants(AirModule& mod, const std::string& fn_name) {
     }
 }
 
+// One value in words: what it is and its type, for a store the initializer cannot evaluate and for the trace below.
+std::string describe_value(const AirModule& mod, uint32_t id) {
+    if (id >= mod.values.size()) return "?";
+    const AirValue& v = mod.values[id];
+    const char* kind = v.kind == AirValue::Global  ? "global"
+                       : v.kind == AirValue::Param ? "param"
+                       : v.kind == AirValue::Inst  ? "instruction"
+                                                   : "const";
+    std::string ty = "?";
+    if (v.type_id < mod.types.size()) {
+        const AirType& t = mod.types[v.type_id];
+        ty = std::to_string(static_cast<int>(t.kind));
+        if (t.kind == AirType::Pointer && t.pointee < mod.types.size())
+            ty = "ptr to " + std::to_string(static_cast<int>(mod.types[t.pointee].kind));
+    }
+    char buf[112];
+    std::snprintf(buf, sizeof buf, "%s (type %s, const expr %d, %zu elems)", kind, ty.c_str(),
+                  static_cast<int>(v.ce_rec_code), v.elems.size());
+    return buf;
+}
+
+// A store the static initializer does not evaluate yet, in words: what the destination and the value are (an element
+// of an array global is an instruction, `getelementptr @table, 0, i`). Logged once per shader, so the support for
+// the next shape is written from what the game actually emits, not from a guess.
+std::string store_shape(const AirModule& mod, uint32_t dst_id, uint32_t val_id) {
+    return "a store to " + describe_value(mod, dst_id) + " of " + describe_value(mod, val_id);
+}
+
+// MACHLATOR_AIR_STATIC_INIT_TRACE=1: the instruction stream of the first static initializers that could not be
+// evaluated (record code, operation, explicit type and arguments, each argument described), so the shapes a game uses
+// are known before the interpreter grows support for them. 8 modules, 80 instructions each.
+bool static_init_trace_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("MACHLATOR_AIR_STATIC_INIT_TRACE");
+        return v && *v && std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
+void trace_static_init(const AirModule& mod, const std::vector<AirInst>& insts, const std::vector<AirValue>& locals,
+                       uint32_t base, const std::string& why) {
+    static std::atomic<int> s_traced{0};
+    if (s_traced.fetch_add(1) >= 8) return;
+    MLR_LOGW("AIRTRACE", "static init not run (%s): %zu instruction(s), %zu value(s), base %u", why.c_str(), insts.size(),
+             locals.size(), base);
+    int n = 0;
+    for (const AirInst& in : insts) {
+        if (++n > 80) {
+            MLR_LOGW("AIRTRACE", "  ... (%zu more)", insts.size() - 80);
+            break;
+        }
+        std::string args;
+        for (uint32_t a : in.args) {
+            if (!args.empty()) args += ", ";
+            std::string d;
+            if (a >= base && a - base < locals.size()) {
+                const AirValue& lv = locals[a - base];
+                d = "value #" + std::to_string(a - base) + " (type " + std::to_string(lv.type_id) + ")";
+            } else {
+                d = describe_value(mod, a);
+            }
+            args += std::to_string(a) + "(" + d + ")";
+        }
+        MLR_LOGW("AIRTRACE", "  rec %d op %d val %d type %d args %zu: %s", static_cast<int>(in.rec_code),
+                 static_cast<int>(in.op_kind), static_cast<int>(in.val_idx), static_cast<int>(in.explicit_type),
+                 in.args.size(), args.c_str());
+    }
+}
+
 // Evaluates the static initializer (straight-line scalar code: loads of globals, air.is_function_constant_defined,
 // integer / float arithmetic, compares, casts, selects, stores to globals). Its stores become the globals'
 // initializers. Anything else leaves every global as declared (logged).
@@ -199,8 +270,19 @@ void run_static_init(AirModule& mod, const std::string& fn_name, const std::vect
             id = cv->elems[0];
         }
         if (id >= base) {
-            if (id - base >= lv.size() || !lv[id - base].ok) return false;
-            out = lv[id - base];
+            if (id - base < lv.size() && lv[id - base].ok) {
+                out = lv[id - base];
+                return true;
+            }
+            if (id - base >= locals.size()) return false;
+            const AirValue& v = locals[id - base];
+            if (v.kind != AirValue::Const || v.ce_rec_code != 0 || !v.elems.empty() || !v.data_words.empty())
+                return false;
+            const ScalarKind k = scalar_kind(mod, v.type_id);
+            if (!k.ok) return false;
+            out.ok = true;
+            if (v.is_null || v.is_undef) return true;
+            out.bits = k.is_float && k.bits == 32 ? double_to_bits(v.f_val, k) : mask_bits(v.u_val, k.bits);
             return true;
         }
         if (id >= mod.values.size()) return false;
@@ -236,21 +318,123 @@ void run_static_init(AirModule& mod, const std::string& fn_name, const std::vect
         return true;
     };
     std::string why;
+    int skipped_stores = 0;  // stores through pointers the evaluator does not resolve (see the STORE case)
+    int elem_stores = 0;     // element-level stores into aggregate globals via constant GEP
+    auto value_of = [&](uint32_t id) -> const AirValue* {
+        if (id < base) return id < mod.values.size() ? &mod.values[id] : nullptr;
+        return id - base < locals.size() ? &locals[id - base] : nullptr;
+    };
+    // Resolves a constant GEP (CE_GEP=12 / CE_INBOUNDS_GEP=20, possibly wrapped in CE_CAST) rooted at a global
+    // with leading index 0 into `(global_id, sub-element index path)`.
+    auto resolve_global_gep = [&](uint32_t id, uint32_t& out_global, std::vector<uint32_t>& out_indices) -> bool {
+        out_indices.clear();
+        for (int depth = 0; depth < 4; ++depth) {
+            const AirValue* cv = value_of(id);
+            if (!cv || cv->kind != AirValue::Const || cv->ce_rec_code != 11 /* CE_CAST */ || cv->elems.size() != 1)
+                break;
+            id = cv->elems[0];
+        }
+        const AirValue* cv = value_of(id);
+        if (!cv || cv->kind != AirValue::Const || (cv->ce_rec_code != 12 && cv->ce_rec_code != 20) ||
+            cv->elems.size() < 3) {
+            return false;
+        }
+        uint32_t base_id = cv->elems[0];
+        for (int depth = 0; depth < 4; ++depth) {
+            const AirValue* bv = value_of(base_id);
+            if (!bv || bv->kind != AirValue::Const || bv->ce_rec_code != 11 || bv->elems.size() != 1) break;
+            base_id = bv->elems[0];
+        }
+        if (base_id >= mod.values.size() || mod.values[base_id].kind != AirValue::Global) return false;
+        // First GEP index dereferences the pointer to the global and must be 0.
+        Val idx0;
+        if (!get(cv->elems[1], idx0) || idx0.global != ~0u || idx0.bits != 0) return false;
+        for (size_t k = 2; k < cv->elems.size(); ++k) {
+            Val idx;
+            if (!get(cv->elems[k], idx) || idx.global != ~0u || idx.bits > 0xFFFFu) return false;
+            out_indices.push_back(static_cast<uint32_t>(idx.bits));
+        }
+        out_global = base_id;
+        return !out_indices.empty();
+    };
+    // Extracts raw scalar or vector component bit patterns from a constant or evaluated value.
+    auto extract_words = [&](uint32_t id, std::vector<uint64_t>& out_words) -> bool {
+        out_words.clear();
+        Val sv;
+        if (get(id, sv) && sv.global == ~0u) {
+            out_words.push_back(sv.bits);
+            return true;
+        }
+        const AirValue* cv = value_of(id);
+        if (!cv || cv->kind != AirValue::Const || cv->ce_rec_code != 0) return false;
+        if (cv->type_id >= mod.types.size()) return false;
+        const AirType& ct = mod.types[cv->type_id];
+        if (ct.kind != AirType::Vector || ct.elems.empty()) return false;
+        const ScalarKind ek = scalar_kind(mod, ct.elems[0]);
+        if (!ek.ok) return false;
+        if (cv->is_null || cv->is_undef) {
+            out_words.assign(ct.count, 0);
+            return !out_words.empty();
+        }
+        if (!cv->data_words.empty()) {
+            out_words.reserve(cv->data_words.size());
+            for (uint64_t w : cv->data_words) out_words.push_back(mask_bits(w, ek.bits));
+            return out_words.size() == ct.count;
+        }
+        if (!cv->elems.empty()) {
+            out_words.reserve(cv->elems.size());
+            for (uint32_t eid : cv->elems) {
+                Val ev;
+                if (!get(eid, ev) || ev.global != ~0u) return false;
+                out_words.push_back(ev.bits);
+            }
+            return out_words.size() == ct.count;
+        }
+        return false;
+    };
+    std::unordered_map<uint32_t, std::vector<AirModule::GlobalInitPatch>> patches;
     for (const AirInst& in : insts) {
         Val a, b, c, r;
         const uint32_t rt = in.val_idx != ~0u ? type_of(in.val_idx) : ~0u;
         const ScalarKind rk = scalar_kind(mod, rt);
         switch (in.rec_code) {
             case 20: /* LOAD */
-                if (in.args.empty() || !get(in.args[0], a) || a.global == ~0u || !rk.ok || !load_global(a.global, r)) {
-                    why = "a load that is not of a scalar global";
-                }
+                // A load that cannot be evaluated leaves its value unknown (ok = false): only a store that needs it
+                // fails then. A load through a pointer the interpreter does not resolve (a local, one of the
+                // initializer's parameters) reading nothing a global is made of must not discard the initializer.
+                if (!in.args.empty() && get(in.args[0], a) && a.global != ~0u && rk.ok) load_global(a.global, r);
                 break;
             case 24:
             case 44: /* STORE */
-                if (in.args.size() < 2 || !get(in.args[0], a) || a.global == ~0u || !get(in.args[1], b) ||
-                    b.global != ~0u || !scalar_kind(mod, mod.values[a.global].type_id).ok) {
-                    why = "a store that is not of a scalar to a global";
+                if (in.args.size() < 2) {
+                    why = "a store with " + std::to_string(in.args.size()) + " argument(s)";
+                    break;
+                }
+                if (const bool got_dst = get(in.args[0], a); !got_dst || a.global == ~0u) {
+                    // Check for a constant GEP into a global aggregate (e.g. Metal's static matrix/array constructors
+                    // storing each column vector into a zero-initialized global like `static const float3x3`).
+                    uint32_t pg = ~0u;
+                    std::vector<uint32_t> pidx;
+                    std::vector<uint64_t> pwords;
+                    if (resolve_global_gep(in.args[0], pg, pidx) && extract_words(in.args[1], pwords)) {
+                        patches[pg].push_back(AirModule::GlobalInitPatch{std::move(pidx), std::move(pwords)});
+                        ++elem_stores;
+                    } else {
+                        // A store through a pointer the interpreter does not resolve: a local, an alloca, or one of the
+                        // initializer's own parameters. Skip instead of discarding the whole initializer.
+                        ++skipped_stores;
+                    }
+                } else if (const bool got_val = get(in.args[1], b); !got_val) {
+                    why = "a store to " + describe_value(mod, in.args[0]) + " of " +
+                          describe_value(mod, in.args[1]) + " (value: no value)";
+                } else if (a.global != ~0u && b.global != ~0u &&
+                           type_of(a.global) == type_of(b.global)) {
+                    // A whole global copied over another (`store @table, @table2`, the aggregate tables Metal fills at
+                    // creation): the destination's initializer is the source's. Its value is resolved at lowering.
+                    mod.global_init_alias[a.global] = b.global;
+                } else if (a.global == ~0u || b.global != ~0u ||
+                           !scalar_kind(mod, mod.values[a.global].type_id).ok) {
+                    why = store_shape(mod, in.args[0], in.args[1]);
                 } else {
                     stores[a.global] = b.bits;
                 }
@@ -396,20 +580,29 @@ void run_static_init(AirModule& mod, const std::string& fn_name, const std::vect
         if (!why.empty()) break;
         if (in.val_idx != ~0u && in.val_idx >= base && in.val_idx - base < lv.size()) {
             if (!r.ok) {
-                why = "a value it cannot compute (record " + std::to_string(in.rec_code) + ")";
-                break;
+                // An uncomputed value is only fatal where a global is filled from it: a load the evaluator cannot
+                // follow (through a pointer it does not resolve) is left unknown, and a store that needs it fails.
+                if (in.rec_code != 20 /* LOAD */) {
+                    why = "a value it cannot compute (record " + std::to_string(in.rec_code) + ")";
+                    break;
+                }
+            } else {
+                lv[in.val_idx - base] = r;
             }
-            lv[in.val_idx - base] = r;
         }
         if (in.rec_code == 10) break;
     }
     if (!why.empty()) {
         MLR_LOGW("AIR2SPV", "%s: the static initializer (air.static_init) has %s: not run, the globals keep their "
                  "declared initializers", fn_name.c_str(), why.c_str());
+        if (static_init_trace_enabled()) trace_static_init(mod, insts, locals, base, why);
         return;
     }
     for (const auto& [g, bits] : stores) mod.global_init_words[g] = {bits};
-    MLR_LOGI("AIR2SPV", "%s: static initializer run: %zu global(s) set", fn_name.c_str(), stores.size());
+    for (auto& [g, ps] : patches) mod.global_init_patches[g] = std::move(ps);
+    MLR_LOGI("AIR2SPV", "%s: static initializer run: %zu global(s) set, %d element store(s), %zu copied, %d store(s) "
+             "through pointers skipped",
+             fn_name.c_str(), stores.size(), elem_stores, mod.global_init_alias.size(), skipped_stores);
 }
 
 }  // namespace
@@ -1224,6 +1417,32 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                         }
                         break;
                     }
+                    case 46: /* CMPXCHG: [ptr(vt), cmp(vt), new(v), volatile, ordering, ssid, fail ordering, weak, align] */ {
+                        if (ops.size() >= 3) {
+                            inst.args.push_back(vt());  // ptr
+                            inst.args.push_back(vt());  // cmp
+                            inst.args.push_back(v());   // new
+                            // The value is { T, i1 }: an unpacked literal struct of the module's type table.
+                            const uint32_t ct = type_of(inst.args[1]);
+                            bool found = false;
+                            for (uint32_t ti = 0; ti < mod.types.size() && !found; ++ti) {
+                                const AirType& st = mod.types[ti];
+                                if (st.kind != AirType::Struct || st.packed || st.elems.size() != 2 || st.elems[0] != ct ||
+                                    st.elems[1] >= mod.types.size()) {
+                                    continue;
+                                }
+                                const AirType& bt = mod.types[st.elems[1]];
+                                if (bt.kind == AirType::Int && bt.bits == 1) {
+                                    inst.explicit_type = ti;
+                                    found = true;
+                                }
+                            }
+                            if (!found && record_error.empty()) record_error = "CMPXCHG without its { T, i1 } type";
+                        } else if (record_error.empty()) {
+                            record_error = "Short CMPXCHG record (" + std::to_string(ops.size()) + " operands)";
+                        }
+                        break;
+                    }
                     case 15: /* UNREACHABLE */ {
                         produces_val = false;
                         ++func_inst_bb;
@@ -1237,7 +1456,7 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                             return;
                         }
                         // Anything else the decoder does not model fails the translation: skipping a record that
-                        // defines a value (CMPXCHG, VAARG, LANDINGPAD, the pre-LLVM-3.3 GEP / CMP forms, ...) shifts
+                        // defines a value (CMPXCHG_OLD, VAARG, LANDINGPAD, the pre-LLVM-3.3 GEP / CMP forms, ...) shifts
                         // every later relative operand id and gives wrong code that still validates; FENCE defines
                         // none but orders memory, which would be dropped (until cache v43 all of them were skipped
                         // with a debug-level log line).
@@ -1559,8 +1778,10 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                                     pm.arg_members.push_back(std::move(m));
                                 }
                             }
+                        } else if (s == "air.arg_name" && k + 1 < inode.elems.size()) {
+                            pm.arg_name = get_md_str(inode.elems[++k]);
                         } else if (s == "air.arg_type_name" && k + 1 < inode.elems.size()) {
-                            pm.type_name = get_md_str(inode.elems[k + 1]);
+                            pm.type_name = get_md_str(inode.elems[++k]);
                         } else if (s.size() > 6 && s.rfind("user(", 0) == 0 && s.back() == ')') {
                             pm.user_name = s.substr(5, s.size() - 6);
                         } else if (pm.semantic == "air.fragment_input" && s.rfind("generated(", 0) == 0) {
@@ -1595,6 +1816,19 @@ bool air_argument_buffer_layout(const MetallibFunction& fn, uint32_t buffer_inde
     }
     err = "no argument buffer at this buffer index";
     return false;
+}
+
+bool air_vertex_attributes(const MetallibFunction& fn, std::vector<AirVertexAttrInfo>& out) {
+    out.clear();
+    AirModule mod;
+    std::string err;
+    if (!decode_air_module(fn, mod, err)) return false;
+    for (const AirParamMeta& pm : mod.param_meta) {
+        if (pm.semantic == "air.vertex_input" && !pm.unused && pm.location_idx < 32) {
+            out.push_back({pm.location_idx, pm.arg_name, pm.type_name});
+        }
+    }
+    return true;
 }
 
 }  // namespace machlator::gfx::metal::air

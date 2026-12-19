@@ -55,7 +55,7 @@ fun main(args: Array<String>) {
         val v = probe.verifyImage(plan, { _, _ -> }) { false }
         check("a file that differs from its publisher's hash is noticed", v != null && v.mismatched == listOf(tampered),
             "changed $tampered, reported ${v?.mismatched}")
-        println("check with one wrong hash: reported ${v?.mismatched} (${(System.nanoTime() - t0) / 1_000_000_000} s)")
+        println("check with one wrong hash: reported ${v?.mismatched} (${(System.nanoTime() - t0) / 1_000_000_000} s); ${v?.mismatchNotes}")
     }
 
     var unpacking = false

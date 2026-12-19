@@ -57,6 +57,7 @@ struct UiWindow {
     void* default_view = nullptr;  // the content view made here for a dialog window, retained (see -contentView)
     std::string title;
     void* initial_responder = nullptr;
+    bool resize_told = false;      // told it is the screen's size (ui_take_shown_resizes)
 };
 
 std::mutex g_ui_mtx;
@@ -1700,7 +1701,13 @@ bool task_ditto(TaskObj* t, const std::vector<std::string>& args) {
 bool task_run_here(TaskObj* t) {
     if (!t) return false;
     std::string name = t->path.substr(t->path.rfind('/') + 1);
-    if (name != "ditto" && name != "xattr") return false;
+    // sh -c "sleep 3; open <app>": the game starts itself again once it has quit (shell_open.hpp).
+    std::vector<std::string> open;
+    if (name == "sh" || name == "bash" || name == "zsh") {
+        const std::vector<std::string> a = strings_of(t->arguments);
+        if (a.size() == 2 && a[0] == "-c") open = darwin::shell_open_command(a[1]);
+    }
+    if (name != "ditto" && name != "xattr" && open.empty()) return false;
     if (t->launched) return true;
     t->launched = true;
     static std::atomic<int> s_pid{4200};
@@ -1709,6 +1716,17 @@ bool task_run_here(TaskObj* t) {
         g_task_runs[t] = TaskRun{true, true, 0, s_pid.fetch_add(1)};
     }
     objc::retain_object(t);  // the running task's reference, given back by task_finished
+    if (!open.empty()) {
+        std::vector<char*> argv;
+        for (std::string& s : open) argv.push_back(s.data());
+        argv.push_back(nullptr);
+        pid_t pid = 0;
+        const int err = darwin::spawn_program(&pid, "/usr/bin/open", argv.data(), false, __builtin_return_address(0));
+        MLR_LOGI(kTag, "NSTask: %s %s: %s", name.c_str(), ns_describe(t->arguments).c_str(),
+                 err == 0 ? "the launcher starts that app once this one has ended" : "not started");
+        task_finished(t, err == 0 ? 0 : 1);
+        return true;
+    }
     const std::vector<std::string> args = strings_of(t->arguments);
     if (name == "xattr") {
         // Extended attributes (quarantine flags) do not exist here: removing them is done at once.
@@ -1734,6 +1752,45 @@ struct RunningAppObj : objc::ObjcObject {
 };
 
 }  // namespace
+
+namespace {
+// A window with the game's own content view is shown at the screen's size (that view's frame is the screen's). One
+// asked for at another size is told once, with windowDidResize:, and answers the size it asked for until then: SDL
+// reads its window's size from -frame when it makes it and drops a resize to the size it already has. A dialog
+// window (no content view of the game's) keeps its size. Caller holds g_ui_mtx.
+bool shown_at_screen_size_locked(const UiWindow& ws) {
+    return ws.has_rect && ws.content && ws.content != ws.default_view;
+}
+bool asked_other_size_locked(const UiWindow& ws) {
+    return ws.content_rect.w > 0.0 && ws.content_rect.h > 0.0 &&
+           (ws.content_rect.w != view_w() || ws.content_rect.h != view_h());
+}
+bool resize_due_locked(const UiWindow& ws) {
+    return !ws.resize_told && shown_at_screen_size_locked(ws) && asked_other_size_locked(ws);
+}
+}  // namespace
+
+bool ui_window_asked_size(const void* w, double* width, double* height) {
+    std::lock_guard lock(g_ui_mtx);
+    const auto it = g_ui_windows.find(w);
+    if (it == g_ui_windows.end() || !resize_due_locked(it->second)) return false;
+    *width = it->second.content_rect.w;
+    *height = it->second.content_rect.h;
+    return true;
+}
+
+std::vector<void*> ui_take_shown_resizes() {
+    std::vector<void*> out;
+    std::lock_guard lock(g_ui_mtx);
+    for (auto& [w, ws] : g_ui_windows) {
+        // Decided once: a window that asked for the screen's size has nothing to be told, and later display
+        // resizes reach it through the display's own windowDidResize:.
+        if (ws.resize_told || !shown_at_screen_size_locked(ws)) continue;
+        ws.resize_told = true;
+        if (asked_other_size_locked(ws)) out.push_back(const_cast<void*>(w));
+    }
+    return out;
+}
 
 void set_ui_form_sink(UiFormSink sink) {
     g_ui_form_sink.store(sink, std::memory_order_release);
@@ -2058,6 +2115,7 @@ void register_controls(loader::SymbolResolver& resolver) {
         if (v) ui_write(v, [](UiState&) {}, false);
         release_any(dropped);
         ui_dirty();
+        if (v) note_shown_resize();
     });
     // A window made smaller than the screen is a dialog: its content view is there from the start, as on a Mac. That view
     // is known here only: the old -setContentView: would make it the view of the mouse events. A window of the screen's
@@ -2165,6 +2223,46 @@ void register_controls(loader::SymbolResolver& resolver) {
                             "setRepresentedURL:", "setToolbar:", "setTabbingMode:", "setAnimationBehavior:", "setAppearance:",
                             "setSharingType:", "setContentMinSize:", "setContentMaxSize:", "selectNextKeyView:", "display"}) {
         AM(win, sel, +[](ObjcObject*, SEL, void*) {});
+    }
+    // SDL 3 (window set-up), and their neighbours: a fullscreen window has nothing to do for them.
+    for (const char* sel : {"setOneShot:", "setColorSpace:", "setDepthLimit:", "setPreservesContentDuringLiveResize:", "invalidateShadow",
+                            "enableCursorRects", "disableCursorRects", "orderBack:", "setDisplaysWhenScreenProfileChanges:",
+                            "removeChildWindow:"}) {
+        AM(win, sel, +[](ObjcObject*, SEL, void*) {});
+    }
+    AM(win, "addChildWindow:ordered:", +[](ObjcObject*, SEL, void*, int64_t) {});
+    for (const char* sel : {"setAcceptsTouchEvents:", "setAllowedTouchTypes:", "setWantsRestingTouches:", "discardCursorRects"}) {
+        AM(view, sel, +[](ObjcObject*, SEL, void*) {});
+    }
+    // The application's look: always the light one (SDL 3 asks for the system theme).
+    {
+        static ObjcClass* const s_appearance = cls_or_new("NSAppearance", nsobj);
+        static ObjcObject* const s_aqua = objc::alloc_object(s_appearance, sizeof(ObjcObject));
+        M(s_appearance, "name", +[](ObjcObject*, SEL) -> void* { return framework_string_constant("NSAppearanceNameAqua"); });
+        M(s_appearance, "bestMatchFromAppearancesWithNames:", +[](ObjcObject*, SEL, void*) -> void* {
+            return framework_string_constant("NSAppearanceNameAqua");
+        });
+        for (const char* sel : {"currentAppearance", "currentDrawingAppearance"}) {
+            CM(s_appearance, sel, +[](ObjcClass*, SEL) -> void* { return s_aqua; });
+        }
+        CM(s_appearance, "appearanceNamed:", +[](ObjcClass*, SEL, void*) -> void* { return s_aqua; });
+        AM(g_cls_nsapp, "effectiveAppearance", +[](ObjcObject*, SEL) -> void* { return s_aqua; });
+        for (const char* s : {"_NSAppearanceNameAqua", "_NSAppearanceNameDarkAqua", "_NSAppearanceNameVibrantLight",
+                              "_NSAppearanceNameVibrantDark"}) {
+            resolver.register_host_library_symbol("AppKit", s, new void*(framework_string_constant(s + 1)));
+        }
+    }
+    // NSColorSpace: an object to hand on (-[NSWindow setColorSpace:]); the frame's colours follow its layer.
+    {
+        static ObjcClass* const s_space = cls_or_new("NSColorSpace", nsobj);
+        static ObjcObject* const s_rgb = objc::alloc_object(s_space, sizeof(ObjcObject));
+        for (const char* sel : {"sRGBColorSpace", "extendedSRGBColorSpace", "deviceRGBColorSpace", "genericRGBColorSpace",
+                                "displayP3ColorSpace", "adobeRGB1998ColorSpace"}) {
+            CM(s_space, sel, +[](ObjcClass*, SEL) -> void* { return s_rgb; });
+        }
+        M(s_space, "numberOfColorComponents", +[](ObjcObject*, SEL) -> int64_t { return 3; });
+        M(s_space, "colorSpaceModel", +[](ObjcObject*, SEL) -> int64_t { return 1; });  // NSColorSpaceModelRGB
+        M(s_space, "localizedName", +[](ObjcObject*, SEL) -> void* { return new_text("sRGB IEC61966-2.1"); });
     }
     AM(win, "setFrameUsingName:", +[](ObjcObject*, SEL, void*) -> bool { return false; });
     AM(win, "isReleasedWhenClosed", +[](ObjcObject*, SEL) -> bool { return false; });

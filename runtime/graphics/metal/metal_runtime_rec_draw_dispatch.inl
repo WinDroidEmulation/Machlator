@@ -343,6 +343,8 @@ void enc_draw_primitives_impl(
     lrz_stats::count_draw(enc);
     if (enc->is_swapchain_pass) {
         g_swap_draw_count.fetch_add(1, std::memory_order_relaxed);
+        g_swap_depth_state[((enc->raster.ds.depth_cmp & 7) << 1) | (enc->raster.ds.depth_write ? 1 : 0)].fetch_add(
+            1, std::memory_order_relaxed);
         uint64_t sdc = g_swap_draw_log_count.fetch_add(1, std::memory_order_relaxed) + 1;
         if (sdc <= 5) {
             auto* vsf = enc->active_pso ? enc->active_pso->vertex_fn : nullptr;
@@ -352,6 +354,26 @@ void enc_draw_primitives_impl(
                      static_cast<unsigned long long>(inst_count),
                      fn_name_or(vsf, "stub"), fn_words(vsf), fn_tag(vsf),
                      fn_name_or(fsf, "stub"), fn_words(fsf), fn_tag(fsf));
+            const DepthStencilValues& ds = enc->raster.ds;
+            MLR_LOGI(kTag, "SWAP Draw state: depth cmp=%u write=%u cull=%u winding=%u viewport=%.0fx%.0f+%.0f+%.0f "
+                     "scissor=%ux%u+%d+%d", ds.depth_cmp, ds.depth_write ? 1 : 0,
+                     static_cast<unsigned>(enc->raster.cull), static_cast<unsigned>(enc->raster.winding),
+                     static_cast<double>(enc->cur_vp.width), static_cast<double>(enc->cur_vp.height),
+                     static_cast<double>(enc->cur_vp.x), static_cast<double>(enc->cur_vp.y),
+                     enc->cur_sc.extent.width, enc->cur_sc.extent.height, enc->cur_sc.offset.x, enc->cur_sc.offset.y);
+            char vb[256];
+            int vn = 0, bound = 0;
+            vb[0] = 0;
+            for (int i = 0; i < 32; ++i) {
+                if (!enc->vs_buf_base[i]) continue;
+                ++bound;
+                if (vn < 5) {
+                    vn += std::snprintf(vb + vn, sizeof(vb) - static_cast<size_t>(vn), " [%d]=0x%llx", i,
+                                        static_cast<unsigned long long>(enc->vs_buf_base[i]));
+                }
+            }
+            MLR_LOGI(kTag, "SWAP Draw vertex buffers: %d bound, args_bda=0x%llx%s", bound,
+                     static_cast<unsigned long long>(enc->vs_args_bda), vb);
         }
     }
     // Only the first five draws of the run are logged: after that the counter is only read (a write per draw from
@@ -608,6 +630,8 @@ void enc_draw_indexed_impl(
     lrz_stats::count_draw(enc);
     if (enc->is_swapchain_pass) {
         g_swap_draw_count.fetch_add(1, std::memory_order_relaxed);
+        g_swap_depth_state[((enc->raster.ds.depth_cmp & 7) << 1) | (enc->raster.ds.depth_write ? 1 : 0)].fetch_add(
+            1, std::memory_order_relaxed);
         uint64_t sdc = g_swap_draw_log_count.fetch_add(1, std::memory_order_relaxed) + 1;
         if (sdc <= 5) {
             auto* vsf = enc->active_pso ? enc->active_pso->vertex_fn : nullptr;
@@ -616,6 +640,26 @@ void enc_draw_indexed_impl(
                      static_cast<unsigned long long>(sdc), static_cast<unsigned long long>(idx_count),
                      fn_name_or(vsf, "stub"), fn_words(vsf), fn_tag(vsf),
                      fn_name_or(fsf, "stub"), fn_words(fsf), fn_tag(fsf));
+            const DepthStencilValues& ds = enc->raster.ds;
+            MLR_LOGI(kTag, "SWAP Draw state: depth cmp=%u write=%u cull=%u winding=%u viewport=%.0fx%.0f+%.0f+%.0f "
+                     "scissor=%ux%u+%d+%d", ds.depth_cmp, ds.depth_write ? 1 : 0,
+                     static_cast<unsigned>(enc->raster.cull), static_cast<unsigned>(enc->raster.winding),
+                     static_cast<double>(enc->cur_vp.width), static_cast<double>(enc->cur_vp.height),
+                     static_cast<double>(enc->cur_vp.x), static_cast<double>(enc->cur_vp.y),
+                     enc->cur_sc.extent.width, enc->cur_sc.extent.height, enc->cur_sc.offset.x, enc->cur_sc.offset.y);
+            char vb[256];
+            int vn = 0, bound = 0;
+            vb[0] = 0;
+            for (int i = 0; i < 32; ++i) {
+                if (!enc->vs_buf_base[i]) continue;
+                ++bound;
+                if (vn < 5) {
+                    vn += std::snprintf(vb + vn, sizeof(vb) - static_cast<size_t>(vn), " [%d]=0x%llx", i,
+                                        static_cast<unsigned long long>(enc->vs_buf_base[i]));
+                }
+            }
+            MLR_LOGI(kTag, "SWAP Draw vertex buffers: %d bound, args_bda=0x%llx%s", bound,
+                     static_cast<unsigned long long>(enc->vs_args_bda), vb);
         }
     }
     // Only the first five draws of the run are logged: after that the counter is only read (a write per draw from
@@ -629,6 +673,25 @@ void enc_draw_indexed_impl(
                  (idx_type == 0) ? "u16" : "u32", static_cast<unsigned long long>(inst_count),
                  enc->is_swapchain_pass ? 1 : 0);
     }
+}
+
+// Indirect arguments with no vertices but a huge instance count (a game's shader counting down from 0) draw nothing on
+// Apple's GPUs. On Adreno with Turnip they are the prime suspect for a hang: log 20261219_024851 (0.4.94) ends with the
+// GPU 3 s on "0 indices x 4294967295 instances" of a shader without loops. The first word of the arguments is the
+// vertex / index count, so it is given as the draw count too, with at most one draw: 0 vertices = no draw at all, any
+// other count = the one draw as before. Our own counts of 0 never get here (direct draws leave them out on the CPU).
+// MACHLATOR_INDIRECT_PLAIN=1: the plain indirect draw, as up to 0.4.94 (to compare).
+bool skip_empty_indirect() {
+    static const bool s_on = [] {
+        const char* v = std::getenv("MACHLATOR_INDIRECT_PLAIN");
+        const bool plain = v && v[0] == '1';
+        const bool on = !plain && g_vk->is_mesa_turnip() && g_vk->has_draw_indirect_count();
+        MLR_LOGI(kTag, "Indirect draws without vertices: %s",
+                 on ? "left out by the GPU (the vertex count is the draw count)"
+                 : plain ? "drawn as they are (MACHLATOR_INDIRECT_PLAIN=1)" : "drawn as they are (not Turnip, or no drawIndirectCount)");
+        return on;
+    }();
+    return s_on;
 }
 
 // drawPrimitives:indirectBuffer:indirectBufferOffset:
@@ -655,7 +718,11 @@ void enc_draw_indirect(MlrMTLRenderCommandEncoder* enc, uint64_t prim, MlrMTLBuf
     apply_raster_state_locked(enc);
     bind_vertex_buffers_locked(enc);
     if (enc->dp_pass) frame_probe::dp_draw_begin(enc, "drawIndirect", 0);
-    vkCmdDrawIndirect(enc->rec->cmd, ibuf->vk_buf.buffer, ioff, 1, 16);
+    if (skip_empty_indirect()) {
+        vkCmdDrawIndirectCount(enc->rec->cmd, ibuf->vk_buf.buffer, ioff, ibuf->vk_buf.buffer, ioff, 1, 16);
+    } else {
+        vkCmdDrawIndirect(enc->rec->cmd, ibuf->vk_buf.buffer, ioff, 1, 16);
+    }
     frame_probe::dp_draw_end(enc);
     draw_breadcrumb_locked(enc, "drawIndirect", 0, 0, 0, 0, nullptr, 0, 0, ibuf->vk_buf.device_address + ioff);
     ++enc->prof_draws;
@@ -706,7 +773,11 @@ void enc_draw_indexed_indirect(MlrMTLRenderCommandEncoder* enc, uint64_t prim, u
         }
         frame_probe::dp_draw_begin(enc, label, 0);
     }
-    vkCmdDrawIndexedIndirect(enc->rec->cmd, indbuf->vk_buf.buffer, indoff, 1, 20);
+    if (skip_empty_indirect()) {
+        vkCmdDrawIndexedIndirectCount(enc->rec->cmd, indbuf->vk_buf.buffer, indoff, indbuf->vk_buf.buffer, indoff, 1, 20);
+    } else {
+        vkCmdDrawIndexedIndirect(enc->rec->cmd, indbuf->vk_buf.buffer, indoff, 1, 20);
+    }
     frame_probe::dp_draw_end(enc);
     // Count 0: the counts are in the indirect arguments, which the DEVICE_LOST dump reads from their buffer.
     draw_breadcrumb_locked(enc, "drawIndexedIndirect", 0, 0, 0, 0, ibuf, ioff,
@@ -1422,6 +1493,11 @@ void xfer_begin_locked(MlrMTLCommandBuffer* cb, uint64_t rd_b, uint64_t rd_e, ui
 // GPU address range of `size` bytes at `off` in a buffer; unknown address -> the whole address space (conflicts with
 // everything).
 void xfer_range(const vk::VkAllocatedBuffer& b, uint64_t off, uint64_t size, uint64_t& begin, uint64_t& end) {
+    if (b.alias_addr != 0) {  // a sparse heap's buffer: its neighbours reach the same bytes at other addresses
+        begin = b.alias_addr + off;
+        end = begin + size;
+        return;
+    }
     if (b.device_address == 0) {
         begin = 0;
         end = ~0ULL;

@@ -60,6 +60,21 @@ void run_image_hooks(loader::LoadedImage& img, const RunnerConfig& cfg) {
 }
 
 namespace {
+std::vector<ClassesHook>& classes_hooks() {
+    static std::vector<ClassesHook> list;
+    return list;
+}
+}  // namespace
+
+void register_classes_hook(ClassesHook hook) {
+    if (hook) classes_hooks().push_back(hook);
+}
+
+void run_classes_hooks(const loader::LoadedImage& img) {
+    for (ClassesHook h : classes_hooks()) h(img);
+}
+
+namespace {
 std::vector<LaunchArgsHook>& launch_args_hooks() {
     static std::vector<LaunchArgsHook> v;
     return v;

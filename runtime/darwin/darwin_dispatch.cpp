@@ -822,10 +822,23 @@ extern "C" void darwin_dispatch_after_f(uint64_t when, void* queue, void* contex
 // a type it does not know.
 // What the game passes is &_dispatch_source_type_timer: only the address matters (32 bytes, like a small struct).
 extern "C" uint64_t darwin_dispatch_source_type_timer[4] = {1, 0, 0, 0};
+// The other source types: created, kept and cancelled like a timer, but never fired (no Mach IPC, signals, files or
+// processes are watched here). WebKit's WTF (Ultralight in Assassin's Creed Shadows, 2026-12-18) makes a MACH_RECV
+// source on the exception port it allocates and stops on a RELEASE_ASSERT when dispatch_source_create answers NULL;
+// that port never receives a message here, so a source that never fires is what it would see on macOS too.
+constexpr int kDispatchOtherSourceTypes = 11;  // darwin_crt.cpp registers them by these names, in this order
+extern "C" uint64_t darwin_dispatch_source_type_other[kDispatchOtherSourceTypes][4] = {};
+extern "C" const char* const darwin_dispatch_source_type_other_names[kDispatchOtherSourceTypes] = {
+    "data_add", "data_or", "data_replace", "mach_send", "mach_recv", "memorypressure", "proc", "read", "signal",
+    "vnode", "write"};
 
 namespace {
 
 struct DispatchSource : objc::ObjcObject {
+    const char* kind = "timer";
+    uintptr_t handle = 0;
+    unsigned long mask = 0;
+    bool inert = false;              // a type that never fires: no thread of its own
     void* queue = nullptr;
     std::mutex mtx;
     std::condition_variable cv;
@@ -952,7 +965,7 @@ void source_kick(DispatchSource* src) {
     bool start = false;
     {
         std::lock_guard lock(src->mtx);
-        if (!src->thread_started && src->suspend_count == 0 && !src->cancelled) {
+        if (!src->inert && !src->thread_started && src->suspend_count == 0 && !src->cancelled) {
             src->thread_started = true;
             start = true;
         }
@@ -969,14 +982,31 @@ std::atomic<uint32_t> g_source_logs{0};
 }  // namespace
 
 extern "C" void* darwin_dispatch_source_create(const void* type, uintptr_t handle, unsigned long mask, void* queue) {
-    if (type != static_cast<const void*>(darwin_dispatch_source_type_timer)) {
-        MLR_LOGW("MLR_GCD", "dispatch_source_create(type=%p, handle=0x%llx, mask=0x%lx) caller=%p: only timer sources "
-                 "are implemented -> NULL", type, static_cast<unsigned long long>(handle), mask,
+    int other = -1;
+    for (int i = 0; i < kDispatchOtherSourceTypes; ++i) {
+        if (type == static_cast<const void*>(darwin_dispatch_source_type_other[i])) other = i;
+    }
+    if (type != static_cast<const void*>(darwin_dispatch_source_type_timer) && other < 0) {
+        MLR_LOGW("MLR_GCD", "dispatch_source_create(type=%p, handle=0x%llx, mask=0x%lx) caller=%p: a source type this "
+                 "runtime does not know -> NULL", type, static_cast<unsigned long long>(handle), mask,
                  __builtin_return_address(0));
         return nullptr;
     }
     auto* src = objc::make_object<DispatchSource>(source_class());
     src->queue = queue ? queue : &get_global_queue_singleton();
+    src->handle = handle;
+    src->mask = mask;
+    if (other >= 0) {
+        src->kind = darwin_dispatch_source_type_other_names[other];
+        src->inert = true;
+        static std::atomic<uint32_t> s_seen{0};  // one line per type
+        if ((s_seen.fetch_or(1u << other, std::memory_order_relaxed) & (1u << other)) == 0) {
+            MLR_LOGI("MLR_GCD", "dispatch_source_create(%s, handle=0x%llx, mask=0x%lx) = %p caller=%p: kept, never fires "
+                     "(nothing of this kind is watched here; logged once per type)", src->kind,
+                     static_cast<unsigned long long>(handle), mask, static_cast<void*>(src), __builtin_return_address(0));
+        }
+        return src;
+    }
     if (g_source_logs.fetch_add(1, std::memory_order_relaxed) < 16) {
         MLR_LOGI("MLR_GCD", "dispatch_source_create(timer, queue '%s') = %p caller=%p (first 16 logged)",
                  dispatch_object_label(src->queue), static_cast<void*>(src), __builtin_return_address(0));
@@ -1078,7 +1108,15 @@ extern "C" uintptr_t darwin_dispatch_source_get_data(void* obj) {
     if (!is_source(obj)) return 0;
     auto* src = static_cast<DispatchSource*>(obj);
     std::lock_guard lock(src->mtx);
-    return static_cast<uintptr_t>(src->fired);
+    return src->inert ? 0 : static_cast<uintptr_t>(src->fired);
+}
+
+extern "C" uintptr_t darwin_dispatch_source_get_handle(void* obj) {
+    return is_source(obj) ? static_cast<DispatchSource*>(obj)->handle : 0;
+}
+
+extern "C" unsigned long darwin_dispatch_source_get_mask(void* obj) {
+    return is_source(obj) ? static_cast<DispatchSource*>(obj)->mask : 0;
 }
 
 // dispatch_suspend / dispatch_resume: counted, for sources and for queues made by dispatch_queue_create.

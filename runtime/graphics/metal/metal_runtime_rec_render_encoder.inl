@@ -649,10 +649,14 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
         g_swap_pass_count.fetch_add(1, std::memory_order_relaxed);
         uint64_t srp = g_swap_rp_log_count.fetch_add(1, std::memory_order_relaxed) + 1;
         if (srp <= 5 && catts[0]) {
-            MLR_LOGI(kTag, "SWAP RenderPass #%llu: %ux%u fmt=%d load=%llu clear=(%.3f,%.3f,%.3f,%.3f)",
+            const auto* da0 = da;  // the depth attachment of this pass, for the log line
+            MLR_LOGI(kTag, "SWAP RenderPass #%llu: %ux%u fmt=%d load=%llu clear=(%.3f,%.3f,%.3f,%.3f) | depth fmt=%d "
+                     "load=%llu stencil-load=%llu clear=%.3f",
                      static_cast<unsigned long long>(srp), ext.width, ext.height, static_cast<int>(sig.color[0]),
                      static_cast<unsigned long long>(catts[0]->load_action), catts[0]->clear_color.r,
-                     catts[0]->clear_color.g, catts[0]->clear_color.b, catts[0]->clear_color.a);
+                     catts[0]->clear_color.g, catts[0]->clear_color.b, catts[0]->clear_color.a,
+                     static_cast<int>(sig.ds), static_cast<unsigned long long>(da0 ? da0->load_action : 4),
+                     static_cast<unsigned long long>(sa ? sa->load_action : 4), da0 ? da0->clear_depth : 1.0);
         }
     }
     uint64_t rp_num = g_rp_log_count.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -857,7 +861,19 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
         crefs[i].attachment = static_cast<uint32_t>(ads.size());
         ads.push_back(ad);
         views.push_back(cviews[i]);
-        clears.push_back(clear_value_for(ad.format, a->clear_color.r, a->clear_color.g, a->clear_color.b, a->clear_color.a));
+        {
+            double cr = a->clear_color.r, cg = a->clear_color.g, cb = a->clear_color.b, ca = a->clear_color.a;
+            // Diagnostic (2026-12-17, No Man's Sky's black screen): MACHLATOR_SWAP_CLEAR=magenta clears the drawable's
+            // pass magenta. A magenta screen says the pass, its clear and the presented image are one — so a black
+            // picture is what the draws leave there; a picture still black says the clear never reaches the image.
+            if (enc->is_swapchain_pass && g_swap_clear_magenta) {  // read once (metal_runtime_core_state.inl)
+                cr = 1.0;
+                cg = 0.0;
+                cb = 1.0;
+                ca = 1.0;
+            }
+            clears.push_back(clear_value_for(ad.format, cr, cg, cb, ca));
+        }
         att_tex.push_back(shadowed[i] ? nullptr : tex);  // a shadowed 3D image keeps its home layout (shadow3d::store)
     }
     VkAttachmentReference dref{VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
@@ -1298,6 +1314,7 @@ inline void enc_set_view_word(StageArgs& args, bool& dirty, uint64_t idx, uint32
 // VkBuffer + offset (fixed-function vertex input of PSOs with an MTLVertexDescriptor).
 void enc_set_vertex_buffer(MlrMTLRenderCommandEncoder* enc, MlrMTLBuffer* buf, uint64_t off, uint64_t idx) {
     if (!enc || idx >= 32) return;
+    heapmem::back_bound(buf ? &buf->vk_buf : nullptr, off);
     uint64_t base = buf ? buf->vk_buf.device_address : 0;
     uint64_t bda = base ? (base + off) : 0;
     if (enc->vs_args.buffers[idx] != bda) {
@@ -1394,6 +1411,13 @@ void apply_raster_state_locked(MlrMTLRenderCommandEncoder* enc) MLR_REQUIRES_SHA
     DynRasterValues v{};
     v.depth_test = (has_d && (ds.depth_cmp != 7 || ds.depth_write)) ? 1 : 0;
     v.depth_write = (has_d && ds.depth_write) ? 1 : 0;
+    // Diagnostic (2026-12-17, No Man's Sky's black screen): MACHLATOR_NO_DEPTH=1 runs every draw with the depth test and
+    // depth writes off. A picture that appears says the fragments were being rejected by the depth test (clear value,
+    // compare function or the geometry's z); a picture that stays black says they were not.
+    if (g_no_depth) {
+        v.depth_test = 0;
+        v.depth_write = 0;
+    }
     v.depth_cmp = static_cast<uint8_t>(ds.depth_cmp & 7);
     v.stencil_test = (has_s && (ds.front.active() || ds.back.active())) ? 1 : 0;
     const StencilFace* faces[2] = {&ds.front, &ds.back};

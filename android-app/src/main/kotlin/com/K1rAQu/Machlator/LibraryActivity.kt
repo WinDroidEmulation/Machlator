@@ -1809,6 +1809,20 @@ class LibraryActivity : Activity() {
             "Гра, встановлена з образу (.dmg), отримує тут свою папку: <папка>/<Назва>/<Назва>.app. Стандартна папка — " +
             "${DmgInstallUi.builtInInstallDir().absolutePath}. Іншу папку можна вибрати й для одного встановлення, у його " +
             "вікні. Ігри, вже додані до бібліотеки, залишаються на своїх місцях."), Ui.DIM, 12f))
+        // Before an image is used up its files are compared with the hashes the game's publisher signed; an image changed
+        // after signing (Assassin's Creed Shadows: 15 sound files emptied) is refused. Off by default.
+        install.addView(ui.toggle(tr("Install even if files differ from the signature",
+            "Ставить, даже если файлы не совпадают с подписью", "Встановлювати, навіть якщо файли не збігаються з підписом"),
+            tr("For images changed after the game was signed. Only when the image's own checksum holds (it is whole); the files " +
+                "that differ are installed as the image holds them, and the game may lack sound or close; files that are empty in " +
+                "the image are left out, as if not installed. An image that is used up cannot be taken back.",
+                "Для образов, изменённых после подписи игры. Только если сходится контрольная сумма самого образа (он целый); " +
+                    "несовпадающие файлы ставятся такими, какие они в образе, и в игре может не быть звука или она может " +
+                    "закрыться; пустые в образе файлы не ставятся, как будто их нет. Израсходованный образ не вернуть.",
+                "Для образів, змінених після підпису гри. Лише якщо сходиться контрольна сума самого образу (він цілий); " +
+                    "файли, що не збігаються, ставляться такими, які вони в образі, і в грі може не бути звуку або вона може " +
+                    "закритися; порожні в образі файли не ставляться, ніби їх немає. Витрачений образ не повернути."),
+            DmgInstallUi.acceptSealMismatch(this)) { on -> DmgInstallUi.setAcceptSealMismatch(this, on) }.first)
         col.addView(install, ui.panelLp())
 
         // Downloads from the stores: whether a mobile or metered network (a phone's hotspot too) may be used.

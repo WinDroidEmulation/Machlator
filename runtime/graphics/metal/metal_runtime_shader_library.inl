@@ -792,14 +792,68 @@ struct MTLSizeAndAlign {
 };
 
 MTLSizeAndAlign dev_heap_size_and_align(MlrMTLDevice*, objc::SEL, uint64_t len) {
-    uint64_t aligned = (len + 255ULL) & ~255ULL;
-    return {aligned > 0 ? aligned : 256ULL, 256ULL};
+    // Sparse placement heaps: a sparse buffer can only be bound at a multiple of the page. At the 256 bytes told
+    // otherwise the game puts small buffers between pages, and those kept memory of their own, which nothing reading the
+    // heap at that offset saw (Assassin's Creed Shadows: 2298 of them by 0.4.86's log).
+    const uint64_t align = g_vk && g_vk->sparse_heaps() ? std::max<uint64_t>(4096, g_vk->placed_map_alignment()) : 256ULL;
+    const uint64_t aligned = (len + align - 1) / align * align;
+    return {aligned > 0 ? aligned : align, align};
 }
 
 // heapTextureSizeAndAlignWithDescriptor: the game also sizes texture READBACK buffers with it. A fixed 64 KiB
 // answer made copyFromTexture:toBuffer: of a 456x256 RGBA8 texture (466944 bytes) overflow its 65536-byte buffer
 // (0.1.13 logs: "destination too small", copy skipped). Report the real footprint of all mips/slices.
+MTLSizeAndAlign heap_tex_texel_size_and_align(const MlrMTLTextureDescriptor* d);
+// With the Debug switch "Textures in the game's heap memory" (heapmem::g_tex_place) a placement heap's texture is bound
+// in the heap at the game's offset, so the game must reserve what the image really takes: the answer is the larger of
+// the texel size and an uncompressed image's memory requirements (size and alignment). count: note a grown answer
+// in the log's counters (the game's own call, not the runtime's look-up of what the game was told).
+MTLSizeAndAlign heap_tex_size_and_align(const MlrMTLTextureDescriptor* d, bool count) {
+    MTLSizeAndAlign plain = heap_tex_texel_size_and_align(d);
+    // Sparse placement heaps put textures there too: 0.4.85 left their answer at the texel size, so the images ran over
+    // the data next to them in the heap (Assassin's Creed Shadows: a lost GPU).
+    if (!d || !g_vk || !(heapmem::tex_place_on() || g_vk->sparse_heaps()) || !g_vk->can_disable_image_compression()) {
+        return plain;
+    }
+    const VkFormat fmt = mtl_pixel_format_to_vk(d->pixel_format);
+    const uint64_t type = d->texture_type;
+    const bool is_3d = type == 7;
+    const bool cube = type == 5 || type == 6;
+    uint32_t layers = static_cast<uint32_t>(std::max<uint64_t>(1, d->array_length));
+    if (cube) layers *= 6;
+    const uint32_t skip = texture_mip_skip(d);  // levels the image goes without (the texture size limit)
+    const uint32_t mips = static_cast<uint32_t>(std::clamp<uint64_t>(d->mipmap_level_count - skip, 1, 16));
+    const uint64_t s = std::max<uint64_t>(1, d->sample_count);
+    const VkSampleCountFlagBits samples = s >= 8 ? VK_SAMPLE_COUNT_8_BIT : s >= 4 ? VK_SAMPLE_COUNT_4_BIT
+                                        : s >= 2 ? VK_SAMPLE_COUNT_2_BIT : VK_SAMPLE_COUNT_1_BIT;
+    VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (d->usage & 0x4) {  // MTLTextureUsageRenderTarget
+        usage |= vk_format_is_depth(fmt) ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    }
+    const VkImageCreateFlags flags = cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
+    const VkExtent3D ext{static_cast<uint32_t>(std::max<uint64_t>(1, d->width >> skip)),
+                         static_cast<uint32_t>(std::max<uint64_t>(1, d->height >> skip)),
+                         is_3d ? static_cast<uint32_t>(std::max<uint64_t>(1, d->depth)) : 1u};
+    const VkImageType it = is_3d ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
+    VkMemoryRequirements req{};
+    bool ok = false;
+    if (d->usage & 0x2) {  // MTLTextureUsageShaderWrite: storage where the format allows it
+        ok = g_vk->uncompressed_image_requirements(it, fmt, ext, mips, layers, samples,
+                                                   usage | VK_IMAGE_USAGE_STORAGE_BIT, flags, req);
+    }
+    if (!ok) ok = g_vk->uncompressed_image_requirements(it, fmt, ext, mips, layers, samples, usage, flags, req);
+    if (!ok) return plain;
+    const uint64_t align = std::max<uint64_t>(plain.align, req.alignment);
+    const uint64_t size = (std::max<uint64_t>(plain.size, req.size) + align - 1) / align * align;
+    if (count && size > plain.size) heapmem::note_tex_size_grown(size - plain.size);
+    return {size, align};
+}
+
 MTLSizeAndAlign dev_heap_tex_size_and_align(MlrMTLDevice*, objc::SEL, MlrMTLTextureDescriptor* d) {
+    return heap_tex_size_and_align(d, true);
+}
+
+MTLSizeAndAlign heap_tex_texel_size_and_align(const MlrMTLTextureDescriptor* d) {
     constexpr uint64_t kAlign = 4096;
     if (!d) return {65536ULL, kAlign};
     uint32_t blk_bytes = 4, blk_dim = 1;
@@ -811,7 +865,7 @@ MTLSizeAndAlign dev_heap_tex_size_and_align(MlrMTLDevice*, objc::SEL, MlrMTLText
     const uint64_t samples = std::max<uint64_t>(1, d->sample_count);
     const uint32_t mips = static_cast<uint32_t>(std::clamp<uint64_t>(d->mipmap_level_count, 1, 16));
     uint64_t total = 0;
-    for (uint32_t m = 0; m < mips; ++m) {
+    for (uint32_t m = texture_mip_skip(d); m < mips; ++m) {
         const uint64_t w = std::max<uint64_t>(1, d->width >> m);
         const uint64_t h = std::max<uint64_t>(1, d->height >> m);
         const uint64_t dz = is_3d ? std::max<uint64_t>(1, d->depth >> m) : 1;

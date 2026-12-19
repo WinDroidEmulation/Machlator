@@ -13,6 +13,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <tuple>
 #include <unordered_map>
 
 #include "../../core/logger.hpp"
@@ -82,6 +83,7 @@ const AirLowering::Builtin AirLowering::kBuiltins[] = {
     {"llvm.ctpop.", &AirLowering::call_llvm_ctpop},
     {"air.simd_is_first", &AirLowering::call_simd_is_first},
     {"llvm.abs.", &AirLowering::call_llvm_abs},
+    {"llvm.usub.sat., llvm.uadd.sat.", &AirLowering::call_llvm_usat},
     {"air.popcount.", &AirLowering::call_popcount},
     {"llvm.bitreverse.", &AirLowering::call_llvm_bitreverse},
     {"air.clz.", &AirLowering::call_clz},
@@ -94,6 +96,7 @@ const AirLowering::Builtin AirLowering::kBuiltins[] = {
     {"llvm.fshl.i32, llvm.fshr.i32", &AirLowering::call_funnel_shift},
     {"air.store.device_coherent.i32", &AirLowering::call_store_coherent},
     {"air.load.device_coherent.i32", &AirLowering::call_load_coherent},
+    {"air.draw_primitives_render_command, air.draw_indexed_primitives_render_command.", &AirLowering::call_render_command},
     {"air.get_width_texture_3d, air.get_height_texture_3d, air.get_depth_texture_3d, air.get_width_texture_cube, "
      "air.get_height_texture_cube, air.get_array_size_texture_cube_array", &AirLowering::call_texture_size_3d},
     {"air.get_num_mip_levels_texture_3d, air.get_num_mip_levels_texture_cube", &AirLowering::call_texture_levels_3d},
@@ -1927,6 +1930,15 @@ bool AirLowering::call_generic_math(const AirInst& inst, const std::string& cnam
             return finish(op3(169 /* OpSelect */, rt, {y0, one, r}));
         }
     }
+    // air.fmin3 / air.fmax3 (the three-operand forms; suffix .f16, .v4f16, .f32 ...): GLSL.std.450 has only the
+    // two-operand NMin / NMax, so the third operand goes through a second one — the same NaN rule as fmin / fmax above
+    // (an NaN operand answers the other one), which the shaders that use these rely on. No Man's Sky's stageMain calls
+    // air.fmin3.f16 and air.fmin3.v4f16, and until 2026-12-17 the whole fragment shader failed to translate.
+    if (!is_llvm && inst.args.size() >= 3 && (base == "fmin3" || base == "fmax3")) {
+        const uint16_t glsl = base == "fmin3" ? 79 /* NMin */ : 80 /* NMax */;
+        const uint32_t ab = ext(glsl, {get_val(inst.args[0]), get_val(inst.args[1])});
+        return finish(ext(glsl, {ab, get_val(inst.args[2])}));
+    }
     const Op* table = is_llvm ? kLlvm : kAir;
     const size_t n = is_llvm ? std::size(kLlvm) : std::size(kAir);
     for (size_t i = 0; i < n; ++i) {
@@ -2073,6 +2085,7 @@ bool AirLowering::call_atomic_memory(const AirInst& inst, const std::string& cna
     std::string rest = cname.substr(cname.find('.', 11) + 1);
     std::string opn = rest.substr(0, rest.find('.'));
     if (opn == "load" || opn == "store") return atomic_load_store(inst, cname, opn == "store");
+    if (opn == "cmpxchg") return atomic_cmpxchg(inst, cname);
     if (inst.args.size() < 2 || inst.val_idx == ~0u) return false;
     bool is_signed = rest.find(".s.") != std::string::npos;
     uint16_t op = 0;
@@ -2153,6 +2166,58 @@ bool AirLowering::atomic_load_store(const AirInst& inst, const std::string& cnam
     spv.emit_op(227 /* OpAtomicLoad */, {rt, res, ptr_id, spv.const_u32(scope), spv.const_u32(0)});
     mod.values[inst.val_idx].spv_id = res;
     mod.values[inst.val_idx].spv_type = rt;
+    return true;
+}
+
+// air.atomic.<space>.cmpxchg.weak.i32(ptr, thread expected*, new, order, fail order, scope, volatile):
+// atomic_compare_exchange_weak_explicit. *expected receives the value that was there (the same value on success). The
+// exchange here never fails spuriously, which "weak" allows. Its i32 result was used by no shader seen so far, so what it
+// means is not known: a use fails the translation instead of guessing.
+bool AirLowering::atomic_cmpxchg(const AirInst& inst, const std::string& cname) {
+    if (inst.args.size() < 3) return false;
+    const uint32_t evi = inst.args[1];
+    const uint32_t vt = inst.args[2] < mod.values.size() ? mod.values[inst.args[2]].type_id : ~0u;
+    const bool int_t = vt < mod.types.size() && mod.types[vt].kind == AirType::Int && mod.types[vt].bits == 32;
+    auto ep = local_ptrs.find(evi);
+    if (!int_t || ep == local_ptrs.end() || ep->second.storage == kSpvStorageWorkgroup) {
+        fail_reason = "Unsupported call " + cname + " (argc=" + std::to_string(inst.args.size()) + ")";
+        return true;
+    }
+    if (inst.val_idx != ~0u) {
+        for (const AirInst& in : mod.insts) {
+            bool used = std::find(in.args.begin(), in.args.end(), inst.val_idx) != in.args.end();
+            for (const auto& pi : in.phi_incoming) used = used || pi.first == static_cast<int64_t>(inst.val_idx);
+            if (used) {
+                fail_reason = "Unsupported call " + cname + " (its result is used)";
+                return true;
+            }
+        }
+    }
+    uint32_t ptr = ep->second.spv_ptr, pt = ep->second.elem_spv_type;
+    if (spv.numeric_type_bits(pt) != 32) std::tie(ptr, pt) = first_leaf_ptr(ep->second, 32);
+    if (spv.numeric_type_bits(pt) != 32) {
+        fail_reason = "Mismatched expected value type of " + cname;
+        return true;
+    }
+    uint32_t cmp = spv.alloc_id();
+    spv.emit_op(61 /* OpLoad */, {pt, cmp, ptr});
+    if (pt != t_u32) {
+        const uint32_t bc = spv.alloc_id();
+        spv.emit_op(124 /* OpBitcast */, {t_u32, bc, cmp});
+        cmp = bc;
+    }
+    uint32_t old = emit_compare_exchange(inst.args[0], cmp, get_val(inst.args[2]));
+    if (old == 0) return true;
+    if (inst.val_idx != ~0u) {
+        mod.values[inst.val_idx].spv_id = old;
+        mod.values[inst.val_idx].spv_type = t_u32;
+    }
+    if (pt != t_u32) {
+        const uint32_t bc = spv.alloc_id();
+        spv.emit_op(124 /* OpBitcast */, {pt, bc, old});
+        old = bc;
+    }
+    spv.emit_op(62 /* OpStore */, {ptr, old});
     return true;
 }
 
@@ -2368,14 +2433,22 @@ bool AirLowering::call_simd_reduce(const AirInst& inst, const std::string& cname
 
 // air.simd_ballot.
 bool AirLowering::call_simd_ballot(const AirInst& inst, const std::string& cname) {
-    if (!(cname.rfind("air.simd_ballot.", 0) == 0 && !inst.args.empty() && inst.val_idx != ~0u &&
-        fn.stage != ShaderStage::Vertex)) {
+    if (!(cname.rfind("air.simd_ballot.", 0) == 0 && !inst.args.empty() && inst.val_idx != ~0u)) {
         return false;
     }
     // Bit i = lane i of this lane's 32-lane SIMD-group (see var_sg_lane); a 64-bit simd_vote has
     // the same 32 bits zero-extended.
     uint32_t rt = map_type(inst.explicit_type);
-    uint32_t res = sg_ballot_word(get_val(inst.args[0]));
+    uint32_t res = 0;
+    if (fn.stage == ShaderStage::Vertex) {
+        // Vertex stage: Adreno has no subgroup operations there, and every vertex invocation is a one-lane SIMD-group
+        // (call_simd_reduce_vertex): its ballot is bit 0 when the predicate holds. Found as `simd_ballot(true)` whose
+        // result is not used in Ubisoft's Anvil vertex shaders (Assassin's Creed Shadows 2026-12-18, 149 of them).
+        res = spv.alloc_id();
+        spv.emit_op(169 /* OpSelect */, {t_u32, res, get_val(inst.args[0]), spv.const_u32(1), spv.const_u32(0)});
+    } else {
+        res = sg_ballot_word(get_val(inst.args[0]));
+    }
     if (rt == t_u64) {
         uint32_t r64 = spv.alloc_id();
         spv.emit_op(113 /* OpUConvert */, {t_u64, r64, res});
@@ -2500,6 +2573,29 @@ bool AirLowering::call_llvm_abs(const AirInst& inst, const std::string& cname) {
     if (!(cname.rfind("llvm.abs.", 0) == 0 && !inst.args.empty() && inst.val_idx != ~0u)) return false;
     mod.values[inst.val_idx].spv_id = glsl1(inst, 5 /* SAbs */, get_val(inst.args[0]));
     mod.values[inst.val_idx].spv_type = map_type(inst.explicit_type);
+    return true;
+}
+
+// llvm.usub.sat., llvm.uadd.sat. (scalars and vectors): unsigned saturating subtract / add, in Ubisoft's Anvil
+// compute shaders (Assassin's Creed Shadows 2026-12-18). usub.sat(a, b) = umax(a, b) - b (0 when b > a);
+// uadd.sat(a, b) = umin(a, ~b) + b (all ones when a + b would wrap).
+bool AirLowering::call_llvm_usat(const AirInst& inst, const std::string& cname) {
+    const bool sub = cname.rfind("llvm.usub.sat.", 0) == 0;
+    if (!((sub || cname.rfind("llvm.uadd.sat.", 0) == 0) && inst.args.size() >= 2 && inst.val_idx != ~0u)) return false;
+    const uint32_t rt = map_type(inst.explicit_type);
+    const uint32_t a = get_val(inst.args[0]);
+    const uint32_t b = get_val(inst.args[1]);
+    uint32_t bound = b;
+    if (!sub) {
+        bound = spv.alloc_id();
+        spv.emit_op(200 /* OpNot */, {rt, bound, b});
+    }
+    const uint32_t m = spv.alloc_id();
+    spv.emit_op(12, {rt, m, glsl_ext, sub ? 41u /* UMax */ : 38u /* UMin */, a, bound});
+    const uint32_t res = spv.alloc_id();
+    spv.emit_op(sub ? 130 /* OpISub */ : 128 /* OpIAdd */, {rt, res, m, b});
+    mod.values[inst.val_idx].spv_id = res;
+    mod.values[inst.val_idx].spv_type = rt;
     return true;
 }
 
@@ -2863,6 +2959,70 @@ bool AirLowering::call_load_coherent(const AirInst& inst, const std::string& cna
     spv.emit_op(227 /* OpAtomicLoad */, {t_u32, res, ptr_id, spv.const_u32(1 /* Device */), spv.const_u32(0)});
     mod.values[inst.val_idx].spv_id = res;
     mod.values[inst.val_idx].spv_type = t_u32;
+    return true;
+}
+
+// air.draw_primitives_render_command / air.draw_indexed_primitives_render_command.p1i16 / .p1i32: a shader writes a
+// draw into a Metal indirect command buffer (render_command::draw_primitives / draw_indexed_primitives; Assassin's
+// Creed Shadows' encodeICB / encodeEncodeICBs vertex shaders). The command_buffer value is the ICB's gpuResourceID,
+// the address of its records (metal_runtime_icb.inl); command `cmd` is the 32-byte record at cmd * 32:
+//   word 0 kind (1 draw, 2 indexed with 16-bit indices, 3 indexed with 32-bit indices) | MTLPrimitiveType << 8,
+//   1 vertex / index count, 2 instance count, 3 vertex start, 4 base vertex, 5 base instance, 6-7 index address.
+// The runtime turns the records into Vulkan indirect draws when the ICB is executed.
+//   draw:    (icb, cmd, prim, vertex start, vertex count, instance count, base instance)
+//   indexed: (icb, cmd, prim, index count, index pointer, instance count, base vertex, base instance)
+bool AirLowering::call_render_command(const AirInst& inst, const std::string& cname) {
+    const bool indexed = cname.rfind("air.draw_indexed_primitives_render_command.", 0) == 0;
+    const bool direct = !indexed && cname.rfind("air.draw_primitives_render_command", 0) == 0;
+    if (!indexed && !direct) return false;
+    uint32_t kind = 1;
+    if (indexed) {
+        const bool i16 = cname.size() >= 5 && cname.compare(cname.size() - 5, 5, "p1i16") == 0;
+        const bool i32 = cname.size() >= 5 && cname.compare(cname.size() - 5, 5, "p1i32") == 0;
+        if (!i16 && !i32) return false;
+        kind = i16 ? 2u : 3u;
+    }
+    if (inst.args.size() != (indexed ? 8u : 7u)) return false;
+    if (indexed && !mod.values[inst.args[4]].is_physical_ptr) {
+        fail_reason = "Unsupported call " + cname + " (index pointer is not a device address)";
+        return true;
+    }
+    auto op = [&](uint32_t opcode, uint32_t type, std::initializer_list<uint32_t> args) {
+        uint32_t id = spv.alloc_id();
+        std::vector<uint32_t> w{type, id};
+        w.insert(w.end(), args.begin(), args.end());
+        spv.emit_op(opcode, w);
+        return id;
+    };
+    const uint32_t cmd64 = op(113 /* OpUConvert */, t_u64, {get_val(inst.args[1])});
+    const uint32_t off = op(196 /* OpShiftLeftLogical */, t_u64, {cmd64, spv.const_u32(5)});
+    // The pointer guard sends a null or wild ICB to the write sink (32 bytes fit there).
+    const uint32_t base = store_addr(op(128 /* OpIAdd */, t_u64, {get_val(inst.args[0]), off}));
+    const uint32_t prim = op(196 /* OpShiftLeftLogical */, t_u32, {get_val(inst.args[2]), spv.const_u32(8)});
+    uint32_t w[8];
+    w[0] = op(197 /* OpBitwiseOr */, t_u32, {prim, spv.const_u32(kind)});
+    const uint32_t zero = spv.const_u32(0);
+    if (direct) {
+        w[1] = get_val(inst.args[4]);
+        w[2] = get_val(inst.args[5]);
+        w[3] = get_val(inst.args[3]);
+        w[4] = zero;
+        w[5] = get_val(inst.args[6]);
+        w[6] = w[7] = zero;
+    } else {
+        w[1] = get_val(inst.args[3]);
+        w[2] = get_val(inst.args[5]);
+        w[3] = zero;
+        w[4] = get_val(inst.args[6]);
+        w[5] = get_val(inst.args[7]);
+        split_u64(get_val(inst.args[4]), w[6], w[7]);
+    }
+    const uint32_t pty = spv.type_pointer(kSpvStoragePhysicalStorageBuffer, t_u32);
+    for (uint32_t k = 0; k < 8; ++k) {
+        const uint32_t a = k == 0 ? base : op(128 /* OpIAdd */, t_u64, {base, spv.const_u64(4u * k)});
+        const uint32_t p = op(120 /* OpConvertUToPtr */, pty, {a});
+        spv.emit_op(62 /* OpStore */, {p, w[k], 0x2 /* Aligned */, 4});
+    }
     return true;
 }
 

@@ -29,6 +29,7 @@ HEADERS = list(METAL.glob("*.hpp"))
 SOURCES = [ROOT / "tests" / "test_shaders" / "air_corpus_main.cpp"] + TRANSLATOR + [
     METAL / "metal_shaders.cpp",
     METAL / "spirv_relaxed.cpp",  # metal_shaders.cpp calls it (P3 experiment)
+    ROOT / "tests" / "test_shaders" / "air_warn_stub.cpp",  # metal_shaders.cpp's warning collector (core/logger.cpp)
 ] + [METAL / f"{n}.cpp" for n in ("msl_preprocess", "msl_lexer", "msl_parser", "msl_to_air")]  # MSL libraries
 
 

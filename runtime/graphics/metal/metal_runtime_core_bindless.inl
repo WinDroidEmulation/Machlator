@@ -593,6 +593,14 @@ bool ensure_bindless_infra() {
         cmd_transition_image(cmd, img.image, VK_IMAGE_ASPECT_COLOR_BIT, 1, img.array_layers,
                              VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
         VkClearColorValue zero{};
+        // Diagnostic (2026-12-17, No Man's Sky's black screen): MACHLATOR_BINDLESS_FALLBACK=magenta clears the fallback
+        // images magenta instead of black. A shader that samples a slot no texture was registered for then draws magenta,
+        // which tells "the game samples textures Machlator never registered" apart from "the game draws black".
+        if (const char* fb = std::getenv("MACHLATOR_BINDLESS_FALLBACK"); fb && std::strcmp(fb, "magenta") == 0) {
+            zero.float32[0] = 1.0f;
+            zero.float32[2] = 1.0f;
+            zero.float32[3] = 1.0f;
+        }
         VkImageSubresourceRange rng{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, img.array_layers};
         vkCmdClearColorImage(cmd, img.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};

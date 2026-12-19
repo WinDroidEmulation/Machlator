@@ -654,6 +654,23 @@ def main() -> int:
             raise SystemExit(f"--validation-layer: not a libVkLayer_khronos_validation.so: {args.validation_layer}")
         shutil.copy2(args.validation_layer, WORK / "lib" / "arm64-v8a" / args.validation_layer.name)
         print(f"DEBUG APK: Vulkan validation layer inside ({args.validation_layer.stat().st_size >> 20} MiB)")
+    # OpenGL games on Android: Mesa's Zink (OpenGL over the phone's Vulkan driver), built apart in WSL
+    # (libEGL_mesa.so + libgallium-*.so, Machlator's patch to zink_screen.c) and put in work/zink. Without them the APK
+    # is built as before and OpenGL games have no GL (graphics/gl logs it).
+    zink_dir = ROOT / "work" / "zink"
+    zink_libs = sorted(zink_dir.glob("*.so")) if zink_dir.is_dir() else []
+    if zink_libs:
+        for so in zink_libs:
+            shutil.copy2(so, WORK / "lib" / "arm64-v8a" / so.name)
+        for lic in sorted(zink_dir.glob("Mesa-*.txt")):
+            shutil.copyfile(lic, WORK / "assets" / "licenses" / lic.name)
+        print(f"Mesa (Zink) inside: {', '.join(so.name for so in zink_libs)} "
+              f"({sum(so.stat().st_size for so in zink_libs) >> 20} MiB)")
+    else:
+        for stale in (WORK / "lib" / "arm64-v8a").glob("libEGL_mesa.so"):
+            stale.unlink()
+        for stale in (WORK / "lib" / "arm64-v8a").glob("libgallium-*.so"):
+            stale.unlink()
     for so in steam_libs.native_for_apk(download=not args.no_download):
         shutil.copy2(so, WORK / "lib" / "arm64-v8a" / so.name)
     native_libs = sorted((WORK / "lib" / "arm64-v8a").glob("*.so"))

@@ -282,6 +282,7 @@ struct MlrMTLComputeCommandEncoder : objc::ObjcObject {
     // descriptor runs only the threads inside it (cenc_dispatch).
     uint32_t stage_in_grid[3]{};
     uint64_t cs_buf_base[32]{};
+    uint64_t cs_span[32]{};  // the handle of a buffer that spans a sparse heap (heapmem::back_bound), else 0
     UboSlot cs_ubo[kPcInlineBufs]{};  // EXP kExpQcomUboCbuffers (UboSlot)
     // Frame probe: shader tags of the dispatches recorded by this encoder in a probed frame.
     char probe_tags[240]{};

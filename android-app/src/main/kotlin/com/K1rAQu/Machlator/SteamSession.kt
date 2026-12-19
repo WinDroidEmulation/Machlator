@@ -335,6 +335,14 @@ class SteamSession(private val log: (String) -> Unit = {}) {
         (if (token == null) cdn.downloadDepotChunkFuture(depotId, chunk, server, dest, key)
         else cdn.downloadDepotChunkFuture(depotId, chunk, server, dest, key, null, token)).get(timeoutSec, TimeUnit.SECONDS)
 
+    /** The "ufs" section (Steam Cloud rules) of an app's description, null when it has none. */
+    fun cloudRules(appId: Int, timeoutSec: Long = 30): KeyValue? {
+        val tokens = apps.picsGetAccessTokens(listOf(appId), emptyList()).toFuture().get(timeoutSec, TimeUnit.SECONDS).appTokens
+        val set = apps.picsGetProductInfo(listOf(PICSRequest(appId, tokens[appId] ?: 0L)), emptyList()).toFuture().get(timeoutSec, TimeUnit.SECONDS)
+        for (cb in set.results) cb.apps[appId]?.keyValues?.let { kv -> child(kv, "ufs")?.let { return it } }
+        return null
+    }
+
     /** Steam's whole description of an app as text, for looking at what it holds (the PC probe prints it). */
     fun appInfoText(appId: Int, timeoutSec: Long = 60): String {
         val tokens = apps.picsGetAccessTokens(listOf(appId), emptyList()).toFuture().get(timeoutSec, TimeUnit.SECONDS).appTokens

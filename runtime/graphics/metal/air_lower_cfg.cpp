@@ -715,6 +715,20 @@ bool AirLowering::plan_control_flow() {
                 need_dummy_exit = true;
                 m = mod.num_bbs;  // sentinel for dummy_exit_lbl
             }
+            // A loop left to two places (the body's exit and the latch's exit go to different blocks) has no form in
+            // block order: m is the first of them, and a branch to the other leaves the loop, or from the continue
+            // block its continue construct, not via the merge (spirv-val: "exits the continue headed by ..., but not
+            // via a structured exit"). The structurizer gives it one merge. Found in Ubisoft's Anvil compute shaders
+            // (Assassin's Creed Shadows 2026-12-18, MPHPartialSWClearCull*_cs): Turnip crashed compiling the invalid
+            // module (SIGSEGV in vkCreateComputePipelines).
+            for (uint32_t b = v; b <= cont && b < mod.num_bbs && !shared_merge_conflict; ++b) {
+                for (uint32_t s : succs[b]) {
+                    if (s > cont && s != m) {
+                        shared_merge_conflict = true;
+                        break;
+                    }
+                }
+            }
             if (merge_claimed[m]) shared_merge_conflict = true;
             merge_claimed[m] = 1;
             loop_hdr_merge_cont[v].first = m;
@@ -1248,7 +1262,12 @@ void AirLowering::build_emit_sequence() {
         emit_seq.resize(mod.insts.size());
         for (size_t ii = 0; ii < mod.insts.size(); ++ii) emit_seq[ii] = static_cast<int64_t>(ii);
     }
-    if (grid_clip_cond != 0) {
+    // Move the entry block's uniform constant-load chain ahead of leading structured-CFG BlockBegin items
+    // (loop-once / selection wrappers that exist only to receive early breaks out of the entry block).
+    // Doing this for every stage (not only compute shaders with a grid clip) keeps hoisted uniform loads
+    // in the SPIR-V entry block instead of trapping them inside an OpLoopMerge, so Turnip's nir_opt_preamble
+    // can hoist them into the constant file on fragment and vertex shaders too.
+    if (struct_cfg && mod.entry_uniform_prefix > 0) {
         size_t lead = 0;  // leading BlockBegin plan items
         while (lead < emit_seq.size() && emit_seq[lead] < 0 &&
                struct_plan[static_cast<size_t>(-(emit_seq[lead] + 1))].op == cfg::Op::BlockBegin) {
@@ -1261,33 +1280,43 @@ void AirLowering::build_emit_sequence() {
             if (static_cast<uint64_t>(e) >= mod.entry_uniform_prefix || mod.insts[static_cast<size_t>(e)].bb_idx != 0) break;
         }
         if (k > lead && k < emit_seq.size()) {
-            // [lead plan items][chain run][rest] -> [chain run][lead plan items][rest], clip right after the run.
+            // [lead plan items][chain run][rest] -> [chain run][lead plan items][rest]
             std::rotate(emit_seq.begin(), emit_seq.begin() + static_cast<std::ptrdiff_t>(lead),
                         emit_seq.begin() + static_cast<std::ptrdiff_t>(k));
-            clip_seq_pos = k - lead;
+            if (grid_clip_cond != 0) clip_seq_pos = k - lead;
         }
-        // How many chain members run before the clip (0 = clip at the top, as before v41).
-        size_t before = 0;
-        for (size_t j = 0; j < clip_seq_pos; ++j) before += emit_seq[j] >= 0 ? 1 : 0;
-        // What stopped the walk: a plan item (its op) or an instruction (index, block).
-        long stop_op = -1, stop_inst = -1, stop_bb = -1;
-        if (k < emit_seq.size()) {
-            if (emit_seq[k] < 0) {
-                stop_op = static_cast<long>(struct_plan[static_cast<size_t>(-(emit_seq[k] + 1))].op);
-            } else {
-                stop_inst = static_cast<long>(emit_seq[k]);
-                stop_bb = static_cast<long>(mod.insts[static_cast<size_t>(emit_seq[k])].bb_idx);
+        if (grid_clip_cond != 0) {
+            // How many chain members run before the clip (0 = clip at the top, as before v41).
+            size_t before = 0;
+            for (size_t j = 0; j < clip_seq_pos; ++j) before += emit_seq[j] >= 0 ? 1 : 0;
+            // What stopped the walk: a plan item (its op) or an instruction (index, block).
+            long stop_op = -1, stop_inst = -1, stop_bb = -1;
+            if (k < emit_seq.size()) {
+                if (emit_seq[k] < 0) {
+                    stop_op = static_cast<long>(struct_plan[static_cast<size_t>(-(emit_seq[k] + 1))].op);
+                } else {
+                    stop_inst = static_cast<long>(emit_seq[k]);
+                    stop_bb = static_cast<long>(mod.insts[static_cast<size_t>(emit_seq[k])].bb_idx);
+                }
             }
+            size_t lead_loop = 0;  // non-selection BlockBegins among them (v41 kept the clip on top for these)
+            for (size_t j = 0; clip_seq_pos > 0 && j < lead; ++j) {
+                lead_loop += struct_plan[static_cast<size_t>(-(emit_seq[clip_seq_pos + j] + 1))].sel ? 0 : 1;
+            }
+            MLR_LOGD("AIR2SPV",
+                     "%s: grid clip after %zu of %u uniform chain members, moved past %zu leading plan items (%zu loop-once) "
+                     "(stop: plan op %ld, inst %ld bb %ld)",
+                     fn.name.c_str(), before, mod.entry_uniform_prefix, clip_seq_pos > 0 ? lead : size_t{0}, lead_loop,
+                     stop_op, stop_inst, stop_bb);
         }
-        size_t lead_loop = 0;  // non-selection BlockBegins among them (v41 kept the clip on top for these)
-        for (size_t j = 0; clip_seq_pos > 0 && j < lead; ++j) {
-            lead_loop += struct_plan[static_cast<size_t>(-(emit_seq[clip_seq_pos + j] + 1))].sel ? 0 : 1;
+    } else if (grid_clip_cond != 0) {
+        size_t k = 0;
+        for (; k < emit_seq.size(); ++k) {
+            const int64_t e = emit_seq[k];
+            if (e < 0) break;
+            if (static_cast<uint64_t>(e) >= mod.entry_uniform_prefix || mod.insts[static_cast<size_t>(e)].bb_idx != 0) break;
         }
-        MLR_LOGD("AIR2SPV",
-                 "%s: grid clip after %zu of %u uniform chain members, moved past %zu leading plan items (%zu loop-once) "
-                 "(stop: plan op %ld, inst %ld bb %ld)",
-                 fn.name.c_str(), before, mod.entry_uniform_prefix, clip_seq_pos > 0 ? lead : size_t{0}, lead_loop,
-                 stop_op, stop_inst, stop_bb);
+        if (k > 0 && k < emit_seq.size()) clip_seq_pos = k;
     }
 }
 

@@ -36,6 +36,9 @@
 
 namespace machlator::frameworks {
 void* cf_make_string(const std::string& utf8);  // frameworks_core.cpp: a new CFString, +1
+// darwin_compat_shims.cpp; weak: the device tests link the audio code without it (no run loops there).
+__attribute__((weak)) void* rl_source_create_host(void* info, void (*perform)(void*));
+__attribute__((weak)) void rl_source_schedule_host(void* run_loop, void* source, void* mode, bool add);
 }
 
 namespace machlator::audio {
@@ -772,6 +775,9 @@ struct AudioQueueObj {
     bool quit = false;
     std::thread worker;
     std::thread::id worker_id;
+    void* rl_source = nullptr;  // what the queue is to the run loop it was made for (aq_new_output)
+    void* run_loop = nullptr;
+    void* run_loop_mode = nullptr;  // retained
     uint64_t frames_played = 0;
     uint64_t underrun_frames = 0;
     uint64_t enqueued = 0;
@@ -936,8 +942,18 @@ int32_t aq_new_output(const AQStreamDesc* fmt, AQOutputCallback cb, void* user, 
              run_loop, run_loop_mode, flags,
              q->sample == AudioQueueObj::Sample::Unsupported ? "UNSUPPORTED sample format (plays silence)" : "ok");
     if (run_loop) {
-        MLR_LOGW(kTag, "AudioQueue #%u: callback run loop %p requested; callbacks run on the queue thread instead",
-                 q->id, run_loop);
+        // The queue is a source of that run loop, as on macOS, though its callbacks run on the queue's own thread: a run
+        // loop with no source in it returns at once. SDL 3's audio thread does nothing but CFRunLoopRunInMode(0.1 s) in a
+        // loop and took a whole core (found in an FNA game).
+        if (frameworks::rl_source_create_host && frameworks::rl_source_schedule_host) {
+            q->rl_source = frameworks::rl_source_create_host(q, nullptr);
+            q->run_loop = run_loop;
+            q->run_loop_mode = run_loop_mode;
+            if (run_loop_mode) objc::retain_object(static_cast<objc::ObjcObject*>(run_loop_mode));
+            if (q->rl_source) frameworks::rl_source_schedule_host(run_loop, q->rl_source, run_loop_mode, true);
+        }
+        MLR_LOGI(kTag, "AudioQueue #%u: callback run loop %p requested; callbacks run on the queue thread, the run loop "
+                 "waits with the queue as its source (%s)", q->id, run_loop, q->rl_source ? "yes" : "no");
     }
     q->worker = std::thread(aq_worker, q);
     q->worker_id = q->worker.get_id();
@@ -1138,6 +1154,15 @@ int32_t aq_dispose(void* aq, bool /*immediate*/) {
         q->started = false;
     }
     q->cv.notify_one();
+    if (q->rl_source) {
+        frameworks::rl_source_schedule_host(q->run_loop, q->rl_source, q->run_loop_mode, false);
+        objc::release_object(static_cast<objc::ObjcObject*>(q->rl_source));
+        q->rl_source = nullptr;
+    }
+    if (q->run_loop_mode) {
+        objc::release_object(static_cast<objc::ObjcObject*>(q->run_loop_mode));
+        q->run_loop_mode = nullptr;
+    }
     MLR_LOGI(kTag, "AudioQueueDispose #%u: %llu enqueued, %llu returned, %llu frames played, %llu underrun", q->id,
              static_cast<unsigned long long>(q->enqueued), static_cast<unsigned long long>(q->returned),
              static_cast<unsigned long long>(q->frames_played), static_cast<unsigned long long>(q->underrun_frames));
@@ -2081,6 +2106,11 @@ void register_audio_shims(loader::SymbolResolver& resolver) {
     });
     reg_at("_AudioComponentInstanceDispose", &dispose_au_graph);
     reg_at("_AudioQueueNewOutput", &aq_new_output);
+    // Recording: no input device here (kAudioQueueErr_InvalidDevice).
+    reg_at("_AudioQueueNewInput", +[](const void*, void*, void*, void*, void*, uint32_t, void** out) -> int32_t {
+        if (out) *out = nullptr;
+        return -66680;
+    });
     reg_at("_AudioQueueAllocateBuffer", &aq_allocate_buffer);
     reg_at("_AudioQueueAllocateBufferWithPacketDescriptions", &aq_allocate_buffer_with_packets);
     reg_at("_AudioQueueEnqueueBuffer", &aq_enqueue_buffer);

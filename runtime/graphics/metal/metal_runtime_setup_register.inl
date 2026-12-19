@@ -376,7 +376,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                 // its own next to the heap's block (heapmem::place_fixed_locked): -[MTLDevice currentAllocatedSize]
                 // counts it with the heap, as on a Mac (heap_use::g_outside). A texture buffer's backing lies in the block.
                 const bool outside = h->type == 1 && heapmem::g_placement_heaps.load(std::memory_order_relaxed) &&
-                                     !t->tbuf_backing;
+                                     !t->tbuf_backing && !heapmem::is_fixed_tex(heapmem::handle_of(t->vk_img.image));
                 heap_use::add(h, &h->used_size, t, t->vk_img.alloc_bytes, outside);
                 stage0::heap_resource(h, t, t->vk_img.alloc_bytes);
                 heapmem::Desc d;
@@ -409,12 +409,34 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                                  static_cast<unsigned long long>(d->depth),
                                  static_cast<unsigned long long>(d->mipmap_level_count),
                                  static_cast<unsigned long long>(d->usage), static_cast<unsigned long long>(off),
-                                 tbuf ? " (texture buffer: at the game's offset)" : " (memory of its own)");
+                                 tbuf ? " (texture buffer: at the game's offset)"
+                                 : g_vk && g_vk->sparse_heaps()
+                                     ? " (in the sparse heap's memory: runtime switch)"
+                                 : heapmem::tex_place_on()
+                                     ? " (at the game's offset if it fits, uncompressed: Debug switch)"
+                                     : " (memory of its own)");
                     }
                 }
             }
             if (!tbuf) {
-                void* nt = heap_new_tex(h, nullptr, td);
+                // Debug switch "Textures in the game's heap memory": the image goes at the game's offset in the
+                // heap's block, uncompressed, if it fits what the game was told (heapmem::place_fixed_tex_locked).
+                const bool in_heap = heapmem::tex_place_on() &&
+                                     heapmem::g_placement_heaps.load(std::memory_order_relaxed) && d;
+                // Sparse placement heaps (runtime switch): a sparse-binding image over the heap's chunks at the game's
+                // offset (heapmem::place_sparse), uncompressed and only if it fits what the game was told, as in_heap.
+                const bool sparse_heap = g_vk && g_vk->sparse_heaps() &&
+                                         heapmem::g_placement_heaps.load(std::memory_order_relaxed) && d;
+                void* nt = nullptr;
+                if (in_heap || sparse_heap) {
+                    heapmem::FixedScope at(off);
+                    heapmem::t_fixed_tex_size = heap_tex_size_and_align(d, false).size;
+                    vk::UncompressedImageScope uncompressed(true);
+                    nt = heap_new_tex(h, nullptr, td);
+                    heapmem::t_fixed_tex_size = 0;
+                } else {
+                    nt = heap_new_tex(h, nullptr, td);
+                }
                 // Overlap audit (0.4.48): its range in the game's plan, the size heapTextureSizeAndAlign told the game.
                 if (nt && d) {
                     const auto* tex = static_cast<const MlrMTLTexture*>(nt);
@@ -427,9 +449,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                     hd.mips = static_cast<uint32_t>(d->mipmap_level_count);
                     hd.layers = static_cast<uint32_t>(d->texture_type == 7 ? d->depth : d->array_length);
                     heapmem::note_tex_span(h, heapmem::handle_of(tex->vk_img.image), off,
-                                           dev_heap_tex_size_and_align(nullptr, nullptr,
-                                                                       const_cast<MlrMTLTextureDescriptor*>(d)).size,
-                                           hd);
+                                           heap_tex_size_and_align(d, false).size, hd);
                 }
                 if (nt) static_cast<MlrMTLTexture*>(nt)->heap_offset = off;
                 return nt;
@@ -1286,6 +1306,10 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             t->vk_img.image == VK_NULL_HANDLE || region.size.width == 0 || region.size.height == 0) {
             return;
         }
+        if (!tex_level_there(t, level)) {  // a level the image goes without (texture_mip_skip)
+            g_stat_tex_cap_uploads.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         tex_hist::note(t->vk_img.image, t->view_base_mip + static_cast<uint32_t>(level), tex_hist::kReplace);
         if (cube_trace::on(t)) {
             cube_trace::cover(reinterpret_cast<const void*>(t->vk_img.image), cube_trace::layer_of(t, slice),
@@ -1543,20 +1567,25 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     // -vertexAttributes (vertex functions; nil for the others, as Metal answers): one MTLVertexAttribute per
     // [[attribute(n)]] the function reads. Unity 2022 and later ask for it (Combat Master, Saleblazers, Soulstone
     // Survivors; UnityPlayer.dylib + 0x11f2280 in Combat Master): for a draw that comes without a vertex layout it gives
-    // every listed attribute a format and one constant 16-byte layout, and binds a buffer for it. Up to 0.2.33 the
-    // selector was unimplemented (nil): such a draw had no attribute described at all. The SPIR-V keeps the Locations and
-    // the numeric class of each input; every input is fetched four lanes wide, so the four-lane MTLDataType is reported
-    // (Float4 6, Int4 32, UInt4 36). Only the attributes the function reads are listed (all active).
+    // every listed attribute a format and one constant 16-byte layout, and binds a buffer for it. No Man's Sky's
+    // createFunction (`0x1030255f4`) matches each attribute's -name against its semantic table (mkLocalPositionVec4,
+    // mkTexCoordsVec4, mkTangentFrame, ...) to record attributeIndex; returning synthetic "attribute<n>" names left
+    // every semantic unmapped (0xFF), so ApplyVertexLayout built 0-attribute layouts and every 3D G-buffer mesh drew
+    // with kZeroVertexBinding (zeros). Decode real air.arg_name and air.arg_type_name from the function's AIR (falling
+    // back to the PSO library when bitcode was dropped from memory), and fall back to "attribute<n>" only if AIR omits
+    // a name. Only the attributes the function reads are listed (all active).
     struct VertexAttribute : objc::ObjcObject {
         uint32_t index = 0;
         uint32_t data_type = 0;
         bool patch_cp = false;  // a control-point field of a post-tessellation vertex function (stageInputAttributes)
+        void* ns_name = nullptr;  // owned NSString from air.arg_name (nullptr -> fallback "attribute<n>")
     };
     static objc::ObjcClass* cls_vattr = objc::register_class("MlrMTLVertexAttribute", nsobj, sizeof(VertexAttribute));
-    // -name: "attribute<n>", one string per index for the whole run (Metal has at most 31 attributes).
+    // -name: the attribute's real air.arg_name when AIR provides it, else "attribute<n>".
     objc::register_method(cls_vattr, "name", reinterpret_cast<objc::IMP>(+[](VertexAttribute* a, objc::SEL) -> void* {
-        static std::atomic<void*> names[32];
         if (!a || a->index >= 32) return nullptr;
+        if (a->ns_name) return a->ns_name;
+        static std::atomic<void*> names[32];
         std::atomic<void*>& slot = names[a->index];
         if (void* s = slot.load(std::memory_order_acquire)) return s;
         char name[32];
@@ -1624,19 +1653,102 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         if (!arr_cls) return nullptr;
         void* arr = objc::mlr_objc_msgSend(arr_cls, objc::register_selector("array"));
         if (!arr) return nullptr;
+        // Decode real attribute names & types from the vertex function's AIR (or PSO library if bitcode was dropped).
+        std::array<air::AirVertexAttrInfo, 32> air_attrs{};
+        uint32_t air_attr_mask = 0;
+        if (!f->is_passthrough) {
+            MetallibFunction tmp;
+            const MetallibFunction* src = &f->meta;
+            if (f->meta.bitcode.empty()) {
+                std::string dir;
+                {
+                    std::lock_guard dl(g_dump_mtx);
+                    dir = g_debug_opts.pso_library_dir;
+                }
+                if (f->lib_key && psolib_load_fn(dir, f->lib_key, tmp)) {
+                    tmp.name = f->meta.name;
+                    tmp.stage = f->meta.stage;
+                    src = &tmp;
+                } else {
+                    src = nullptr;
+                }
+            }
+            std::vector<air::AirVertexAttrInfo> decoded;
+            if (src && !src->bitcode.empty() && air::air_vertex_attributes(*src, decoded)) {
+                for (auto& info : decoded) {
+                    if (info.location < 32) {
+                        air_attrs[info.location] = std::move(info);
+                        air_attr_mask |= 1u << info.location;
+                    }
+                }
+            }
+        }
+        auto mtl_data_type = [](const std::string& tn, uint32_t fallback) -> uint32_t {
+            if (tn == "float") return 3;
+            if (tn == "float2") return 4;
+            if (tn == "float3") return 5;
+            if (tn == "float4") return 6;
+            if (tn == "half") return 16;
+            if (tn == "half2") return 17;
+            if (tn == "half3") return 18;
+            if (tn == "half4") return 19;
+            if (tn == "int") return 29;
+            if (tn == "int2") return 30;
+            if (tn == "int3") return 31;
+            if (tn == "int4") return 32;
+            if (tn == "uint") return 33;
+            if (tn == "uint2") return 34;
+            if (tn == "uint3") return 35;
+            if (tn == "uint4") return 36;
+            if (tn == "short") return 37;
+            if (tn == "short2") return 38;
+            if (tn == "short3") return 39;
+            if (tn == "short4") return 40;
+            if (tn == "ushort") return 41;
+            if (tn == "ushort2") return 42;
+            if (tn == "ushort3") return 43;
+            if (tn == "ushort4") return 44;
+            if (tn == "char") return 45;
+            if (tn == "char2") return 46;
+            if (tn == "char3") return 47;
+            if (tn == "char4") return 48;
+            if (tn == "uchar") return 49;
+            if (tn == "uchar2") return 50;
+            if (tn == "uchar3") return 51;
+            if (tn == "uchar4") return 52;
+            if (tn == "bool") return 53;
+            return fallback;
+        };
+        const uint32_t mask = f->vertex_input_mask | air_attr_mask;
+        std::string names_log;
         for (uint32_t loc = 0; loc < 32; ++loc) {
             const uint32_t bit = 1u << loc;
-            if (!(f->vertex_input_mask & bit)) continue;
+            if (!(mask & bit)) continue;
             auto* a = static_cast<VertexAttribute*>(objc::alloc_object(cls_vattr, sizeof(VertexAttribute)));
             a->index = loc;
-            a->data_type = !(f->vertex_input_int_mask & bit) ? 6u : (f->vertex_input_sint_mask & bit) ? 32u : 36u;
+            const uint32_t fb_dt = !(f->vertex_input_int_mask & bit) ? 6u : (f->vertex_input_sint_mask & bit) ? 32u : 36u;
+            if (air_attr_mask & bit) {
+                a->data_type = mtl_data_type(air_attrs[loc].type_name, fb_dt);
+                if (!air_attrs[loc].name.empty()) {
+                    a->ns_name = owned_string(air_attrs[loc].name.c_str());
+                    objc::set_object_dtor(a, +[](objc::ObjcObject* o) {
+                        auto* va = static_cast<VertexAttribute*>(o);
+                        if (va->ns_name) objc::release_object(static_cast<objc::ObjcObject*>(va->ns_name));
+                    });
+                    if (!names_log.empty()) names_log += ", ";
+                    names_log += std::to_string(loc) + ":" + air_attrs[loc].name + "(" + air_attrs[loc].type_name + ")";
+                }
+            } else {
+                a->data_type = fb_dt;
+            }
             objc::mlr_objc_msgSend(arr, objc::register_selector("addObject:"), a);
             objc::release_object(a);
         }
         static std::atomic<uint32_t> s_logged{0};
-        if (s_logged.fetch_add(1, std::memory_order_relaxed) < 6) {
-            MLR_LOGI(kTag, "MTLFunction vertexAttributes of %s: attribute mask 0x%x (integer 0x%x, signed 0x%x)",
-                     f->meta.name.c_str(), f->vertex_input_mask, f->vertex_input_int_mask, f->vertex_input_sint_mask);
+        if (s_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+            MLR_LOGI(kTag, "MTLFunction vertexAttributes of %s: mask 0x%x (air 0x%x, int 0x%x, sint 0x%x) [%s]",
+                     f->meta.name.c_str(), f->vertex_input_mask, air_attr_mask, f->vertex_input_int_mask,
+                     f->vertex_input_sint_mask, names_log.c_str());
         }
         return MlrMTLFunction::keep_list(f->vertex_attributes, arr);
     }));
@@ -2309,6 +2421,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             uint64_t rb, re, wb, we;
             xfer_range(src->vk_buf, soff, sz, rb, re);
             xfer_range(dst->vk_buf, doff, sz, wb, we);
+            heapmem::back_blit_dst(dst->vk_buf, doff, sz);
             // Recording mode: xfer_begin_locked and the copy only touch this command buffer (130-150 buffer copies
             // per frame took the lock exclusively until 0.1.95, each one stopping all recording threads).
             RecGuard rg(be->cmd_buf);
@@ -2343,6 +2456,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             const uint64_t a_end = std::max<uint64_t>(a_begin, end & kAlignMask);
             uint64_t wb, we;
             xfer_range(buf->vk_buf, begin, end - begin, wb, we);
+            heapmem::back_blit_dst(buf->vk_buf, begin, end - begin);
             RecGuard rg(be->cmd_buf);  // recording mode: only this command buffer is touched
             VkCommandBuffer cmd = be->cmd_buf->cmd;
             xfer_begin_locked(be->cmd_buf, 0, 0, wb, we);  // the edge pattern buffer is never written after setup
@@ -2377,6 +2491,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             MLR_LOGI(kTag, "blit %s (texture buffer): %llu bytes", what, static_cast<unsigned long long>(bytes));
         }
         // Recording mode (blit_needs_exclusive): only this command buffer is touched.
+        heapmem::back_range(reinterpret_cast<uint64_t>(dst), doff, bytes, /*blit=*/true);
         RecOrExclusive cmd_lock(be->cmd_buf, blit_needs_exclusive(nullptr), kExBlitTexBuf);
         flush_compute_writes_locked(be->cmd_buf);  // deferred buffer copies: ordered like before
         transfer_barrier_in(be->cmd_buf->cmd);
@@ -2398,6 +2513,10 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             !src || src->vk_buf.buffer == VK_NULL_HANDLE ||
             !dst || dst->vk_img.image == VK_NULL_HANDLE ||
             ssize.width == 0 || ssize.height == 0) {
+            return;
+        }
+        if (!tex_level_there(dst, dlevel)) {  // a level the image goes without (texture_mip_skip)
+            g_stat_tex_cap_uploads.fetch_add(1, std::memory_order_relaxed);
             return;
         }
         // A region past the destination level is invalid in Metal and undefined in Vulkan (the copy may write past
@@ -2686,6 +2805,10 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             }
             return;
         }
+        if (!tex_level_there(src, slevel)) {  // a level the image goes without (texture_mip_skip): nothing to read
+            g_stat_tex_cap_holes.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         // 1x1 readbacks too: UE4 reads each capture's average brightness back from a 1x1 2D target
         // (ComputeSingleAverageBrightnessFromCubemap), and that number scales the whole capture.
         if ((cube_trace::on(src) || (ssize.width == 1 && ssize.height == 1)) &&
@@ -2771,6 +2894,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         if (fmt == VK_FORMAT_D24_UNORM_S8_UINT || fmt == VK_FORMAT_D32_SFLOAT_S8_UINT) {
             bar_aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
         }
+        heapmem::back_blit_dst(dst->vk_buf, doff, need - doff);
         // Recording mode unless src is a swapchain image (blit_needs_exclusive).
         RecOrExclusive cmd_lock(be->cmd_buf, blit_needs_exclusive(src), kExBlitReadback);
         g_stat_layout_site[kLaySiteReadback].fetch_add(2, std::memory_order_relaxed);
@@ -2847,6 +2971,32 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                          dst && dst->vk_img.image != VK_NULL_HANDLE ? 1 : 0, dst && dst->tbuf_vk ? 1 : 0);
             }
             return;
+        }
+        if (src->mip_skip || dst->mip_skip) {
+            // Levels one of the two images goes without (texture_mip_skip). With the same limit for both, a level is in
+            // both or in neither; one that only the destination has stays as it was (counted, the first ones logged).
+            const uint64_t n = std::max<uint64_t>(1, level_cnt);
+            const uint64_t sdrop = src->mip_skip > slevel ? src->mip_skip - slevel : 0;
+            const uint64_t ddrop = dst->mip_skip > dlevel ? dst->mip_skip - dlevel : 0;
+            const uint64_t drop = std::min(n, std::max(sdrop, ddrop));
+            if (drop) g_stat_tex_cap_copies.fetch_add(drop, std::memory_order_relaxed);
+            if (sdrop > ddrop && ddrop < n) {
+                const uint64_t h = g_stat_tex_cap_holes.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (h <= 12) {
+                    MLR_LOGW(kTag, "Texture size limit: copy of level %llu of %s %llux%llu (%llu levels) into level %llu of "
+                             "%s %llux%llu (%llu levels): the source goes without it, the destination does not",
+                             static_cast<unsigned long long>(slevel), mtl_pixel_format_name(src->mtl_pixel_format),
+                             static_cast<unsigned long long>(src->width), static_cast<unsigned long long>(src->height),
+                             static_cast<unsigned long long>(src->mipmap_level_count),
+                             static_cast<unsigned long long>(dlevel), mtl_pixel_format_name(dst->mtl_pixel_format),
+                             static_cast<unsigned long long>(dst->width), static_cast<unsigned long long>(dst->height),
+                             static_cast<unsigned long long>(dst->mipmap_level_count));
+                }
+            }
+            if (drop >= n) return;
+            slevel += drop - src->mip_skip;
+            dlevel += drop - dst->mip_skip;
+            level_cnt = n - drop;
         }
         // Frame generation: which frame the drawable holds (also when copied into through a view of its image).
         if (dst->fg_drawable) {
@@ -3168,8 +3318,9 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                              static_cast<int>(dst->vk_img.format));
                 }
             }
-            blit_tex_to_tex(be, kTcWhole, src, 0, sl, {0, 0, 0}, {0, 0, 0}, dst, 0, dl, {0, 0, 0}, sc,
-                            std::min(sn - sl, dn - dl));
+            // sl / dl are levels of the images: the game's numbering has the left-out ones before them.
+            blit_tex_to_tex(be, kTcWhole, src, 0, sl + src->mip_skip, {0, 0, 0}, {0, 0, 0}, dst, 0, dl + dst->mip_skip,
+                            {0, 0, 0}, sc, std::min(sn - sl, dn - dl));
         }));
     // Mip chain by successive linear blits (each level from the previous one), like Metal's box filter.
     objc::register_method(ExtraMetalTypes::cls_blit_enc(), "generateMipmapsForTexture:",
@@ -3519,6 +3670,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     objc::register_method(g_cls_render_enc, "setFragmentBuffer:offset:atIndex:",
         reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, MlrMTLBuffer* buf, uint64_t off, uint64_t idx) {
             if (!enc || idx >= 32) return;
+            heapmem::back_bound(buf ? &buf->vk_buf : nullptr, off);
             uint64_t base = buf ? buf->vk_buf.device_address : 0;
             uint64_t bda = base ? (base + off) : 0;
             enc->fs_buf_base[idx] = base;
@@ -3549,6 +3701,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                 uint64_t idx = r.location + i;
                 MlrMTLBuffer* b = bufs ? bufs[i] : nullptr;
                 uint64_t off = offs ? offs[i] : 0;
+                heapmem::back_bound(b ? &b->vk_buf : nullptr, off);
                 uint64_t base = b ? b->vk_buf.device_address : 0;
                 uint64_t bda = base ? (base + off) : 0;
                 enc->fs_buf_base[idx] = base;
@@ -3721,6 +3874,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     objc::register_method(g_cls_compute_enc, "setBuffer:offset:atIndex:",
         reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, MlrMTLBuffer* buf, uint64_t off, uint64_t idx) {
             if (!enc || idx >= 32) return;
+            enc->cs_span[idx] = heapmem::back_bound(buf ? &buf->vk_buf : nullptr, off);
             uint64_t base = buf ? buf->vk_buf.device_address : 0;
             enc->cs_buf_base[idx] = base;
             ubo_slot_set_buffer(enc->cs_ubo, idx, buf);
@@ -3729,6 +3883,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     objc::register_method(g_cls_compute_enc, "setBufferOffset:atIndex:",
         reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, uint64_t off, uint64_t idx) {
             if (!enc || idx >= 32 || !enc->cs_buf_base[idx]) return;
+            if (enc->cs_span[idx]) heapmem::back_range(enc->cs_span[idx], off, 1, /*blit=*/false);
             cenc_set_buffer_slot(enc, idx, enc->cs_buf_base[idx] + off);
         }));
     objc::register_method(g_cls_compute_enc, "setBuffers:offsets:withRange:",
@@ -3738,6 +3893,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                 uint64_t idx = r.location + i;
                 MlrMTLBuffer* b = bufs ? bufs[i] : nullptr;
                 uint64_t off = offs ? offs[i] : 0;
+                enc->cs_span[idx] = heapmem::back_bound(b ? &b->vk_buf : nullptr, off);
                 uint64_t base = b ? b->vk_buf.device_address : 0;
                 enc->cs_buf_base[idx] = base;
                 ubo_slot_set_buffer(enc->cs_ubo, idx, b);
@@ -3751,6 +3907,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             VkDeviceSize vo = 0;
             uint64_t bda = alloc_args_ring(enc->cmd_buf, enc->cmd_buf, bytes, static_cast<size_t>(len), &vb, &vo);
             enc->cs_buf_base[idx] = bda;
+            enc->cs_span[idx] = 0;
             ubo_slot_set_ring(enc->cs_ubo, idx, vb, bda, vo, kArgsRingBytes);
             cenc_set_buffer_slot(enc, idx, bda);
         }));
@@ -3904,6 +4061,8 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     objc::register_method(g_cls_layer, "setBackgroundColor:", reinterpret_cast<objc::IMP>(+[](MlrCAMetalLayer*, objc::SEL, void*) {}));
     objc::register_method(g_cls_layer, "setMaximumDrawableCount:", reinterpret_cast<objc::IMP>(+[](MlrCAMetalLayer*, objc::SEL, uint64_t) {}));
     objc::register_method(g_cls_layer, "maximumDrawableCount", reinterpret_cast<objc::IMP>(+[](MlrCAMetalLayer*, objc::SEL) -> uint64_t { return 3; }));
+    objc::register_method(g_cls_layer, "setAllowsNextDrawableTimeout:", reinterpret_cast<objc::IMP>(+[](MlrCAMetalLayer*, objc::SEL, bool) {}));
+    objc::register_method(g_cls_layer, "allowsNextDrawableTimeout", reinterpret_cast<objc::IMP>(+[](MlrCAMetalLayer*, objc::SEL) -> bool { return true; }));
     objc::register_method(g_cls_layer, "setDisplaySyncEnabled:", reinterpret_cast<objc::IMP>(+[](MlrCAMetalLayer*, objc::SEL, bool) {}));
     objc::register_method(g_cls_layer, "displaySyncEnabled", reinterpret_cast<objc::IMP>(+[](MlrCAMetalLayer*, objc::SEL) -> bool { return true; }));
     // The colour space says how the frame is encoded (update_layer_hdr): a PQ one (Cyberpunk 2077's HDR10) is copied
@@ -4449,6 +4608,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     }
 
     devextra::register_classes(resolver, nsobj);
+    icb::register_classes(resolver, nsobj);
 
     // Autorelease is honoured for the Metal classes: their host code holds what it stores (functions, drawables,
     // events, encoders) and releases resources through the deferred queue, so an autoreleased instance can die

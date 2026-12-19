@@ -106,6 +106,9 @@ struct RunnerConfig {
     // named OcclusionTexture read "farthest"). In the test builds 0.4.43 - 0.4.46 it filled read-back depth pyramids
     // with "far", in 0.4.47 / 0.4.48 it raised the GPU memory budget, in 0.4.53 - 0.4.58 -commit waited for the GPU
     // (Death Stranding diagnostics; all removed: the blinking was -waitUntilSignaledValue's timeout, fixed in 0.4.58).
+    // 0.4.70: a placement heap's textures in the heap's own memory, uncompressed (MetalDebugOptions::
+    // placement_heap_textures; launcher Debug "Textures in the game's heap memory").
+    static constexpr uint32_t kExpHeapTextures = 0x20u;
     // 0x40 was kAbLegacyRuntimeThreads (darwin::set_runtime_thread_policy(false), D4a; retired 2026-12-08); in 0.4.54 -
     // 0.4.58 it waited for the GPU where the game checks a shared event (removed with the above). jni_bridge drops both.
     static constexpr uint32_t kAbLegacyRuntimeThreads = 64u;   // retired, see above
@@ -169,7 +172,7 @@ struct RunnerConfig {
                                          kExpBarriersAll | kExpRobustBuffer | kExpDrawBounds | kExpRtGpuFamily |
                                          kExpNoUboCbuffers | kExpFreeDisplayLink | kExpOldThreadPlacement |
                                          kExpOldWakes | kExpUncachedBuffers | kExpAppleDrawOrder | kExpRelaxedMath |
-                                         kExpCpuProfile | kExpGameMoltenVk | kExpParallelInline;
+                                         kExpCpuProfile | kExpGameMoltenVk | kExpParallelInline | kExpHeapTextures;
     uint32_t ab_flags = 0;
 };
 
@@ -177,6 +180,13 @@ struct RunnerConfig {
 // one. Installs crash signal handlers that dump registers and a Mach-O backtrace to the log file. Returns the game's
 // main() result, or 1 when it could not be started.
 int run_game(const RunnerConfig& cfg);
+
+// The runtime's crash report for a fatal signal (registers, guest call chain, memory at the registers, file IO,
+// pipelines in flight), written to the log. `follow_up` is the sentence the report ends with - the guest's crash
+// handler still runs after it (MACHLATOR_TRACE_SIGNALS=1) or did not return (the watchdog); nullptr = the runtime's
+// own handler, whose signal goes on to the system's. Async-signal-safe; `info_raw`/`uctx_raw` are the siginfo_t* /
+// ucontext_t* the handler got.
+void report_fault(int sig, void* info_raw, void* uctx_raw, const char* follow_up);
 
 // The overlay's "HDR output" switch while the game runs (RunnerConfig::hdr_output is the value at start). On: an HDR10
 // swapchain when the phone can show it and the game asks for HDR (the game may only ask after it is told the screen's
@@ -201,5 +211,10 @@ void set_game_end_hook(void (*hook)());
 // arguments (before the store's), environment variables and working folder ("" = the game root). Next start only.
 void set_launch_script(std::vector<std::string> args, std::vector<std::pair<std::string, std::string>> env,
                        std::string cwd);
+
+// Environment variables the player typed in the game's debug settings (the runtime's MACHLATOR_* switches, the
+// driver's): set at the start of the next run_game after the launch script's (so they win), before the graphics driver
+// loads, each one logged. TU_DEBUG / TU_AUTOTUNE_ALGO / IR3_SHADER_DEBUG chosen in their own fields still replace these.
+void set_user_env(std::vector<std::pair<std::string, std::string>> env);
 
 }  // namespace machlator::game

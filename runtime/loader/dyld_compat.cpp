@@ -18,6 +18,20 @@ bool is_apple_system_path(const std::string& name) {
            name.rfind("/usr/lib/", 0) == 0;
 }
 
+// Crash reporters a game bundles: they install signal and Mach exception handlers and send reports home, nothing the
+// game needs to run, and the Swift ones need a Swift runtime the runtime does not have. Treated as absent, as a missing
+// bundled dylib is: their classes become placeholders and their setup calls return nil. Hades II's Backtrace.framework
+// (Swift, around PLCrashReporter) crashed it at launch in Foundation.URL.
+bool is_crash_reporter(const std::string& name) {
+    static constexpr const char* kNames[] = {"Backtrace", "Sentry", "Crashlytics", "FirebaseCrashlytics",
+                                             "Bugsnag", "CrashReporter", "Raygun4Apple", "Instabug"};
+    // The framework's binary: <Name>.framework/<Name> or <Name>.framework/Versions/<v>/<Name>.
+    const std::string base = dylib_basename(name);
+    return std::any_of(std::begin(kNames), std::end(kNames), [&](const char* n) {
+        return base == n && name.find("/" + base + ".framework/") != std::string::npos;
+    });
+}
+
 // RssAnon / RssFile of this process from /proc/self/status, in KiB; false when it cannot be read.
 bool read_rss_kib(long& anon_kib, long& file_kib) {
     anon_kib = file_kib = -1;
@@ -37,6 +51,12 @@ bool read_rss_kib(long& anon_kib, long& file_kib) {
 }
 
 constexpr double kMiB = 1024.0 * 1024.0;
+
+// Two paths of one file (Versions/Current and Versions/A of a framework are one file).
+bool same_file(const std::string& a, const std::string& b) {
+    std::error_code ec;
+    return a == b || std::filesystem::equivalent(a, b, ec);
+}
 
 }  // namespace
 
@@ -71,6 +91,23 @@ DyldRuntime::DyldRuntime(SymbolResolver& resolver) : resolver_(resolver) {}
 void DyldRuntime::set_executable_dir(const std::string& dir) {
     std::lock_guard lock(mtx_);
     executable_dir_ = dir;
+}
+
+void DyldRuntime::set_library_path(std::vector<std::string> dirs) {
+    std::lock_guard lock(mtx_);
+    library_path_ = std::move(dirs);
+}
+
+std::string DyldRuntime::find_in_library_path(const std::string& path_or_name) const {
+    std::lock_guard lock(mtx_);
+    const std::string base = dylib_basename(path_or_name);
+    if (base.empty()) return {};
+    for (const std::string& dir : library_path_) {
+        std::error_code ec;
+        const std::filesystem::path file = std::filesystem::absolute(std::filesystem::path(dir) / base, ec);
+        if (!ec && std::filesystem::is_regular_file(file, ec)) return file.lexically_normal().string();
+    }
+    return {};
 }
 
 void DyldRuntime::add_host_provided_dylib(const std::string& basename) {
@@ -168,14 +205,15 @@ LoadedImage* DyldRuntime::load_image(const std::string& path, std::string& out_e
             if (images_[i].get() != img) rebind_weak_imports(*images_[i], resolver_);
         }
     }
+    // Flat-namespace imports of every image of this load, as dyld binds them once all are mapped (Balatro's
+    // love.framework calls Lua.framework, mapped after it). A dlopen has run its images' initializers by now.
+    for (size_t i = images_before; img && i < images_.size(); ++i) rebind_flat_imports(*images_[i], resolver_);
     return img;
 }
 
 LoadedImage* DyldRuntime::load_image_locked(const std::string& path, std::string& out_error, bool run_inits) {
     std::string base = dylib_basename(path);
-    if (auto it = by_basename_.find(base); it != by_basename_.end()) {
-        return it->second;
-    }
+    if (LoadedImage* known = known_locked(path)) return known;
 
     ParsedImage parsed;
     if (!parse_macho_file(path, parsed, out_error)) {
@@ -207,12 +245,14 @@ LoadedImage* DyldRuntime::load_image_locked(const std::string& path, std::string
     // dependencies (A -> B -> A, e.g. through LC_LOAD_UPWARD_DYLIB) is skipped: it is mapped once its own loop ends.
     // B's binds into A then go through the resolver's usual missing-symbol path (logged), as dyld's upward links are
     // not ordered either. Until 2026-12-09 such a cycle recursed until the stack overflowed.
-    loading_.insert(base);
+    // Not the executable: no library links against it, and one may have its file name.
+    const std::string loading_key = parsed.header.filetype == macho::kMhExecute ? std::string() : base;
+    if (!loading_key.empty()) loading_.insert(loading_key);
     struct LoadingGuard {
         std::unordered_set<std::string>& set;
         const std::string& key;
         ~LoadingGuard() { set.erase(key); }
-    } loading_guard{loading_, base};
+    } loading_guard{loading_, loading_key};
     for (const auto& dep : parsed.dylibs) {
         if (is_apple_system_path(dep.name)) {
             continue;
@@ -221,7 +261,14 @@ LoadedImage* DyldRuntime::load_image_locked(const std::string& path, std::string
             MLR_LOGI(kTag, "Bundled dylib %s is provided by the runtime (host shim), not mapped", dep.name.c_str());
             continue;
         }
+        if (is_crash_reporter(dep.name)) {
+            MLR_LOGI(kTag, "Bundled dylib %s is a crash reporter: not mapped, as if absent", dep.name.c_str());
+            continue;
+        }
         std::string dep_path = resolve_dylib_path(dep.name, parsed);
+        if (!std::filesystem::exists(dep_path)) {
+            if (std::string found = find_in_library_path(dep.name); !found.empty()) dep_path = std::move(found);
+        }
         if (!std::filesystem::exists(dep_path)) {
             if (dep.weak) {
                 MLR_LOGW(kTag, "Optional weak dylib missing: %s", dep.name.c_str());
@@ -248,7 +295,13 @@ LoadedImage* DyldRuntime::load_image_locked(const std::string& path, std::string
     }
 
     LoadedImage* raw = img.get();
-    by_basename_[base] = raw;
+    // The executable is mapped after its libraries: one of them with its file name keeps the name.
+    if (raw->parsed.header.filetype == macho::kMhExecute) {
+        executable_ = raw;
+        by_basename_.emplace(base, raw);
+    } else {
+        by_basename_[base] = raw;
+    }
     images_.push_back(std::move(img));
     if (const uint32_t n = range_count_.load(std::memory_order_relaxed); n < kMaxImageRanges) {
         ranges_[n] = ImageRange{static_cast<uintptr_t>(raw->base), raw->span_size, raw->parsed.path.c_str()};
@@ -292,15 +345,27 @@ void DyldRuntime::begin_new_program() {
     }
     images_.clear();
     by_basename_.clear();
+    executable_ = nullptr;
     extra_rpaths_.clear();
     executable_dir_.clear();
     resolver_.forget_macho_exports(ranges);
 }
 
+// A library is known by its file name, as dyld knows one by its install name. The executable has none: a library of
+// the same file name is another file (Balatro's love and love.framework/Versions/A/love), and either is found by its
+// own path.
+LoadedImage* DyldRuntime::known_locked(const std::string& path_or_name) const {
+    auto it = by_basename_.find(dylib_basename(path_or_name));
+    if (it == by_basename_.end()) return nullptr;
+    LoadedImage* named = it->second;
+    if (path_or_name.find('/') == std::string::npos || same_file(named->parsed.path, path_or_name)) return named;
+    if (executable_ && executable_ != named && same_file(executable_->parsed.path, path_or_name)) return executable_;
+    return named == executable_ ? nullptr : named;
+}
+
 LoadedImage* DyldRuntime::find_loaded(const std::string& path_or_name) const {
     std::lock_guard lock(mtx_);
-    auto it = by_basename_.find(dylib_basename(path_or_name));
-    return (it != by_basename_.end()) ? it->second : nullptr;
+    return known_locked(path_or_name);
 }
 
 void* DyldRuntime::lookup_symbol(LoadedImage* image, const std::string& name) const {

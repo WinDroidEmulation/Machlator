@@ -2,6 +2,8 @@
 
 #include <cstdarg>
 #include <cstdio>
+#include <string>
+#include <vector>
 
 namespace machlator {
 
@@ -28,6 +30,11 @@ void flush_log();
 void flush_log_from_crash();
 // Unbuffered write to the log file (crash handlers); call flush_log_from_crash() first to keep the order.
 void write_raw_log(const char* data, size_t len);
+// The translator's warnings for the shader this thread is lowering (tag "AIR2SPV"), collected so the caller can log
+// one line per shader with its tag and dump the shader: a warning names the symptom but not the shader, and a run has
+// thousands of shaders. air_warnings_begin() clears this thread's list; air_warnings_take() moves it out.
+void air_warnings_begin();
+std::vector<std::string> air_warnings_take();
 // Copies up to `max_lines` most recent log lines (oldest first, '\n'-separated,
 // each already truncated to a short single-line form) into `out`.
 // Returns the number of bytes written (excluding the terminating NUL).

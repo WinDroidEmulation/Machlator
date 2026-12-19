@@ -2,6 +2,7 @@
 #include "darwin_abi.hpp"
 #include "darwin_libsystem_ext.hpp"
 #include "darwin_tsd.hpp"
+#include "freed_memory.hpp"
 #include "guest_pthread.hpp"
 #include "sd_reads.hpp"
 #include "thread_policy.hpp"
@@ -183,12 +184,16 @@ void* darwin_opendir(const char*);
 DarwinDirent* darwin_readdir(void*);
 int darwin_readdir_r(void*, DarwinDirent*, DarwinDirent**);
 int darwin_closedir(void*);
+int darwin_scandir(const char*, DarwinDirent***, int (*)(const DarwinDirent*),
+                   int (*)(const DarwinDirent**, const DarwinDirent**));
+int darwin_alphasort(const DarwinDirent**, const DarwinDirent**);
 int darwin_dirfd(void*);
 int darwin_statvfs(const char*, DarwinStatvfs*);
 const char* darwin_strerror(int);
 int darwin_strerror_r(int, char*, size_t);
 
 void* darwin_mmap(void*, size_t, int, int, int, off_t);
+void* darwin_sbrk(int);
 int darwin_munmap(void*, size_t);
 int darwin_mprotect(void*, size_t, int);
 int darwin_madvise(void*, size_t, int);
@@ -243,9 +248,10 @@ void darwin_os_unfair_lock_unlock(uint32_t*);
 int darwin_os_sync_wait_on_address(void*, uint64_t, size_t, uint32_t);
 int darwin_os_sync_wake_by_address_any(void*, size_t, uint32_t);
 int darwin_os_sync_wake_by_address_all(void*, size_t, uint32_t);
-uint64_t darwin_mach_absolute_time();
+uint64_t darwin_game_mach_absolute_time();
 int darwin_mach_timebase_info(DarwinMachTimebaseInfo*);
 int darwin_clock_gettime(int, DarwinTimespec*);
+int darwin_game_clock_gettime(int, DarwinTimespec*);
 int darwin_clock_getres(int, DarwinTimespec*);
 int darwin_mach_semaphore_create(uint32_t, uint32_t*, int, int);
 int darwin_mach_semaphore_destroy(uint32_t, uint32_t);
@@ -271,6 +277,10 @@ void darwin_dispatch_after(uint64_t, void*, void*);
 void darwin_dispatch_after_f(uint64_t, void*, void*, void (*)(void*));
 void* darwin_dispatch_queue_create(const char*, void*);
 extern uint64_t darwin_dispatch_source_type_timer[4];
+extern uint64_t darwin_dispatch_source_type_other[11][4];
+extern const char* const darwin_dispatch_source_type_other_names[11];
+uintptr_t darwin_dispatch_source_get_handle(void*);
+unsigned long darwin_dispatch_source_get_mask(void*);
 void* darwin_dispatch_source_create(const void*, uintptr_t, unsigned long, void*);
 void darwin_dispatch_source_set_timer(void*, uint64_t, uint64_t, uint64_t);
 void darwin_dispatch_source_set_event_handler(void*, void*);
@@ -380,8 +390,13 @@ void* darwin_aligned_alloc(size_t alignment, size_t size) {
     if (n >= kDarwinLargeMallocBytes) {
         g_large_malloc_count.fetch_add(1, std::memory_order_relaxed);
         g_large_malloc_bytes.fetch_add(n, std::memory_order_relaxed);
-        std::memset(p, 0, n);
     }
+    // Zero aligned_alloc blocks: on macOS libmalloc's fresh small/nano blocks are zeroed, whereas glibc hands back
+    // recycled tcache chunks containing safe-linked mangled next pointers at +0. No Man's Sky's
+    // addTemporalUpscalingEffect allocates a 16-byte struct with aligned_alloc(16, 16) without zeroing it and then
+    // assigns an ARC strong pointer at +0 (which calls objc_release on the stale word -> SIGSEGV on the unmapped
+    // safe-linked pointer).
+    std::memset(p, 0, n);
     return p;
 }
 
@@ -1566,6 +1581,8 @@ extern "C" void darwin_large_malloc_stats(uint64_t* count, uint64_t* bytes) {
     if (bytes) *bytes = g_large_malloc_bytes.load(std::memory_order_relaxed);
 }
 
+extern "C" void __unw_add_dynamic_fde(uintptr_t fde);  // LLVM libunwind, linked into the runtime
+extern "C" void __unw_remove_dynamic_fde(uintptr_t fde);
 extern "C" uint32_t darwin_mach_host_self();                                               // darwin_mach_host.cpp
 extern "C" int darwin_host_statistics(uint32_t host, int flavor, uint32_t* info, uint32_t* count);
 extern "C" int darwin_task_info(uint32_t task, int flavor, uint32_t* info, uint32_t* count);
@@ -1639,13 +1656,14 @@ void register_darwin_symbols(
 
     // Memory
     reg("_mmap", &darwin_mmap);
+    reg("_sbrk", &darwin_sbrk);
     reg("_munmap", &darwin_munmap);
     reg("_mprotect", &darwin_mprotect);
     reg("_madvise", &darwin_madvise);
     reg("_malloc", &darwin_malloc);
     reg("_calloc", &std::calloc);
-    reg("_realloc", &std::realloc);
-    reg("_free", &std::free);
+    reg("_realloc", &realloc_keeping_readable);
+    reg("_free", &free_keeping_readable);
     reg("_posix_memalign", &posix_memalign);
     reg("_aligned_alloc", &darwin_aligned_alloc);
     reg("_memset_pattern16", &darwin_memset_pattern16);
@@ -1699,6 +1717,8 @@ void register_darwin_symbols(
     reg("_readdir", &darwin_readdir);
     reg("_readdir_r", &darwin_readdir_r);
     reg("_closedir", &darwin_closedir);
+    reg("_scandir", &darwin_scandir);
+    reg("_alphasort", &darwin_alphasort);
     reg("_dirfd", &darwin_dirfd);
     reg("_statvfs", &darwin_statvfs);
     reg("_strerror", &darwin_strerror);
@@ -2129,6 +2149,7 @@ void register_darwin_symbols(
     reg("_frexpf", &std::frexpf);
     reg("___isfinited", +[](double x) -> int { return std::isfinite(x) ? 1 : 0; });
     reg("_feclearexcept", &feclearexcept);
+    reg("_feholdexcept", &feholdexcept);
     reg("_fetestexcept", &fetestexcept);
     reg("_fegetround", &fegetround);
     reg("_fesetround", &fesetround);
@@ -2168,6 +2189,21 @@ void register_darwin_symbols(
     reg("_wcsstr", +[](const wchar_t* s, const wchar_t* f) -> const wchar_t* { return std::wcsstr(s, f); });
     reg("_wcspbrk", +[](const wchar_t* s, const wchar_t* a) -> const wchar_t* { return std::wcspbrk(s, a); });
     reg("_wcslcpy", +[](wchar_t* d, const wchar_t* s, size_t n) -> size_t { return wcslcpy(d, s, n); });
+    reg("_wcsnlen", +[](const wchar_t* s, size_t n) -> size_t {
+        size_t i = 0;
+        while (i < n && s[i]) ++i;
+        return i;
+    });
+    reg("_wcslcat", +[](wchar_t* d, const wchar_t* s, size_t n) -> size_t {
+        size_t have = 0;
+        while (have < n && d[have]) ++have;
+        const size_t add = std::wcslen(s);
+        if (have == n) return n + add;  // no terminator within the buffer: nothing is written
+        const size_t take = add < n - have - 1 ? add : n - have - 1;
+        std::wmemcpy(d + have, s, take);
+        d[have + take] = 0;
+        return have + add;
+    });
     reg("_strlcat", +[](char* d, const char* s, size_t n) -> size_t { return strlcat(d, s, n); });
     reg("_strcoll", +[](const char* a, const char* b) -> int { return std::strcoll(a, b); });
     reg("_strtoumax", errno_synced<&std::strtoumax, Fails::kErrnoSet>);
@@ -2317,12 +2353,12 @@ void register_darwin_symbols(
     reg("_os_sync_wait_on_address", &darwin_os_sync_wait_on_address);
     reg("_os_sync_wake_by_address_any", &darwin_os_sync_wake_by_address_any);
     reg("_os_sync_wake_by_address_all", &darwin_os_sync_wake_by_address_all);
-    reg("_mach_absolute_time", &darwin_mach_absolute_time);
+    reg("_mach_absolute_time", &darwin_game_mach_absolute_time);
     // Palworld (0.1.60): looked up weakly, null. The same clock in this runtime (it also runs during sleep is the only
     // difference on Darwin; the game is not running then).
-    reg("_mach_continuous_time", &darwin_mach_absolute_time);
+    reg("_mach_continuous_time", &darwin_game_mach_absolute_time);
     reg("_mach_timebase_info", &darwin_mach_timebase_info);
-    reg("_clock_gettime", &darwin_clock_gettime);
+    reg("_clock_gettime", &darwin_game_clock_gettime);
     reg("_clock_getres", &darwin_clock_getres);
     reg("_semaphore_create", &darwin_mach_semaphore_create);
     reg("_semaphore_destroy", &darwin_mach_semaphore_destroy);
@@ -2363,8 +2399,15 @@ void register_darwin_symbols(
     }
     reg("_dispatch_after", &darwin_dispatch_after);
     reg("_dispatch_after_f", &darwin_dispatch_after_f);
-    // Timer sources (darwin_dispatch.cpp; Unity's player makes a 1 s timer). Other source types answer NULL.
+    // Timer sources (darwin_dispatch.cpp; Unity's player makes a 1 s timer). The other types are kept and never fire.
     reg("__dispatch_source_type_timer", darwin_dispatch_source_type_timer);
+    for (int i = 0; i < 11; ++i) {
+        static std::string names[11];
+        names[i] = std::string("__dispatch_source_type_") + darwin_dispatch_source_type_other_names[i];
+        reg(names[i].c_str(), darwin_dispatch_source_type_other[i]);
+    }
+    reg("_dispatch_source_get_handle", &darwin_dispatch_source_get_handle);
+    reg("_dispatch_source_get_mask", &darwin_dispatch_source_get_mask);
     reg("_dispatch_source_create", &darwin_dispatch_source_create);
     reg("_dispatch_source_set_timer", &darwin_dispatch_source_set_timer);
     reg("_dispatch_source_set_event_handler", &darwin_dispatch_source_set_event_handler);
@@ -2600,9 +2643,19 @@ void register_darwin_symbols(
     reg("_setpgid", errno_synced<&::setpgid, Fails::kMinusOne>);
     reg("_getloadavg", +[](double* loads, int n) -> int { return ::getloadavg(loads, n); });
     // Unwinding (a guest frame is described by the frame descriptions the loader registered for its image):
-    // _Unwind_Context is only passed back to _Unwind_GetIP, both the host's.
+    // _Unwind_Context and _Unwind_Exception only pass between these, all the host's (LLVM libunwind, as on a Mac).
     reg("__Unwind_Backtrace", &_Unwind_Backtrace);
     reg("__Unwind_GetIP", &_Unwind_GetIP);
+    // What a JIT raising its errors through the unwinder imports (LuaJIT: Balatro's Lua.framework).
+    reg("__Unwind_RaiseException", &_Unwind_RaiseException);
+    reg("__Unwind_DeleteException", &_Unwind_DeleteException);
+    reg("__Unwind_GetCFA", &_Unwind_GetCFA);
+    reg("__Unwind_SetGR", &_Unwind_SetGR);
+    reg("__Unwind_SetIP", &_Unwind_SetIP);
+    // The JIT's own frames: on a Mac __register_frame takes one frame description, as __unw_add_dynamic_fde does.
+    reg("___register_frame", +[](const void* fde) { __unw_add_dynamic_fde(reinterpret_cast<uintptr_t>(fde)); });
+    reg("___deregister_frame", +[](const void* fde) { __unw_remove_dynamic_fde(reinterpret_cast<uintptr_t>(fde)); });
+    reg("___clear_cache", +[](char* begin, char* end) { __builtin___clear_cache(begin, end); });
     reg("_backtrace_symbols", &darwin_backtrace_symbols);
 }
 

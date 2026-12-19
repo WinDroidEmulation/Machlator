@@ -14,11 +14,31 @@
 // air.location_index, and element i of an array member has id + i, one element size after element i - 1.
 namespace argenc {
 
+struct ReflMember : objc::ObjcObject {
+    void* ns_name = nullptr;
+    uint64_t offset = 0;
+    uint64_t argument_index = 0;
+    uint64_t data_type = 0;
+};
+
+struct ReflStruct : objc::ObjcObject {
+    void* members_arr = nullptr;
+};
+
+struct ReflArgument : objc::ObjcObject {
+    void* ns_name = nullptr;
+    uint64_t index = 0;
+    uint64_t buffer_data_size = 0;
+    uint64_t buffer_alignment = 8;
+    ReflStruct* struct_type = nullptr;
+};
+
 struct Layout {
     std::string fn_name;
     uint32_t buffer_index = 0;
     uint32_t size = 0, align = 8;
     std::vector<air::AirParamMeta::ArgBufMember> members;
+    mutable std::atomic<ReflArgument*> refl{nullptr};
 };
 
 struct Encoder : objc::ObjcObject {
@@ -31,9 +51,48 @@ struct Encoder : objc::ObjcObject {
 };
 
 objc::ObjcClass* g_cls = nullptr;
+objc::ObjcClass* g_cls_refl_arg = nullptr;
+objc::ObjcClass* g_cls_refl_struct = nullptr;
+objc::ObjcClass* g_cls_refl_member = nullptr;
 std::mutex g_mtx;
 std::unordered_map<uint64_t, std::shared_ptr<const Layout>> g_layouts;  // guarded by g_mtx
 std::atomic<uint64_t> g_created{0}, g_writes{0}, g_misses{0};
+
+// Builds (once per cached Layout) the MTLArgument / MTLStructType / MTLStructMember reflection tree returned via
+// -[MTLFunction newArgumentEncoderWithBufferIndex:reflection:]. No Man's Sky's createFunction hashes each member's
+// -name and records its -argumentIndex into a lookup table; when *refl was nil the table stayed empty, so the engine
+// never wrote a single uniform, texture or sampler into any argument buffer and every draw rendered nothing.
+ReflArgument* ensure_reflection(const Layout& l) {
+    if (ReflArgument* r = l.refl.load(std::memory_order_acquire)) return r;
+    std::lock_guard lock(g_mtx);
+    if (ReflArgument* r = l.refl.load(std::memory_order_relaxed)) return r;
+    auto* arr_cls = objc::lookup_class("NSMutableArray");
+    void* arr = arr_cls ? objc::mlr_objc_msgSend(arr_cls, objc::register_selector("alloc")) : nullptr;
+    if (arr) arr = objc::mlr_objc_msgSend(arr, objc::register_selector("init"));
+    if (arr && g_cls_refl_member) {
+        const objc::SEL add_sel = objc::register_selector("addObject:");
+        for (const auto& m : l.members) {
+            auto* rm = static_cast<ReflMember*>(objc::alloc_object(g_cls_refl_member, sizeof(ReflMember)));
+            rm->ns_name = frameworks::cf_make_string(m.name.c_str());
+            rm->offset = m.offset;
+            rm->argument_index = (m.id == UINT32_MAX) ? 0u : static_cast<uint64_t>(m.id);
+            rm->data_type = (m.kind == "air.texture") ? 58u : (m.kind == "air.sampler") ? 59u :
+                            (m.kind == "air.buffer") ? 60u : 0u;
+            objc::mlr_objc_msgSend(arr, add_sel, rm);
+            objc::release_object(rm);
+        }
+    }
+    auto* st = static_cast<ReflStruct*>(objc::alloc_object(g_cls_refl_struct, sizeof(ReflStruct)));
+    st->members_arr = arr;
+    auto* arg = static_cast<ReflArgument*>(objc::alloc_object(g_cls_refl_arg, sizeof(ReflArgument)));
+    arg->ns_name = frameworks::cf_make_string(l.fn_name.c_str());
+    arg->index = l.buffer_index;
+    arg->buffer_data_size = l.size;
+    arg->buffer_alignment = l.align;
+    arg->struct_type = st;
+    l.refl.store(arg, std::memory_order_release);
+    return arg;
+}
 
 uint64_t fnv1a(const uint8_t* p, size_t n, uint64_t h = 1469598103934665603ULL) {
     for (size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 1099511628211ULL;
@@ -88,8 +147,8 @@ std::shared_ptr<const Layout> layout_of(MlrMTLFunction* fn, uint32_t index) {
             if (m.id == UINT32_MAX) {
                 std::snprintf(b, sizeof(b), " %s@%u(%u)", m.name.c_str(), m.offset, m.size);
             } else {
-                std::snprintf(b, sizeof(b), " [%u%s%u]%s@%u", m.id, m.count > 1 ? "+" : "", m.count > 1 ? m.count : 0,
-                              m.kind.size() > 4 ? m.kind.c_str() + 4 : m.kind.c_str(), m.offset);
+                std::snprintf(b, sizeof(b), " [%u%s%u]%s:%s@%u(%u)", m.id, m.count > 1 ? "+" : "", m.count > 1 ? m.count : 0,
+                              m.kind.size() > 4 ? m.kind.c_str() + 4 : m.kind.c_str(), m.name.c_str(), m.offset, m.size);
             }
             if (s.size() < 900) s += b;
         }
@@ -170,13 +229,45 @@ void* new_encoder(MlrMTLFunction* fn, uint64_t index) {
 
 void register_classes(objc::ObjcClass* nsobj) {
     g_cls = objc::register_class("MlrMTLArgumentEncoder", nsobj, sizeof(Encoder));
+    g_cls_refl_member = objc::register_class("MlrMTLStructMember", nsobj, sizeof(ReflMember));
+    g_cls_refl_struct = objc::register_class("MlrMTLStructType", nsobj, sizeof(ReflStruct));
+    g_cls_refl_arg = objc::register_class("MlrMTLArgument", nsobj, sizeof(ReflArgument));
     using objc::IMP;
+    objc::register_method(g_cls_refl_member, "name",
+        reinterpret_cast<IMP>(+[](ReflMember* m, objc::SEL) -> void* { return m ? m->ns_name : nullptr; }));
+    objc::register_method(g_cls_refl_member, "offset",
+        reinterpret_cast<IMP>(+[](ReflMember* m, objc::SEL) -> uint64_t { return m ? m->offset : 0; }));
+    objc::register_method(g_cls_refl_member, "argumentIndex",
+        reinterpret_cast<IMP>(+[](ReflMember* m, objc::SEL) -> uint64_t { return m ? m->argument_index : 0; }));
+    objc::register_method(g_cls_refl_member, "dataType",
+        reinterpret_cast<IMP>(+[](ReflMember* m, objc::SEL) -> uint64_t { return m ? m->data_type : 0; }));
+    objc::register_method(g_cls_refl_struct, "members",
+        reinterpret_cast<IMP>(+[](ReflStruct* s, objc::SEL) -> void* { return s ? s->members_arr : nullptr; }));
+    objc::register_method(g_cls_refl_arg, "name",
+        reinterpret_cast<IMP>(+[](ReflArgument* a, objc::SEL) -> void* { return a ? a->ns_name : nullptr; }));
+    objc::register_method(g_cls_refl_arg, "type",
+        reinterpret_cast<IMP>(+[](ReflArgument*, objc::SEL) -> uint64_t { return 0; }));  // MTLArgumentTypeBuffer
+    objc::register_method(g_cls_refl_arg, "index",
+        reinterpret_cast<IMP>(+[](ReflArgument* a, objc::SEL) -> uint64_t { return a ? a->index : 0; }));
+    objc::register_method(g_cls_refl_arg, "access",
+        reinterpret_cast<IMP>(+[](ReflArgument*, objc::SEL) -> uint64_t { return 0; }));  // MTLArgumentAccessReadOnly
+    objc::register_method(g_cls_refl_arg, "isActive",
+        reinterpret_cast<IMP>(+[](ReflArgument*, objc::SEL) -> bool { return true; }));
+    objc::register_method(g_cls_refl_arg, "bufferDataSize",
+        reinterpret_cast<IMP>(+[](ReflArgument* a, objc::SEL) -> uint64_t { return a ? a->buffer_data_size : 0; }));
+    objc::register_method(g_cls_refl_arg, "bufferAlignment",
+        reinterpret_cast<IMP>(+[](ReflArgument* a, objc::SEL) -> uint64_t { return a ? a->buffer_alignment : 8; }));
+    objc::register_method(g_cls_refl_arg, "bufferDataType",
+        reinterpret_cast<IMP>(+[](ReflArgument*, objc::SEL) -> uint64_t { return 1; }));  // MTLDataTypeStruct
+    objc::register_method(g_cls_refl_arg, "bufferStructType",
+        reinterpret_cast<IMP>(+[](ReflArgument* a, objc::SEL) -> void* { return a ? a->struct_type : nullptr; }));
     objc::register_method(g_cls_function, "newArgumentEncoderWithBufferIndex:",
         reinterpret_cast<IMP>(+[](MlrMTLFunction* fn, objc::SEL, uint64_t index) -> void* { return new_encoder(fn, index); }));
     objc::register_method(g_cls_function, "newArgumentEncoderWithBufferIndex:reflection:",
         reinterpret_cast<IMP>(+[](MlrMTLFunction* fn, objc::SEL, uint64_t index, void** refl) -> void* {
-            if (refl) *refl = nullptr;
-            return new_encoder(fn, index);
+            auto* e = static_cast<Encoder*>(new_encoder(fn, index));
+            if (refl) *refl = (e && e->layout) ? ensure_reflection(*e->layout) : nullptr;
+            return e;
         }));
     objc::register_method(g_cls, "encodedLength", reinterpret_cast<IMP>(+[](Encoder* e, objc::SEL) -> uint64_t {
         return e && e->layout ? e->layout->size : 0;
@@ -229,8 +320,20 @@ void register_classes(objc::ObjcClass* nsobj) {
     // Inline constants ([[id(n)]] data members): the game writes them through the returned pointer.
     objc::register_method(g_cls, "constantDataAtIndex:",
         reinterpret_cast<IMP>(+[](Encoder* e, objc::SEL, uint64_t i) -> void* { return slot_of(e, i, "constant data"); }));
-    // Nested argument buffers and indirect command buffers: not met yet (Resident Evil Village encodes flat
-    // descriptor sets); logged with the game's call site when a game uses them.
+    // An indirect command buffer member (command_buffer, 8 bytes): its gpuResourceID, the address shaders write its
+    // commands at (metal_runtime_icb.inl).
+    objc::register_method(g_cls, "setIndirectCommandBuffer:atIndex:",
+        reinterpret_cast<IMP>(+[](Encoder* e, objc::SEL, void* icb, uint64_t i) {
+            put64(e, i, resource_id(icb), "indirect command buffer");
+        }));
+    objc::register_method(g_cls, "setIndirectCommandBuffers:withRange:",
+        reinterpret_cast<IMP>(+[](Encoder* e, objc::SEL, void* const* icbs, NSRange r) {
+            for (uint64_t k = 0; k < r.length; ++k) {
+                put64(e, r.location + k, resource_id(icbs ? icbs[k] : nullptr), "indirect command buffer");
+            }
+        }));
+    // Nested argument buffers: not met yet (Resident Evil Village encodes flat descriptor sets); logged with the
+    // game's call site when a game uses them.
     objc::register_method(g_cls, "newArgumentEncoderForBufferAtIndex:",
         reinterpret_cast<IMP>(+[](Encoder* e, objc::SEL, uint64_t i) -> void* {
             MLR_LOGW(kTag, "MTLArgumentEncoder (%s): newArgumentEncoderForBufferAtIndex:%llu (nested argument buffer) "
@@ -238,7 +341,7 @@ void register_classes(objc::ObjcClass* nsobj) {
                      static_cast<unsigned long long>(i), __builtin_return_address(0));
             return nullptr;
         }));
-    for (const char* sel : {"setIndirectCommandBuffer:atIndex:", "setRenderPipelineState:atIndex:",
+    for (const char* sel : {"setRenderPipelineState:atIndex:",
                             "setComputePipelineState:atIndex:", "setAccelerationStructure:atIndex:",
                             "setVisibleFunctionTable:atIndex:", "setIntersectionFunctionTable:atIndex:"}) {
         objc::register_method(g_cls, sel, reinterpret_cast<IMP>(+[](Encoder* e, objc::SEL s, void* v, uint64_t i) {

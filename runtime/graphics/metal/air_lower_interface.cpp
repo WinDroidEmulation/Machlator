@@ -30,6 +30,11 @@ bool AirLowering::is_compute_builtin(const std::string& s) {
     return false;
 }
 
+bool AirLowering::is_fragment_lane_builtin(const std::string& s) {
+    return s == "air.thread_index_in_simdgroup" || s == "air.thread_index_in_quadgroup" ||
+           s == "air.threads_per_simdgroup";
+}
+
 uint32_t AirLowering::load_u32_builtin(uint32_t var) {
     uint32_t id = spv.alloc_id();
     spv.emit_op(61 /* OpLoad */, {t_u32, id, var});
@@ -84,7 +89,7 @@ uint32_t AirLowering::load_compute_builtin_u3(const std::string& s) {
         spv.emit_op(194 /* OpShiftRightLogical */, {t_u32, cl, load_u32_builtin(in_sg_lane), spv.const_u32(5)});
         spv.emit_op(128 /* OpIAdd */, {t_u32, r, base, cl});
         id = splat_x(r);
-    } else if (s == "air.threads_per_simdgroup" && in_sg_size) {
+    } else if (s == "air.threads_per_simdgroup" && in_sg_lane) {
         id = splat_x(spv.const_u32(32));
     } else if (s == "air.thread_index_in_quadgroup" && in_sg_lane) {
         uint32_t q = spv.alloc_id();
@@ -94,6 +99,37 @@ uint32_t AirLowering::load_compute_builtin_u3(const std::string& s) {
         id = spv.const_null(t_v3u32);
     }
     return id;
+}
+
+// A 0 or 1 constant of the SPIR-V type `spv_t` (declared [[front_facing]] parameter): see air_lower.hpp.
+uint32_t AirLowering::scalar_const_of(uint32_t spv_t, uint32_t air_tid, bool one) {
+    const AirType& t = air_tid < mod.types.size() ? mod.types[air_tid] : AirType{};
+    auto scalar = [&](uint32_t st, const AirType& sat) -> uint32_t {
+        if (st == t_bool) return one ? spv.const_bool(true) : spv.const_bool(false);
+        if (sat.kind == AirType::Half) {
+            spv.add_capability(kSpvCapFloat16);
+            return spv.const_f16_bits(one ? 0x3C00 : 0x0000);
+        }
+        if (sat.kind == AirType::Float) return spv.const_f32(one ? 1.0f : 0.0f);
+        // An integer: a constant of the declared width, bitcast when the SPIR-V type's signedness is the other one
+        // (map_type gives 8 bits unsigned, 16 signed, 32 and 64 unsigned).
+        uint32_t bits = sat.bits ? sat.bits : 32;
+        uint32_t c = bits <= 8    ? spv.const_u8(static_cast<uint8_t>(one ? 1 : 0))
+                     : bits <= 16 ? spv.const_u16(static_cast<uint16_t>(one ? 1 : 0))
+                     : bits <= 32 ? spv.const_u32(one ? 1u : 0u)
+                                  : spv.const_u64(one ? 1ull : 0ull);
+        if (st == spv.type_int(std::min(bits, 64u), 0)) return c;
+        uint32_t b = spv.alloc_id();
+        spv.emit_op(124 /* OpBitcast */, {st, b, c});
+        return b;
+    };
+    if (t.kind == AirType::Vector) {
+        const AirType et = (!t.elems.empty() && t.elems[0] < mod.types.size()) ? mod.types[t.elems[0]] : AirType{};
+        const uint32_t s = scalar(map_type(t.elems.empty() ? air_tid : t.elems[0]), et);
+        std::vector<uint32_t> cs(std::max(2u, t.count), s);
+        return spv.const_composite(spv_t, cs);
+    }
+    return scalar(spv_t, t);
 }
 
 // uint3 -> declared parameter type (uint/ushort scalar, 2- or 3-vectors).
@@ -760,6 +796,16 @@ void AirLowering::declare_stage_interface() {
                     spv.type_pointer(kSpvStorageInput, spv.type_array(t_u32, spv.const_u32(1))), kSpvStorageInput);
                 spv.add_decorate(in_sample_mask, kSpvDecBuiltIn, {20 /* SampleMask */});
                 iface_vars.push_back(in_sample_mask);
+            } else if (is_fragment_lane_builtin(pm.semantic) && !pm.unused && in_sg_lane == 0) {
+                // Fragment [[thread_index_in_simdgroup]]: the lane of the 32-lane SIMD-group model (var_sg_lane). Read as 0
+                // until 0.4.89, so DXIL's IsHelperLane() as the shader converter writes it -- (1 << lane) & ballot(!helper)
+                // -- asked about lane 0 for the whole group: wrong for lit materials and terrain near triangle edges (333
+                // shaders in one log of Assassin's Creed Shadows).
+                spv.add_capability(61 /* GroupNonUniform */);
+                in_sg_lane = spv.add_variable(spv.type_pointer(kSpvStorageInput, t_u32), kSpvStorageInput);
+                spv.add_decorate(in_sg_lane, kSpvDecBuiltIn, {41 /* SubgroupLocalInvocationId */});
+                spv.add_decorate(in_sg_lane, 14 /* Flat */);
+                iface_vars.push_back(in_sg_lane);
             } else if (pm.semantic == "air.primitive_id" && !pm.unused) {
                 // Fragment [[primitive_id]] -> BuiltIn PrimitiveId. A fragment input needs one of the capabilities Geometry,
                 // Tessellation, ...: Tessellation, which the device enables whenever the driver offers it (vk_context.cpp).
@@ -1534,15 +1580,11 @@ void AirLowering::bind_parameters() {
         } else if (pm.semantic == "air.front_facing" && in_front_facing != 0) {
             uint32_t b = spv.alloc_id();
             spv.emit_op(61 /* OpLoad */, {t_bool, b, in_front_facing});
-            if (spv_t == t_bool) {
-                v.spv_id = b;
-            } else if (spv_t == t_u32) {
-                v.spv_id = spv.alloc_id();
-                spv.emit_op(169 /* OpSelect */, {spv_t, v.spv_id, b, spv.const_u32(1), spv.const_u32(0)});
-            } else {
-                MLR_LOGW("AIR2SPV", "%s: front_facing parameter of unexpected type: reads as 0", fn.name.c_str());
-                v.spv_id = spv.const_null(spv_t);
-            }
+            // The declared type is whatever the MSL source said (No Man's Sky: float; others bool, uint, short, half).
+            v.spv_id = spv.alloc_id();
+            spv.emit_op(169 /* OpSelect */,
+                        {spv_t, v.spv_id, b, scalar_const_of(spv_t, v.type_id, true),
+                         scalar_const_of(spv_t, v.type_id, false)});
         } else if (pm.semantic == "air.stage_in" && fn.stage == ShaderStage::Compute && !pm.unused &&
                    pm.location_idx < kStageInLocations) {
             v.spv_id = fetch_stage_in(pm.location_idx, v.type_id);
@@ -1551,7 +1593,8 @@ void AirLowering::bind_parameters() {
                          pm.location_idx, pm.type_name.c_str());
                 v.spv_id = spv.const_null(spv_t);
             }
-        } else if (fn.stage == ShaderStage::Compute && is_compute_builtin(pm.semantic)) {
+        } else if ((fn.stage == ShaderStage::Compute && is_compute_builtin(pm.semantic)) ||
+                   (fn.stage == ShaderStage::Fragment && !pm.unused && is_fragment_lane_builtin(pm.semantic))) {
             v.spv_id = adapt_u3_to(load_compute_builtin_u3(pm.semantic), spv_t, v.type_id);
         } else if ((pm.semantic == "air.buffer" || pm.semantic == "air.indirect_buffer") && pm.location_idx < 32) {
             if (pm.location_idx < kPcInlineBufs) {
@@ -1611,7 +1654,8 @@ void AirLowering::bind_parameters() {
             spv.emit_op(128 /* OpIAdd */, {t_u64, handle, idx64, spv.const_u64(kSmpGpuIdBase)});
             v.spv_id = handle;
         } else {
-            if (!pm.unused && (!pm.unknown.empty() || !pm.semantic.empty())) {
+            // [[sample_id]]: every texture is single-sampled here (multisampling is not implemented), so 0 is its value.
+            if (!pm.unused && (!pm.unknown.empty() || !pm.semantic.empty()) && pm.unknown != "air.sample_id") {
                 MLR_LOGW("AIR2SPV", "%s: parameter %u semantic '%s' is not materialized for this stage: reads as 0",
                          fn.name.c_str(), v.param_idx, (pm.unknown.empty() ? pm.semantic : pm.unknown).c_str());
             }

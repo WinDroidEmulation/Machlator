@@ -206,7 +206,7 @@ int write_sysctl_val(void* oldp, size_t* oldlenp, T val) {
 // FakeGPUVRAM test overrides for exactly that): a smaller number is how its consumption is brought down.
 std::atomic<uint64_t> g_reported_mem_bytes{0};
 
-uint64_t get_safe_memsize_bytes() {
+uint64_t memsize_answer_bytes() {
     if (const uint64_t forced = g_reported_mem_bytes.load(std::memory_order_relaxed)) return forced;
     struct sysinfo si{};
     if (sysinfo(&si) == 0) {
@@ -214,6 +214,20 @@ uint64_t get_safe_memsize_bytes() {
         return static_cast<uint64_t>(si.totalram) * si.mem_unit;
     }
     return 8ULL * 1024 * 1024 * 1024;
+}
+
+// The machine's memory as every way of asking answers it (sysctlbyname hw.memsize, sysctl {CTL_HW, HW_MEMSIZE},
+// sysconf). The launcher sets the override before the log file exists, so the first answer is logged here, whichever
+// way the game asked (Assassin's Creed Shadows asks by number only: up to 0.4.67 its logs never showed the value).
+uint64_t get_safe_memsize_bytes() {
+    const uint64_t bytes = memsize_answer_bytes();
+    static std::atomic<bool> s_logged{false};
+    if (!s_logged.exchange(true, std::memory_order_relaxed)) {
+        MLR_LOGI(kTag, "hw.memsize -> %llu MiB (%s)", static_cast<unsigned long long>(bytes >> 20),
+                 g_reported_mem_bytes.load(std::memory_order_relaxed) ? "the launcher's \"memory for the game\" setting"
+                                                                       : "the device's own RAM");
+    }
+    return bytes;
 }
 
 }  // namespace
@@ -256,15 +270,7 @@ extern "C" int darwin_sysctlbyname(
         return write_sysctl_val<int32_t>(oldp, oldlenp, cpu_count_answer(name));
     }
     if (k == "hw.memsize") {
-        // The launcher sets the override before the log file exists, so the answer is logged here, once.
-        const uint64_t bytes = get_safe_memsize_bytes();
-        static std::atomic<bool> s_logged{false};
-        if (!s_logged.exchange(true, std::memory_order_relaxed)) {
-            MLR_LOGI(kTag, "hw.memsize -> %llu MiB (%s)", static_cast<unsigned long long>(bytes >> 20),
-                     g_reported_mem_bytes.load(std::memory_order_relaxed) ? "the launcher's \"memory for the game\" setting"
-                                                                           : "the device's own RAM");
-        }
-        return write_sysctl_val<uint64_t>(oldp, oldlenp, bytes);
+        return write_sysctl_val<uint64_t>(oldp, oldlenp, get_safe_memsize_bytes());  // logged there, once
     }
     if (k == "hw.tbfrequency") {
         // Ticks per second of mach_absolute_time(). Ours counts nanoseconds and mach_timebase_info() reports 1/1
@@ -424,6 +430,15 @@ extern "C" int darwin_sysctl(
         }
         if (name[1] == kHwPagesize) return write_sysctl_val<int32_t>(oldp, oldlenp, getpagesize());
         if (name[1] == kHwMemsize) return write_sysctl_val<uint64_t>(oldp, oldlenp, get_safe_memsize_bytes());
+        // HW_CACHELINE (16), HW_L1ICACHESIZE (17), HW_L1DCACHESIZE (18), HW_L2CACHESIZE (20): the same figures as the
+        // names hw.cachelinesize / hw.l1?cachesize / hw.l2cachesize, as a 32-bit int when the caller's buffer holds one
+        // (as xnu answers), else 64-bit. Assassin's Creed Shadows asks HW_L1DCACHESIZE at its start (2026-12-18).
+        // HW_CPU_FREQ (15) stays unanswered: an Apple silicon Mac has no such value either (ENOENT).
+        if (namelen == 2 && (name[1] == 16 || name[1] == 17 || name[1] == 18 || name[1] == 20)) {
+            const int64_t v = name[1] == 16 ? 64 : name[1] == 20 ? 4 * 1024 * 1024 : 64 * 1024;
+            if (oldp && *oldlenp == sizeof(int32_t)) return write_sysctl_val<int32_t>(oldp, oldlenp, static_cast<int32_t>(v));
+            return write_sysctl_val<int64_t>(oldp, oldlenp, v);
+        }
     }
     MLR_LOGW(kTag, "Unhandled sysctl MIB [%d, %d] (len=%u)", name[0], name[1], namelen);
     *darwin_errno_ptr() = kDarwinENOENT;
@@ -689,6 +704,7 @@ bool is_system_libc_dylib(const char* path) {
 bool is_system_framework_binary(const char* path) {
     constexpr const char kDir[] = "/System/Library/Frameworks/";
     constexpr const char kSub[] = "Frameworks/";
+    constexpr const char kLib[] = "Libraries/";
     if (std::strncmp(path, kDir, sizeof(kDir) - 1) != 0) return false;
     std::string rest = path + sizeof(kDir) - 1;
     for (int depth = 0; depth < 4; ++depth) {
@@ -703,6 +719,12 @@ bool is_system_framework_binary(const char* path) {
             tail = tail.substr(s + 1);
         }
         if (tail == name) return true;
+        // A library the framework keeps beside its binary, <N>.framework/[Versions/<v>/]Libraries/<lib>.dylib:
+        // OpenGL.framework/Libraries/libGL.dylib, which SDL 2 opens for its GL functions (Into the Breach).
+        if (tail.rfind(kLib, 0) == 0 && tail.find('/', sizeof(kLib) - 1) == std::string::npos &&
+            tail.size() > sizeof(kLib) - 1 + 6 && tail.compare(tail.size() - 6, 6, ".dylib") == 0) {
+            return true;
+        }
         if (tail.rfind(kSub, 0) != 0) return false;
         rest = tail.substr(sizeof(kSub) - 1);
     }
@@ -800,9 +822,15 @@ extern "C" void* darwin_dlopen(const char* path, int /*mode*/) {
     std::string err;
     // Found in any letter case, as on a default macOS volume: Stray asks for libAPEXFramework.dylib and ships
     // libApexFramework.dylib.
-    const std::string file = path[0] == '@' ? std::string(path) : remap_darwin_path(path);
+    std::string file = path[0] == '@' ? std::string(path) : remap_darwin_path(path);
+    // Not there: the folders of the launch script's DYLD_LIBRARY_PATH, by file name, as dyld does. Terraria (FNA on
+    // Mono, 0.4.91 log 20261219_014016): its script sets "./osx/", where libSDL3.0.dylib and the other native libraries
+    // are, and Mono asks for the bare name after the folders it knows: DllNotFoundException before the first window.
+    if (path[0] != '@' && ::access(file.c_str(), F_OK) != 0) {
+        if (std::string found = g_dyld->find_in_library_path(path); !found.empty()) file = std::move(found);
+    }
     auto* loaded = g_dyld->load_image(file, err);
-    MLR_LOGI(kTag, "dlopen(%s) -> %p (%s)", path, static_cast<void*>(loaded), loaded ? "ok" : err.c_str());
+    MLR_LOGI(kTag, "dlopen(%s) -> %p (%s)", path, static_cast<void*>(loaded), loaded ? file.c_str() : err.c_str());
     if (!loaded) t_dl_error = std::string("dlopen(") + path + "): " + err;
     return loaded;
 }

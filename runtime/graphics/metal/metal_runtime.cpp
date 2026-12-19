@@ -45,13 +45,16 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <semaphore.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <linux/futex.h>
+#include "../vela/vela_fsr4.hpp"
 
 #include "../../core/device_info.hpp"
 #include "../../core/logger.hpp"
+#include "../../core/memory_fault_hook.hpp"
 #include "../../core/thread_annotations.hpp"
 #include "../../darwin/thread_placement.hpp"
 #include "../../darwin/thread_policy.hpp"
@@ -209,6 +212,9 @@ vk::VkContext* g_vk = nullptr;
 }  // namespace
 
 PFN_vkVoidFunction vk_direct_function(std::string_view name) { return vk_direct::function(name); }
+bool vk_direct_dmabuf(VkSwapchainKHR sc, uint32_t index, vk::VkContext::DmaBuf& out) {
+    return vk_direct::dmabuf_of(sc, index, out);
+}
 void note_direct_pipelines(uint32_t n, int64_t ns) {
     g_pipelines_created.fetch_add(n, std::memory_order_relaxed);
     (ns < kHudCachedNs * n ? g_hud_done_cached : g_hud_done_compiled).fetch_add(n, std::memory_order_relaxed);
@@ -501,12 +507,18 @@ void set_debug_options(const MetalDebugOptions& opts) {
         g_perf_diag = opts.perf_diagnostics;
         g_dump_dir_ready = false;
         g_dump_dir_failed = false;
+        set_shader_dump_dir(opts.dump_dir);
     }
     fg_eco::g_on.store(opts.mtlfx_fg_eco, std::memory_order_relaxed);
     heapmem::g_on.store(opts.heap_placement, std::memory_order_relaxed);
     heapmem::g_alias.store(opts.heap_placement && opts.heap_aliasing, std::memory_order_relaxed);
     heapmem::g_small_chunks.store(opts.heap_placement && opts.heap_small_blocks, std::memory_order_relaxed);
     texmem::g_on.store(opts.texture_pool, std::memory_order_relaxed);
+    heapmem::g_tex_place.store(opts.placement_heap_textures, std::memory_order_relaxed);
+    if (opts.placement_heap_textures) {
+        MLR_LOGI(kTag, "Placement heap textures: in the heap's memory at the game's offsets, uncompressed (Debug switch "
+                 "\"Textures in the game's heap memory\")");
+    }
     g_linear_alias.store(opts.linear_alias, std::memory_order_relaxed);
     g_force_shader_quirks.store(opts.force_shader_quirks, std::memory_order_relaxed);
     set_translator_ab(opts.translator_ab);
@@ -841,6 +853,9 @@ namespace {
 
 // Asynchronous compiles, argument descriptors, counters, CALayer properties: metal_runtime_device_extra.inl
 #include "metal_runtime_device_extra.inl"
+
+// Indirect command buffers (render commands written by shaders): metal_runtime_icb.inl
+#include "metal_runtime_icb.inl"
 
 // MetalFX classes, storage self-test, pipeline cache per driver: metal_runtime_setup_support.inl
 #include "metal_runtime_setup_support.inl"

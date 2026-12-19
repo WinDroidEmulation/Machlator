@@ -2,6 +2,8 @@
 """Checks of runtime/darwin that need neither a phone nor WSL (zig c++ on this PC):
 
   icmp_dgram_test    runtime/darwin/icmp_dgram.hpp: ping replies as macOS gives them
+  clock_wait_test    runtime/darwin/clock_wait.hpp: which clock reads are busy waiting and get a sleep
+  shell_open_test    runtime/darwin/shell_open.hpp: sh -c "sleep 3; open <app>", a game starting itself again
   this returned      every C++ constructor and destructor the runtime offers to games returns the object, as Apple's arm64
                      ABI wants (ThisReturning in libcxx_layout.hpp): read from the sources
 
@@ -22,13 +24,13 @@ DARWIN = ROOT / "runtime" / "darwin"
 WORK = ROOT / "work" / "darwin_pure_logic_test"
 
 
-def icmp() -> bool:
+def cpp_test(name: str) -> bool:
     zig = shutil.which("zig")
     if not zig:
         raise SystemExit("zig not found")
     WORK.mkdir(parents=True, exist_ok=True)
-    exe = WORK / ("icmp_dgram_test" + (".exe" if sys.platform == "win32" else ""))
-    subprocess.run([zig, "c++", "-std=c++20", "-O1", "-Wall", "-Wextra", str(TEST_DIR / "icmp_dgram_test.cpp"), "-o", str(exe)],
+    exe = WORK / (name + (".exe" if sys.platform == "win32" else ""))
+    subprocess.run([zig, "c++", "-std=c++20", "-O1", "-Wall", "-Wextra", str(TEST_DIR / f"{name}.cpp"), "-o", str(exe)],
                    check=True)
     return subprocess.run([str(exe)]).returncode == 0
 
@@ -65,7 +67,9 @@ def this_returned() -> bool:
 
 
 def main() -> int:
-    ok = icmp()
+    ok = cpp_test("icmp_dgram_test")
+    ok = cpp_test("clock_wait_test") and ok
+    ok = cpp_test("shell_open_test") and ok
     ok = this_returned() and ok
     print("pure logic: OK" if ok else "pure logic: FAILED")
     return 0 if ok else 1

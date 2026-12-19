@@ -56,6 +56,7 @@
 #include "../darwin/guest_pthread.hpp"
 #include "../darwin/darwin_commoncrypto.hpp"
 #include "../darwin/darwin_crt.hpp"
+#include "../darwin/freed_memory.hpp"
 #include "../darwin/darwin_libsystem_ext.hpp"
 #include "carbon_keylayout.hpp"
 #include "code_signature.hpp"
@@ -71,6 +72,10 @@
 
 extern "C" void* darwin_Block_copy(void* blk);
 extern "C" void darwin_Block_release(void* blk);
+extern "C" void darwin_dispatch_async_f(void* queue, void* context, void (*fn)(void*));
+extern "C" void* darwin_dispatch_get_global_queue(long identifier, unsigned long flags);
+extern "C" void darwin_note_vm_allocate(void* p, size_t len, const void* caller);  // darwin_memory.cpp
+extern "C" void darwin_note_vm_deallocate(void* p, size_t len);
 extern "C" void darwin_os_unfair_lock_lock_with_flags(uint32_t* lock, uint32_t options);
 extern "C" uint64_t darwin_mach_absolute_time();
 extern "C" uint64_t darwin_dispatch_main_queue_blocks_run();
@@ -1134,7 +1139,7 @@ size_t round_page(uint64_t size) {
     const uint64_t pg = static_cast<uint64_t>(getpagesize());
     return static_cast<size_t>((size + pg - 1) & ~(pg - 1));
 }
-int vm_alloc(uint64_t* addr, uint64_t size, int flags, uint64_t mask) {
+int vm_alloc(uint64_t* addr, uint64_t size, int flags, uint64_t mask, const void* caller) {
     if (!addr || size == 0) return kKernInvalidArgument;
     const size_t len = round_page(size);
     if (!(flags & kVmFlagsAnywhere)) {
@@ -1151,6 +1156,7 @@ int vm_alloc(uint64_t* addr, uint64_t size, int flags, uint64_t mask) {
             ::munmap(p, len);
             return kKernNoSpace;
         }
+        darwin_note_vm_allocate(p, len, caller);
         return kKernSuccess;
     }
     const uint64_t pg = static_cast<uint64_t>(getpagesize());
@@ -1167,16 +1173,21 @@ int vm_alloc(uint64_t* addr, uint64_t size, int flags, uint64_t mask) {
         start = aligned;
     }
     *addr = start;
+    darwin_note_vm_allocate(reinterpret_cast<void*>(start), len, caller);
     return kKernSuccess;
 }
-int compat_mach_vm_allocate(uint32_t, uint64_t* addr, uint64_t size, int flags) { return vm_alloc(addr, size, flags, 0); }
+int compat_mach_vm_allocate(uint32_t, uint64_t* addr, uint64_t size, int flags) {
+    return vm_alloc(addr, size, flags, 0, __builtin_return_address(0));
+}
 int compat_mach_vm_deallocate(uint32_t, uint64_t addr, uint64_t size) {
     if (size == 0) return kKernSuccess;
     if (addr < (uint64_t{1} << 32)) {
         UE4_ONCE("mach_vm_deallocate below 4 GiB", "refused (KERN_INVALID_ADDRESS): ART's heap lives there");
         return kKernInvalidArgument;
     }
-    return ::munmap(reinterpret_cast<void*>(addr), round_page(size)) == 0 ? kKernSuccess : kKernInvalidArgument;
+    if (::munmap(reinterpret_cast<void*>(addr), round_page(size)) != 0) return kKernInvalidArgument;
+    darwin_note_vm_deallocate(reinterpret_cast<void*>(addr), round_page(size));
+    return kKernSuccess;
 }
 // mach_vm_map(task, *addr, size, mask, flags, object, offset, copy, cur_prot, max_prot, inheritance)
 int compat_mach_vm_map(uint32_t, uint64_t* addr, uint64_t size, uint64_t mask, int flags, uint32_t object, uint64_t,
@@ -1186,7 +1197,7 @@ int compat_mach_vm_map(uint32_t, uint64_t* addr, uint64_t size, uint64_t mask, i
                  static_cast<unsigned long long>(size), caller_text(__builtin_return_address(0)).c_str());
         return kKernFailure;
     }
-    const int rc = vm_alloc(addr, size, flags, mask);
+    const int rc = vm_alloc(addr, size, flags, mask, __builtin_return_address(0));
     if (rc == kKernSuccess && (cur_prot & 7) != 3) {
         ::mprotect(reinterpret_cast<void*>(*addr), round_page(size), cur_prot & 7);
     }
@@ -1239,14 +1250,14 @@ void* zone_valloc(DarwinMallocZone*, size_t n) {
     void* p = nullptr;
     return posix_memalign(&p, static_cast<size_t>(getpagesize()), n) == 0 ? p : nullptr;
 }
-void zone_free(DarwinMallocZone*, void* p) { std::free(p); }
-void* zone_realloc(DarwinMallocZone*, void* p, size_t n) { return std::realloc(p, n); }
+void zone_free(DarwinMallocZone*, void* p) { darwin::free_keeping_readable(p); }
+void* zone_realloc(DarwinMallocZone*, void* p, size_t n) { return darwin::realloc_keeping_readable(p, n); }
 void zone_destroy(DarwinMallocZone*) {}
 void* zone_memalign(DarwinMallocZone*, size_t align, size_t n) {
     void* p = nullptr;
     return posix_memalign(&p, std::max<size_t>(align, sizeof(void*)), n) == 0 ? p : nullptr;
 }
-void zone_free_definite(DarwinMallocZone*, void* p, size_t) { std::free(p); }
+void zone_free_definite(DarwinMallocZone*, void* p, size_t) { darwin::free_keeping_readable(p); }
 size_t zone_pressure_relief(DarwinMallocZone*, size_t) { return 0; }
 DarwinMallocZone* new_zone(const char* name) {
     auto* z = new DarwinMallocZone{};
@@ -1974,10 +1985,25 @@ void* nsbundle_info_dictionary(objc::ObjcObject*, objc::SEL) {
 }
 void* resource_path_for(void* name, void* type, void* subdir) {
     std::string file = name ? cf_string_utf8(name) : "";
-    const std::string ext = type ? cf_string_utf8(type) : "";
-    if (!ext.empty()) file += (ext[0] == '.' ? "" : ".") + ext;
+    std::string ext = type ? cf_string_utf8(type) : "";
+    if (!ext.empty() && ext[0] != '.') ext.insert(0, ".");
     std::string dir = bundle_dir() + "/Contents/Resources";
     if (subdir) dir += "/" + cf_string_utf8(subdir);
+    if (file.empty() && !ext.empty()) {
+        // No name: the first resource of that type, smallest name first (how LOVE finds the game's .love file).
+        if (DIR* d = ::opendir(dir.c_str())) {
+            while (const dirent* x = ::readdir(d)) {
+                const std::string n = x->d_name;
+                if (n.size() > ext.size() && n.compare(n.size() - ext.size(), ext.size(), ext) == 0 && (file.empty() || n < file)) {
+                    file = n;
+                }
+            }
+            ::closedir(d);
+        }
+        if (file.empty()) return nullptr;
+    } else {
+        file += ext;
+    }
     const std::string path = dir + "/" + file;
     if (::access(path.c_str(), F_OK) != 0) return nullptr;
     return cf_make_string(path);
@@ -2197,6 +2223,30 @@ CfUuidBytes compat_cf_uuid_get_bytes(void* uuid) {
     CfUuidBytes r{};
     if (uuid) std::memcpy(r.b, static_cast<CfUuidObj*>(uuid)->bytes, 16);
     return r;
+}
+// CFUUIDGetConstantUUIDWithBytes: one object per value, never released (IOKit plug-in interface ids).
+void* compat_cf_uuid_constant(void*, uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3, uint8_t b4, uint8_t b5, uint8_t b6, uint8_t b7,
+                              uint8_t b8, uint8_t b9, uint8_t b10, uint8_t b11, uint8_t b12, uint8_t b13,
+                              uint8_t b14, uint8_t b15) {
+    const std::array<uint8_t, 16> key{b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15};
+    static std::mutex s_mtx;
+    static std::map<std::array<uint8_t, 16>, CfUuidObj*> s_all;
+    std::lock_guard<std::mutex> lock(s_mtx);
+    CfUuidObj*& u = s_all[key];
+    if (!u) {
+        u = static_cast<CfUuidObj*>(objc::alloc_object(g_cls_opaque, sizeof(CfUuidObj)));
+        std::memcpy(u->bytes, key.data(), 16);
+    }
+    return u;
+}
+// "68753A44-4D6F-1226-9C60-0050E4C00067", upper case as CoreFoundation writes it (Assassin's Creed Shadows, 2026-12-18).
+void* compat_cf_uuid_create_string(void*, void* uuid) {
+    if (!uuid) return nullptr;
+    const uint8_t* b = static_cast<CfUuidObj*>(uuid)->bytes;
+    char text[37];
+    std::snprintf(text, sizeof(text), "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X", b[0], b[1],
+                  b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+    return cf_make_string(text);
 }
 
 // =====================================================================================================================
@@ -3442,9 +3492,16 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg_str("Foundation", "_NSFilePosixPermissions", "NSFilePosixPermissions");
     reg_str("Foundation", "_NSFileModificationDate", "NSFileModificationDate");
     reg_str("Foundation", "_NSFileCreationDate", "NSFileCreationDate");
+    reg_str("Foundation", "_NSFileSystemSize", "NSFileSystemSize");
     reg_str("Foundation", "_NSFileSystemFreeSize", "NSFileSystemFreeSize");
     reg_str("Foundation", "_NSKeyValueChangeNewKey", "new");
     reg_str("Foundation", "_NSURLAuthenticationMethodServerTrust", "NSURLAuthenticationMethodServerTrust");
+    reg_str_named("CoreFoundation", "_NSCurrentLocaleDidChangeNotification");
+    reg_str_named("CoreFoundation", "_NSURLIsAliasFileKey");
+    reg_str("CoreServices", "_kUTTagClassMIMEType", "public.mime-type");
+    reg_str("CoreServices", "_kUTTagClassFilenameExtension", "public.filename-extension");
+    reg_str("CoreServices", "_kUTTypeFileURL", "public.file-url");
+    reg_str("CoreServices", "_kUTTypeUTF8PlainText", "public.utf8-plain-text");
     reg_str("AppKit", "_NSModalPanelRunLoopMode", "NSModalPanelRunLoopMode");
     reg_str("AppKit", "_NSPasteboardTypeString", "public.utf8-plain-text");
     reg_str("AppKit", "_NSPasteboardTypeFileURL", "public.file-url");
@@ -3574,6 +3631,29 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         auto it = m.find("CFBundleExecutable");
         if (it == m.end()) return nullptr;
         void* url = path_to_url(cf_make_string(bundle_dir() + "/Contents/MacOS/" + it->second));
+        if (url) objc::retain_object(static_cast<objc::ObjcObject*>(url));  // a "Copy" function: the caller releases
+        return url;
+    });
+    // The bundle's own folder (Assassin's Creed Shadows asks it of the main bundle at its start, 2026-12-18): a plugin
+    // bundle's .bundle folder, otherwise the game's .app.
+    reg("CoreFoundation", "_CFBundleCopyBundleURL", +[](void* bundle) -> void* {
+        std::string dir;
+        {
+            std::lock_guard lock(g_plugin_mtx);
+            if (PluginBundle* p = plugin_of(bundle)) dir = p->path;
+        }
+        if (dir.empty()) dir = bundle_dir();
+        void* url = path_to_url(cf_make_string(dir));
+        if (url) objc::retain_object(static_cast<objc::ObjcObject*>(url));  // a "Copy" function: the caller releases
+        return url;
+    });
+    reg("CoreFoundation", "_CFBundleCopyResourcesDirectoryURL", +[](void* bundle) -> void* {
+        std::string dir;
+        {
+            std::lock_guard lock(g_plugin_mtx);
+            if (PluginBundle* p = plugin_of(bundle)) dir = p->path;
+        }
+        void* url = path_to_url(cf_make_string((dir.empty() ? bundle_dir() : dir) + "/Contents/Resources"));
         if (url) objc::retain_object(static_cast<objc::ObjcObject*>(url));  // a "Copy" function: the caller releases
         return url;
     });
@@ -4106,6 +4186,8 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
             return sample(sb, &v) ? v.num_samples : 0;
         });
         reg("CoreMedia", "_CMSampleBufferIsValid", +[](void* sb) -> bool { av::SampleView v; return sample(sb, &v); });
+        // kCMSampleBufferError_BufferHasNoSampleTimingInfo: the buffers here carry one time for all their samples.
+        reg("CoreMedia", "_CMSampleBufferGetSampleTimingInfo", +[](void*, int64_t, void*) -> int32_t { return -12736; });
         reg("CoreMedia", "_CMSampleBufferDataIsReady", +[](void* sb) -> bool { av::SampleView v; return sample(sb, &v); });
         for (const char* s : {"_CMSampleBufferGetPresentationTimeStamp", "_CMSampleBufferGetOutputPresentationTimeStamp",
                               "_CMSampleBufferGetDecodeTimeStamp"}) {
@@ -4595,6 +4677,90 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(cf, "_CFLocaleGetValue", &compat_cf_locale_get_value);
     reg(cf, "_CFUUIDCreate", &compat_cf_uuid_create);
     reg(cf, "_CFUUIDGetUUIDBytes", &compat_cf_uuid_get_bytes);
+    reg(cf, "_CFUUIDGetConstantUUIDWithBytes", &compat_cf_uuid_constant);
+    // macOS 15.5's CoreFoundation (a double, not a string); 0 reads as a system older than any.
+    static double s_cf_version = 3502.1;
+    reg(cf, "_kCFCoreFoundationVersionNumber", &s_cf_version);
+    reg(cf, "_CFUUIDCreateString", &compat_cf_uuid_create_string);
+    // Garbage collection's leftover: returns its argument (unresolved, it returned NULL in place of the object).
+    reg(cf, "_CFMakeCollectable", +[](void* obj) -> void* { return obj; });
+    // A double field of an input event: 0.0 (no field of ours carries one). Unresolved, d0 kept whatever it held.
+    reg("CoreGraphics", "_CGEventGetDoubleValueField", +[](void*, uint32_t) -> double { return 0.0; });
+    reg(sys, "_vm_read_overwrite", &compat_mach_vm_read_overwrite);
+
+    // --- Network.framework path monitor (Assassin's Creed Shadows' NetworkPathMonitor, 2026-12-18) -------------------
+    // The monitor is an object (ARC code retains and releases it); started, it calls its handler once on its queue with a
+    // path that is "satisfied" (the phone's own connection decides whether a request then gets through) and not
+    // expensive. Unresolved, the game got NULL and the handler was never called.
+    {
+        struct NwMonitor : objc::ObjcObject {
+            void* handler;  // a copied block, void (^)(nw_path_t)
+            void* queue;
+            bool cancelled;
+        };
+        static objc::ObjcObject* s_path = nullptr;
+        static std::mutex s_nw_mtx;
+        reg("Network", "_nw_path_monitor_create", +[]() -> void* {
+            auto* m = static_cast<NwMonitor*>(objc::alloc_object(g_cls_opaque, sizeof(NwMonitor)));
+            m->handler = m->queue = nullptr;
+            m->cancelled = false;
+            objc::set_object_dtor(m, +[](objc::ObjcObject* o) {
+                auto* mon = static_cast<NwMonitor*>(o);
+                if (mon->handler) darwin_Block_release(mon->handler);
+                mon->handler = nullptr;
+            });
+            MLR_LOGI(kTag, "nw_path_monitor_create -> %p (its handler is told: satisfied, not expensive)", static_cast<void*>(m));
+            return m;
+        });
+        reg("Network", "_nw_path_monitor_prohibit_interface_type", +[](void*, int) {});
+        reg("Network", "_nw_path_monitor_set_queue", +[](void* m, void* q) {
+            if (m) static_cast<NwMonitor*>(m)->queue = q;
+        });
+        reg("Network", "_nw_path_monitor_set_update_handler", +[](void* m, void* block) {
+            if (!m) return;
+            std::lock_guard lock(s_nw_mtx);
+            auto* mon = static_cast<NwMonitor*>(m);
+            if (mon->handler) darwin_Block_release(mon->handler);
+            mon->handler = block ? darwin_Block_copy(block) : nullptr;
+        });
+        reg("Network", "_nw_path_monitor_start", +[](void* m) {
+            if (!m) return;
+            auto* mon = static_cast<NwMonitor*>(m);
+            {
+                std::lock_guard lock(s_nw_mtx);
+                if (!s_path) {
+                    s_path = objc::alloc_object(g_cls_opaque, sizeof(objc::ObjcObject));
+                    objc::retain_object(s_path);  // kept for good: every handler call gets the same path
+                }
+            }
+            objc::retain_object(mon);  // until the handler has run
+            darwin_dispatch_async_f(mon->queue ? mon->queue : darwin_dispatch_get_global_queue(0, 0), mon, +[](void* ctx) {
+                auto* mon = static_cast<NwMonitor*>(ctx);
+                void* block = nullptr;
+                {
+                    std::lock_guard lock(s_nw_mtx);
+                    if (!mon->cancelled && mon->handler) block = darwin_Block_copy(mon->handler);
+                }
+                if (block) {
+                    using Invoke = void (*)(void*, void*);
+                    reinterpret_cast<Invoke>(*reinterpret_cast<void**>(static_cast<uint8_t*>(block) + 16))(block, s_path);
+                    darwin_Block_release(block);
+                }
+                objc::release_object(mon);
+            });
+        });
+        reg("Network", "_nw_path_monitor_cancel", +[](void* m) {
+            if (!m) return;
+            std::lock_guard lock(s_nw_mtx);
+            auto* mon = static_cast<NwMonitor*>(m);
+            mon->cancelled = true;
+            if (mon->handler) darwin_Block_release(mon->handler);
+            mon->handler = nullptr;
+        });
+        reg("Network", "_nw_path_get_status", +[](void*) -> int { return 1; });  // nw_path_status_satisfied
+        reg("Network", "_nw_path_is_expensive", +[](void*) -> bool { return false; });
+        reg("Network", "_nw_path_is_constrained", +[](void*) -> bool { return false; });
+    }
 
     // --- Foundation / AppKit ----------------------------------------------------------------------------------------
     const char* fnd = "Foundation";
@@ -4687,6 +4853,8 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(cv, "_CVDisplayLinkGetNominalOutputVideoRefreshPeriod", &cv_display_link_nominal_period);
     reg(cv, "_CVDisplayLinkGetCurrentCGDisplay", &compat_cv_display_link_get_display);
     reg(cv, "_CVDisplayLinkSetCurrentCGDisplay", &compat_cv_display_link_set_display);
+    reg(cv, "_CVDisplayLinkSetCurrentCGDisplayFromOpenGLContext", +[](void*, void*, void*) -> int32_t { return 0; });  // one display
+    reg(cv, "_CVPixelBufferGetIOSurface", &compat_io_null1);  // plain memory, as a buffer made without a surface says
     reg(cv, "_CVMetalTextureCacheCreate", &av::metal_texture_cache_create);
     reg(cv, "_CVMetalTextureCacheCreateTextureFromImage", &av::metal_texture_from_image);
     reg(cv, "_CVMetalTextureCacheFlush", &av::metal_texture_cache_flush);
@@ -4745,6 +4913,16 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         return 0;
     });
     reg(io, "_IONotificationPortGetRunLoopSource", &compat_io_null1);
+    // Devices neither come nor go here: the notification is accepted, its iterator holds nothing. The iterator was left
+    // unwritten before, and the callers (SDL's HID device watch, libusb) walk it.
+    reg(io, "_IOServiceAddMatchingNotification", +[](void*, const char*, void*, void*, void*, uint32_t* it) -> int32_t {
+        if (it) *it = io_make_iterator({});
+        return 0;
+    });
+    reg(io, "_IONotificationPortGetMachPort", +[](void*) -> uint32_t { return 0; });  // MACH_PORT_NULL
+    reg(io, "_IODispatchCalloutFromMessage", +[](void*, void*, void*) {});
+    reg(io, "_IOIteratorIsValid", +[](uint32_t) -> int32_t { return 1; });
+    reg(io, "_IORegistryEntryFromPath", +[](uint32_t, const char*) -> uint32_t { return 0; });  // MACH_PORT_NULL: no such entry
     reg(io, "_IOHIDGetAccelerationWithKey", &compat_iohid_accel);
     reg(io, "_IOHIDSetAccelerationWithKey", &compat_iohid_set_accel);
     reg(io, "_IOMasterPort", &compat_io_master_port);
@@ -4781,6 +4959,37 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg("Carbon", "_TISCopyCurrentASCIICapableKeyboardLayoutInputSource", &compat_tis_copy_current_layout);
     reg("Carbon", "_TISGetInputSourceProperty", &compat_tis_get_property);
     reg("Carbon", "_LMGetKbdType", &compat_lm_get_kbd_type);
+    reg("Carbon", "_KBGetLayoutType", +[](int16_t) -> uint32_t { return 0x414E5349u; });  // kKeyboardANSI 'ANSI'
+    reg("CoreServices", "_LSOpenCFURLRef", +[](void*, void** launched) -> int32_t {
+        UE4_ONCE("LSOpenCFURLRef", "no other application can be opened from here: kLSApplicationNotFoundErr");
+        if (launched) *launched = nullptr;
+        return -10814;
+    });
+    // The types a clipboard names, MIME <-> UTI (SDL 3). An unknown one gets a "dyn." name of its own, as on macOS.
+    struct UtiMime {
+        const char* uti;
+        const char* mime;
+    };
+    static constexpr UtiMime kUtiMimes[] = {
+        {"public.utf8-plain-text", "text/plain;charset=utf-8"}, {"public.plain-text", "text/plain"}, {"public.html", "text/html"},
+        {"public.png", "image/png"}, {"public.jpeg", "image/jpeg"}, {"public.tiff", "image/tiff"},
+        {"com.microsoft.bmp", "image/bmp"}, {"com.compuserve.gif", "image/gif"}, {"public.json", "application/json"}};
+    reg("CoreServices", "_UTTypeCreatePreferredIdentifierForTag", +[](void*, void* tag, void*) -> void* {
+        if (!tag) return nullptr;
+        const std::string t = cf_string_utf8(tag);
+        for (const UtiMime& m : kUtiMimes) {
+            if (t == m.mime) return cf_make_string(m.uti);
+        }
+        return cf_make_string(("dyn." + t).c_str());
+    });
+    reg("CoreServices", "_UTTypeCopyPreferredTagWithClass", +[](void* uti, void* tag_class) -> void* {
+        if (!uti || !tag_class || cf_string_utf8(tag_class) != "public.mime-type") return nullptr;
+        const std::string u = cf_string_utf8(uti);
+        for (const UtiMime& m : kUtiMimes) {
+            if (u == m.uti) return cf_make_string(m.mime);
+        }
+        return u.rfind("dyn.", 0) == 0 ? cf_make_string(u.c_str() + 4) : nullptr;
+    });
     reg("CoreServices", "_UCKeyTranslate", &compat_uc_key_translate);
 
     // --- CoreMedia / MediaToolbox / Security --------------------------------------------------------------------------

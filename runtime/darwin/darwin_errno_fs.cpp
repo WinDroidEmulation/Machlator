@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "../core/logger.hpp"
+#include "../core/memory_fault_hook.hpp"
 #include "../objc/objc_runtime.hpp"
 #include "../vfs/net_vfs.hpp"
 
@@ -1222,6 +1223,7 @@ void journal_failed_read(const char* call, int fd, ssize_t r, int host_errno, in
 extern "C" ssize_t darwin_read(int fd, void* buf, size_t n) {
     const void* caller = __builtin_return_address(0);
     if (!guest_fd_io_begin(fd, "read", caller)) return -1;
+    machlator::core::prepare_memory(buf, n);  // a sparse heap's memory gets its pages before the kernel writes there
     ssize_t r = 0;
     if (!vfs::active() || !vfs::read_fd(fd, buf, n, r)) r = complete_short_read(fd, buf, n, ::read(fd, buf, n), -1, caller);
     const int host_errno = r < 0 ? errno : 0;
@@ -1255,6 +1257,7 @@ extern "C" ssize_t darwin_write(int fd, const void* buf, size_t n) {
 extern "C" ssize_t darwin_pread(int fd, void* buf, size_t n, off_t off) {
     const void* caller = __builtin_return_address(0);
     if (!guest_fd_io_begin(fd, "pread", caller)) return -1;
+    machlator::core::prepare_memory(buf, n);
     ssize_t r = 0;
     if (!vfs::active() || !vfs::pread_fd(fd, buf, n, off, r)) {
         r = complete_short_read(fd, buf, n, ::pread(fd, buf, n, off), off, caller);
@@ -2251,6 +2254,44 @@ extern "C" int darwin_closedir(void* raw_dir) {
     delete wrap;
     if (r < 0) sync_darwin_errno_from_host();
     return r;
+}
+
+// The folder's entries as readdir gives them to the game (virtual files, hidden names), each and the array malloc'd for
+// the game to free. `select` and `compar` are the game's own functions.
+extern "C" int darwin_scandir(const char* path, DarwinDirent*** out, int (*select)(const DarwinDirent*),
+                              int (*compar)(const DarwinDirent**, const DarwinDirent**)) {
+    void* dir = darwin_opendir(path);
+    if (!dir) return -1;
+    std::vector<DarwinDirent*> list;
+    bool failed = false;
+    while (const DarwinDirent* e = darwin_readdir(dir)) {
+        if (select && !select(e)) continue;
+        auto* copy = static_cast<DarwinDirent*>(std::malloc(sizeof(DarwinDirent)));
+        if (!copy) {
+            failed = true;
+            break;
+        }
+        std::memcpy(copy, e, sizeof(DarwinDirent));
+        list.push_back(copy);
+    }
+    darwin_closedir(dir);
+    auto** array = failed ? nullptr : static_cast<DarwinDirent**>(std::malloc((list.size() + 1) * sizeof(DarwinDirent*)));
+    if (!array) {
+        for (DarwinDirent* e : list) std::free(e);
+        errno = ENOMEM;
+        sync_darwin_errno_from_host();
+        return -1;
+    }
+    std::copy(list.begin(), list.end(), array);
+    if (compar) {
+        std::qsort(array, list.size(), sizeof(DarwinDirent*), reinterpret_cast<int (*)(const void*, const void*)>(compar));
+    }
+    *out = array;
+    return static_cast<int>(list.size());
+}
+
+extern "C" int darwin_alphasort(const DarwinDirent** a, const DarwinDirent** b) {
+    return std::strcoll((*a)->d_name, (*b)->d_name);
 }
 
 extern "C" int darwin_dirfd(void* raw_dir) {

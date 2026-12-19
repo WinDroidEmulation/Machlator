@@ -443,6 +443,20 @@ void register_core_haptics(loader::SymbolResolver& resolver) {
             return g_sink.load(std::memory_order_acquire) ? g_device_haptics : nullptr;
         });
     }
+    // SDL 3 takes a controller for one with rumble only if this names the handles. The trigger motors are not reachable.
+    M(cls_dev, "supportedLocalities", +[](void*, SEL) -> void* {
+        static void* const s_set = []() -> void* {
+            void* names[] = {framework_string_constant("GCHapticsLocalityDefault"), framework_string_constant("GCHapticsLocalityAll"),
+                             framework_string_constant("GCHapticsLocalityHandles"),
+                             framework_string_constant("GCHapticsLocalityLeftHandle"),
+                             framework_string_constant("GCHapticsLocalityRightHandle")};
+            void* set = msg<void*>(objc::lookup_class("NSSet"), "setWithObjects:count:", static_cast<void* const*>(names),
+                                   static_cast<uint64_t>(5));
+            if (set) objc::retain_object(static_cast<ObjcObject*>(set));
+            return set;
+        }();
+        return s_set;
+    });
     M(cls_dev, "createEngineWithLocality:", +[](void*, SEL, void* locality) -> void* {
         const std::string name = cf_string_utf8(locality);
         const int handles = handles_of(name);

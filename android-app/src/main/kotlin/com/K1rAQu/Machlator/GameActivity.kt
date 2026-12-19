@@ -81,6 +81,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         const val EXTRA_TU_DEBUG = "tu_debug"
         const val EXTRA_TU_AUTOTUNE = "tu_autotune_algo"
         const val EXTRA_IR3_DEBUG = "ir3_shader_debug"
+        /** The debug tab's environment variables, "NAME=value" each (LogStorage.parseEnvVars); none outside debug mode. */
+        const val EXTRA_ENV_VARS = "env_vars"
         const val EXTRA_GPU_TURBO = "gpu_turbo"
         const val EXTRA_PERF_DIAG = "perf_diagnostics"
         const val EXTRA_GPU_BREADCRUMBS = "gpu_breadcrumbs"
@@ -90,6 +92,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         const val EXTRA_GAME_RAM_MB = "game_ram_mb"           // memory the game is told the machine has; 0 = real
         // "Steam" mode: the app id to sign the Steam host in for on the start screen (steamSignIn); 0 = offline.
         const val EXTRA_STEAM_APP_ID = "steam_app_id"
+        /** The launcher is reading the game's Steam Cloud rules: its saves are downloaded before the start. */
+        const val EXTRA_STEAM_CLOUD_SAVES = "steam_cloud_saves"
         const val EXTRA_DISCORD_STUB = "discord_stub"         // a bundled Discord SDK replaced by the runtime's stub
         const val EXTRA_STEAM_DRM_FREE = "steam_drm_free"    // offline Steam API pretends init succeeded
         const val EXTRA_MAC_ADDRESS = "mac_address"           // Mac App Store game: en0 address of the Mac it came from
@@ -1736,6 +1740,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         Rumble.attach(this)
         if (!psoWarmupOnly) MachlatorJni.attachUrlOpener(this)
         if (!psoWarmupOnly) UiForms.attach()
+        // Steam Cloud saves that differ on both sides: the player chooses on the start screen (steam_cloud.cpp).
+        if (!psoWarmupOnly) MachlatorJni.attachCloudChoice { line -> askCloudChoice(line) }
         // A game that quits and starts another app of its own (The Long Dark's WINTERMUTE build): the launcher starts it.
         if (!psoWarmupOnly) {
             Relaunch.runningDataDir = dataDir
@@ -1757,6 +1763,9 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             GameLibrary.current?.takeIf { it.launchArgs.isNotEmpty() || it.launchEnv.isNotEmpty() || it.launchCwd.isNotEmpty() }?.let {
                 if (!psoWarmupOnly) MachlatorJni.nativeSetLaunchScript(it.launchArgs.toTypedArray(), it.launchEnv.toTypedArray(), it.launchCwd)
             }
+            // The player's own variables from the debug tab: set after the launch script's, before the graphics driver
+            // loads; the PSO warm-up gets them too (shader switches such as MACHLATOR_SHADER_AUDIT apply to its compiles).
+            MachlatorJni.nativeSetUserEnv(intent.getStringArrayExtra(EXTRA_ENV_VARS) ?: emptyArray())
             // Started by another app of the game as it quit: the arguments it gave (a store's sign-in may replace them).
             intent.getStringArrayExtra(EXTRA_GAME_ARGS)?.takeIf { it.isNotEmpty() && !psoWarmupOnly }?.let { MachlatorJni.nativeSetStoreArgs(it) }
             // 1. The store's sign-in, on the start screen (user, 2026-12-10), before anything is compiled: a game
@@ -1913,7 +1922,59 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         return ""
     }
 
-    private enum class StoreAnswer { RETRY, WITHOUT, CLOSE }
+    private enum class StoreAnswer { RETRY, WITHOUT, CLOSE, CLOUD, PHONE }
+
+    /**
+     * Steam Cloud saves that changed both on the phone and in the cloud (steam_cloud.cpp, before the game's main()): the
+     * player chooses on the start screen which copies the game gets, as Steam asks on a PC. [line]: files, first
+     * download (0/1), the cloud's newest time (s) and bytes, the phone's newest time and bytes, tab-separated.
+     * 0: the cloud's, 1: the phone's, -1: the screen was closed (the phone's stay).
+     */
+    private fun askCloudChoice(line: String): Int {
+        val f = line.split('\t').map { it.toLongOrNull() ?: 0L }
+        if (f.size < 6) return -1
+        val files = f[0].toInt()
+        val first = f[1] != 0L
+        val fmt = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM, java.text.DateFormat.SHORT)
+        fun at(s: Long) = if (s > 0) fmt.format(java.util.Date(s * 1000)) else "?"
+        fun size(b: Long) = if (b >= 1 shl 20) String.format(java.util.Locale.US, "%.1f MB", b / 1048576.0)
+            else String.format(java.util.Locale.US, "%.0f KB", maxOf(1.0, b / 1024.0))
+        val cloudNewer = f[2] > f[4]
+        val title = tr("Steam Cloud: which saves to keep?", "Steam Cloud: какие сохранения оставить?", "Steam Cloud: які збереження залишити?")
+        val detail = (if (first)
+            tr("The cloud has saves of this game and the phone has its own ($files files differ).",
+                "В облаке есть сохранения этой игры, а на телефоне — свои ($files файлов отличаются).",
+                "У хмарі є збереження цієї гри, а на телефоні — свої ($files файлів відрізняються).")
+        else tr("$files save files changed both on the phone and in the cloud.",
+            "$files файлов сохранений изменились и на телефоне, и в облаке.",
+            "$files файлів збережень змінилися і на телефоні, і в хмарі.")) + "\n\n" +
+            tr("Cloud: ${at(f[2])}, ${size(f[3])}", "Облако: ${at(f[2])}, ${size(f[3])}", "Хмара: ${at(f[2])}, ${size(f[3])}") +
+            (if (cloudNewer) tr(" (newer)", " (новее)", " (новіші)") else "") + "\n" +
+            tr("Phone: ${at(f[4])}, ${size(f[5])}", "Телефон: ${at(f[4])}, ${size(f[5])}", "Телефон: ${at(f[4])}, ${size(f[5])}") +
+            (if (!cloudNewer) tr(" (newer)", " (новее)", " (новіші)") else "")
+        val hint = tr("The copies that are replaced are kept in steam-cloud-backup in the game's data folder. Nothing is uploaded to the cloud yet.",
+            "Заменённые копии сохраняются в steam-cloud-backup в папке данных игры. В облако пока ничего не выгружается.",
+            "Замінені копії зберігаються в steam-cloud-backup у теці даних гри. До хмари поки нічого не вивантажується.")
+        val cloud = tr("Download from the cloud", "Скачать из облака", "Завантажити з хмари") to StoreAnswer.CLOUD
+        val phone = tr("Keep the phone's", "Оставить на телефоне", "Залишити на телефоні") to StoreAnswer.PHONE
+        // The newer copy is the main button.
+        val choices = if (cloudNewer) listOf(cloud, phone) else listOf(phone, cloud)
+        runOnUiThread {
+            front?.let { a ->
+                a.storeSigningIn = true
+                if (!a.isDestroyed) a.loadingView.translationZ = 1000f
+            }
+        }
+        val answer = askOnStartScreen(title, detail, hint, choices)
+        runOnUiThread {
+            val a = front ?: return@runOnUiThread
+            a.storeSigningIn = false
+            if (a.isDestroyed || a.quitting) return@runOnUiThread
+            a.loadingView.translationZ = 0f
+            a.loadingView.signedIn()
+        }
+        return when (answer) { StoreAnswer.CLOUD -> 0; StoreAnswer.PHONE -> 1; else -> -1 }
+    }
 
     /**
      * A choice on the start screen (from the game thread): the buttons of [choices], the first one the main one. Waits
@@ -1997,7 +2058,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                     tr("Close", "Закрыть", "Закрити") to StoreAnswer.CLOSE))) {
                 StoreAnswer.RETRY -> continue
                 StoreAnswer.WITHOUT -> return true
-                StoreAnswer.CLOSE -> return false
+                else -> return false  // CLOSE (the cloud saves' answers are not offered here)
             }
         }
     }
@@ -2077,7 +2138,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                     while (SteamHost.alive(this) && SystemClock.elapsedRealtime() < until) Thread.sleep(200)
                 }
                 StoreAnswer.WITHOUT -> return true
-                StoreAnswer.CLOSE -> return false
+                else -> return false  // CLOSE (the cloud saves' answers are not offered here)
             }
         }
     }
@@ -2092,6 +2153,10 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             android.system.Os.setenv("Steam3Master", SteamHost.MASTER, true)
             android.system.Os.setenv("SteamClientService", SteamHost.SERVICE, true)
             android.system.Os.setenv("STEAM_SSL_CERT_FILE", File(SteamRuntime.root(this), "home/cacert.pem").path, true)
+            // The game's Steam Cloud saves, downloaded before it starts (steam_cloud.cpp; the debug variables may
+            // still turn it off: they are set later, in the runtime).
+            if (intent.getBooleanExtra(EXTRA_STEAM_CLOUD_SAVES, false)) android.system.Os.setenv("MACHLATOR_CLOUD_SAVES", "download", true)
+            else android.system.Os.unsetenv("MACHLATOR_CLOUD_SAVES")
             // The add-ons the launcher installed with this game: Valve's client on the phone installed nothing and
             // says "not installed" for each (steam_bridge.cpp; The Long Dark offered to download WINTERMUTE).
             val addOns = SteamStore.installedAddOnIds(this, appId)

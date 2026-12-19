@@ -27,8 +27,9 @@ struct ImageMemoryStats {
     size_t linkedit_file_backed = 0;   // of them mapped from the file; the rest was copied into anonymous memory
 };
 
-// A pointer bound through the weak lookup by chained fixups: coalesced again once the executable is known.
-struct WeakBindSite {
+// A pointer bound again once the executable and its libraries are all mapped: one bound through the weak lookup by
+// chained fixups (coalesced), or a flat-namespace import that found nothing yet.
+struct BindSite {
     uintptr_t at;
     std::string name;
     int64_t addend;
@@ -47,7 +48,8 @@ struct LoadedImage {
     // load fails then, the span stays mapped (leaked) instead of leaving the resolver's keys dangling.
     bool keep_span_mapped = false;
     std::vector<MappedSegment> mapped_segments;
-    std::vector<WeakBindSite> weak_bind_sites;  // until rebind_weak_imports
+    std::vector<BindSite> weak_bind_sites;  // until rebind_weak_imports
+    std::vector<BindSite> flat_bind_sites;  // until rebind_flat_imports
     TlsTemplate tls_template{};
     ImageMemoryStats memory{};
 
@@ -74,5 +76,8 @@ std::unique_ptr<LoadedImage> map_macho_image(
 // definition. Classic dyld-info images only. Returns 1 when rebound, 0 when the image has no weak binds, -1 on an error
 // (logged).
 int rebind_weak_imports(LoadedImage& img, SymbolResolver& resolver);
+// dyld binds flat-namespace imports once every image of the program is loaded: a library mapped before the one that
+// exports them (Balatro's love.framework calls Lua.framework, mapped after it) has them looked up again here.
+int rebind_flat_imports(LoadedImage& img, SymbolResolver& resolver);
 
 }  // namespace machlator::loader

@@ -182,8 +182,9 @@ object GameLibrary {
      * 3: Aspyr Game Guide launchers: the executable is the one GameGuide names (Civilization VI, 2026-12-10).
      * 4: the reason a bundle cannot run is also kept in Russian (0.2.91). 5: and in Ukrainian (0.2.95).
      * 6: a small launcher that starts a program of a nested bundle: that program is the executable (Valheim, 2026-12-10).
+     * 7: icons of the old packed types, and an .icns Info.plist does not name.
      */
-    const val CHECKS = 6
+    const val CHECKS = 7
 
     @Volatile
     var current: GameEntry? = null
@@ -431,12 +432,14 @@ object GameLibrary {
         val out = iconFile(ctx, id)
         val icns = bundle.iconFile
         // .icns files run to a few MiB (Lies of P: 2.8); anything far larger is not an icon.
-        val pic = if (icns != null && icns.length() in 1..(32L shl 20)) {
-            runCatching { Icns.bestPng(icns.readBytes(), 512) }.getOrNull()
-        } else {
-            null
-        }
+        val data = if (icns != null && icns.length() in 1..(32L shl 20)) runCatching { icns.readBytes() }.getOrNull() else null
+        val pic = data?.let { runCatching { Icns.bestPng(it, 512) }.getOrNull() }
         if (pic != null) out.writeBytes(pic.png) else out.delete()
+        if (pic == null) StoreLog.i("MLR_STORE", "library: no icon for ${bundle.name}: " + when {
+            icns == null -> "no .icns file in the bundle"
+            data == null -> "${icns.name} could not be read (${icns.length()} bytes)"
+            else -> "${icns.name} has no picture that can be read: ${runCatching { Icns.describe(data) }.getOrDefault("?")}"
+        })
     }
 
     /** The game's saves: the runtime's HOME for it (macOS ~/Library/Application Support and the like live there). */
@@ -519,7 +522,7 @@ object GameLibrary {
             b.wrapper?.let { StoreLog.i("MLR_STORE", "library: ${b.name} is a Windows game in a wrapper: ${it.describe()}") }
             // An entry read with older checks may now name another executable (CHECKS 3): not an update of the game.
             val differs = b.version != e.version || (e.checks == CHECKS && (b.executable?.length() ?: 0L) != e.exeSize)
-            if (differs) extractIcon(ctx, b, e.id)
+            if (differs || !iconFile(ctx, e.id).isFile) extractIcon(ctx, b, e.id)
             Read(e, b, differs)
         }
         if (read.isEmpty()) return load(ctx)

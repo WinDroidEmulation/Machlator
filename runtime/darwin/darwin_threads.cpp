@@ -1,3 +1,4 @@
+#include "clock_wait.hpp"
 #include "darwin_abi.hpp"
 #include "darwin_libsystem_ext.hpp"
 #include "darwin_sync.hpp"
@@ -990,6 +991,9 @@ std::atomic<uint8_t*> g_handle_base{nullptr};
 std::atomic<size_t> g_handle_used{0};  // handles carved out so far
 std::mutex g_handle_mtx;               // states, the map, the free list
 std::unordered_map<pthread_t, GuestThread*>* g_handle_by_host = new std::unordered_map<pthread_t, GuestThread*>;
+// Host pthread_t values handed to the game as they are, because every handle was in use (g_handle_mtx).
+std::unordered_map<pthread_t, bool>* g_raw_hosts = new std::unordered_map<pthread_t, bool>;
+std::atomic<uint32_t> g_not_thread_logs{0};
 std::vector<GuestThread*>* g_released = new std::vector<GuestThread*>;  // FIFO (oldest first)
 size_t g_released_head = 0;
 thread_local GuestThread* t_self = nullptr;
@@ -1107,7 +1111,10 @@ pthread_t guest_pthread_self() {
             h = it->second;
         } else {
             h = new_handle_locked();
-            if (!h) return me;
+            if (!h) {
+                (*g_raw_hosts)[me] = true;
+                return me;
+            }
             h->host.store(me, std::memory_order_release);
             (*g_handle_by_host)[me] = h;
         }
@@ -1116,9 +1123,22 @@ pthread_t guest_pthread_self() {
     return reinterpret_cast<pthread_t>(h);
 }
 
+// A value that is neither a handle nor a host thread the game was given answers 0 ("gone"): Bionic aborts the process on
+// a pthread_t it does not know ("invalid pthread_t ... passed to pthread_gettid_np"), where macOS answers ESRCH /
+// MACH_PORT_NULL. Assassin's Creed Shadows (2026-12-18) checks a thread of its own with pthread_mach_thread_np while
+// that field still holds 0xffffffff, its "no thread yet", and expects 0 back.
 pthread_t guest_to_host(pthread_t t) {
-    GuestThread* h = as_handle(t);
-    return h ? h->host.load(std::memory_order_acquire) : t;
+    if (GuestThread* h = as_handle(t)) return h->host.load(std::memory_order_acquire);
+    if (t == 0 || pthread_equal(t, pthread_self())) return t;
+    {
+        std::lock_guard lock(g_handle_mtx);
+        if (g_handle_by_host->count(t) != 0 || g_raw_hosts->count(t) != 0) return t;
+    }
+    if (g_not_thread_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
+        MLR_LOGW("MLR_THR", "pthread_t %p from the game is no thread it was given: answered as a thread that is gone "
+                 "(first 8 logged)", reinterpret_cast<void*>(t));
+    }
+    return 0;
 }
 
 pthread_t guest_of_host(pthread_t host) {
@@ -1128,7 +1148,10 @@ pthread_t guest_of_host(pthread_t host) {
     auto it = g_handle_by_host->find(host);
     if (it != g_handle_by_host->end()) return reinterpret_cast<pthread_t>(it->second);
     GuestThread* h = new_handle_locked();  // the thread takes it over on its first pthread_self
-    if (!h) return host;
+    if (!h) {
+        (*g_raw_hosts)[host] = true;
+        return host;
+    }
     h->host.store(host, std::memory_order_release);
     (*g_handle_by_host)[host] = h;
     return reinterpret_cast<pthread_t>(h);
@@ -1221,9 +1244,11 @@ extern "C" int darwin_pthread_create(
         }
         return rc_out;
     }
-    if (handle) {
+    {
         std::lock_guard lock(g_handle_mtx);
-        if (handle->state == kRunning) {
+        if (!handle) {
+            (*g_raw_hosts)[host_thread] = true;
+        } else if (handle->state == kRunning) {
             handle->host.store(host_thread, std::memory_order_release);
             (*g_handle_by_host)[host_thread] = handle;
         }
@@ -1648,6 +1673,74 @@ YieldTotals yield_totals() {
     return t;
 }
 
+// Busy waits on the clock that were slept instead (clock_wait.hpp), and their call sites.
+constexpr size_t kClockSites = 8;
+std::atomic<uint64_t> g_clock_sleeps{0}, g_clock_slept_ns{0};
+YieldSite g_clock_sites[kClockSites];
+thread_local ClockWait t_clock_wait;
+
+// MACHLATOR_CLOCK_SPIN=1: the game spins on the clock as it asks to (to compare load and frame times).
+bool clock_spin_kept() {
+    static const bool keep = [] {
+        const char* v = std::getenv("MACHLATOR_CLOCK_SPIN");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    return keep;
+}
+
+uint64_t monotonic_ns() {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
+}
+
+// The game read the monotonic clock: `now`, or the time after the sleep when the thread is only waiting for a moment.
+inline uint64_t clock_read_by_game(uint64_t now, uintptr_t caller) {
+    ClockWait& w = t_clock_wait;
+    if (!w.read(now, caller) || clock_spin_kept()) return now;
+    const timespec ts{0, ClockWait::kSleepNs};
+    nanosleep(&ts, nullptr);
+    const uint64_t after = monotonic_ns();
+    w.slept(after);
+    g_clock_sleeps.fetch_add(1, std::memory_order_relaxed);
+    g_clock_slept_ns.fetch_add(after - now, std::memory_order_relaxed);
+    for (YieldSite& s : g_clock_sites) {
+        uintptr_t c = s.caller.load(std::memory_order_acquire);
+        if (c == caller || (c == 0 && (s.caller.compare_exchange_strong(c, caller, std::memory_order_acq_rel) ||
+                                       c == caller))) {
+            s.sleeps.fetch_add(1, std::memory_order_relaxed);
+            break;
+        }
+    }
+    return after;
+}
+
+// One "Darwin clock waits" line per statistics interval in which a wait was slept.
+void log_clock_wait_stats() {
+    static std::mutex s_mtx;
+    static uint64_t s_sleeps = 0, s_ns = 0;
+    std::lock_guard lock(s_mtx);
+    const uint64_t n = g_clock_sleeps.load(std::memory_order_relaxed), ns = g_clock_slept_ns.load(std::memory_order_relaxed);
+    if (n == s_sleeps) return;
+    char sites[256] = "";
+    size_t off = 0;
+    for (const YieldSite& s : g_clock_sites) {
+        const uintptr_t c = s.caller.load(std::memory_order_acquire);
+        if (c == 0) break;
+        const int k = std::snprintf(sites + off, sizeof(sites) - off, "%s%p %llu", off ? ", " : "",
+                                    reinterpret_cast<void*>(c),
+                                    static_cast<unsigned long long>(s.sleeps.load(std::memory_order_relaxed)));
+        if (k < 0 || static_cast<size_t>(k) >= sizeof(sites) - off) break;
+        off += static_cast<size_t>(k);
+    }
+    MLR_LOGI("MLR_THR", "Darwin clock waits: threads that only read the clock for over %llu ms slept %llu times, %.1f ms "
+             "in all since the line before (MACHLATOR_CLOCK_SPIN=1 lets them spin) | call sites (whole run): %s",
+             static_cast<unsigned long long>(ClockWait::kFirstNs / 1'000'000),
+             static_cast<unsigned long long>(n - s_sleeps), static_cast<double>(ns - s_ns) * 1e-6, sites);
+    s_sleeps = n;
+    s_ns = ns;
+}
+
 // One "Darwin yield" line per statistics interval (called with the "Darwin threads" line).
 void log_yield_stats() {
     static std::mutex s_mtx;
@@ -1763,6 +1856,12 @@ extern "C" uint64_t darwin_mach_absolute_time() {
     return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
 }
 
+// The game's own mach_absolute_time / mach_continuous_time / clock_gettime: the same clocks, with the sleep for a thread
+// that waits on them (clock_wait.hpp). The runtime's code calls the plain ones.
+extern "C" uint64_t darwin_game_mach_absolute_time() {
+    return clock_read_by_game(monotonic_ns(), reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
+}
+
 extern "C" int darwin_mach_timebase_info(DarwinMachTimebaseInfo* info) {
     if (info) {
         info->numer = 1;
@@ -1798,6 +1897,17 @@ extern "C" int darwin_clock_gettime(int clk_id, DarwinTimespec* tp) {
         tp->tv_nsec = ts.tv_nsec;
     }
     return 0;
+}
+
+extern "C" int darwin_game_clock_gettime(int clk_id, DarwinTimespec* tp) {
+    const int r = darwin_clock_gettime(clk_id, tp);
+    if (r != 0 || !tp || clk_id == 12 || clk_id == 16) return r;  // a clock of CPU time: nobody waits on it
+    const uint64_t now = clk_id == 0 ? monotonic_ns()
+                                     : static_cast<uint64_t>(tp->tv_sec) * 1000000000ULL + static_cast<uint64_t>(tp->tv_nsec);
+    if (clock_read_by_game(now, reinterpret_cast<uintptr_t>(__builtin_return_address(0))) != now) {
+        return darwin_clock_gettime(clk_id, tp);
+    }
+    return r;
 }
 
 // clock_getres (0.2.17: Resident Evil Village calls it at start; was an unresolved import). Same clock ids as
@@ -1896,6 +2006,7 @@ extern "C" void darwin_thread_stats(uint64_t out[6]) {
     log_thread_policy_once();
     log_sync_stats();
     log_yield_stats();
+    log_clock_wait_stats();
 }
 
 extern "C" int darwin_mach_semaphore_create(uint32_t /*task*/, uint32_t* out_sem, int policy, int value) {

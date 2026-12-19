@@ -16,6 +16,333 @@
 
 namespace machlator::gfx::metal::air {
 
+// Metal Shader Converter passes the expected value of air.atomic.*.cmpxchg through one `alloca <4 x i64>` (DXIL's
+// InterlockedCompareExchange): stored as i32, handed to the call, loaded as i32. A 32-bit access to a 64-bit lane has no
+// SPIR-V access chain (Assassin's Creed Shadows: HashCulledPassBatches_cs, MPHUpdateGum_cs and its second pass were
+// stubs: "Mismatched local alloca OpStore type"). Such an alloca -- reached only through bitcasts, at offset 0, by loads,
+// stores and cmpxchg calls of 32-bit scalars or of one vector of them -- becomes a variable of the widest type accessed.
+void retype_scratch_allocas(AirModule& mod) {
+    const size_t nv = mod.values.size();
+    auto lanes32 = [&](uint32_t t) -> uint32_t {  // 32-bit lanes of a scalar / vector type, 0 = another type
+        if (t >= mod.types.size()) return 0;
+        uint32_t n = 1;
+        if (mod.types[t].kind == AirType::Vector && !mod.types[t].elems.empty()) {
+            n = mod.types[t].count;
+            t = mod.types[t].elems[0];
+            if (t >= mod.types.size()) return 0;
+        }
+        const AirType& s = mod.types[t];
+        return s.kind == AirType::Float || (s.kind == AirType::Int && s.bits == 32) ? n : 0;
+    };
+    for (AirInst& al : mod.insts) {
+        if (al.rec_code != 19 /* ALLOCA */ || al.val_idx >= nv) continue;
+        const uint32_t et = mod.values[al.val_idx].local_alloca_elem_air_type;
+        if (et >= mod.types.size() || mod.types[et].kind != AirType::Vector || mod.types[et].elems.empty()) continue;
+        const uint32_t lane = mod.types[et].elems[0];
+        if (lane >= mod.types.size() || mod.types[lane].kind != AirType::Int || mod.types[lane].bits != 64) continue;
+        std::unordered_set<uint32_t> ptrs{al.val_idx};
+        for (bool grew = true; grew;) {
+            grew = false;
+            for (const AirInst& in : mod.insts) {
+                if (in.rec_code == 3 /* CAST */ && in.op_kind == 11 /* BITCAST */ && in.val_idx < nv && !in.args.empty() &&
+                    ptrs.count(in.args[0])) {
+                    grew |= ptrs.insert(in.val_idx).second;
+                }
+            }
+        }
+        uint32_t best = ~0u, best_n = 0, vec_t = ~0u;
+        bool ok = true;
+        auto access = [&](uint32_t t) {
+            const uint32_t n = lanes32(t);
+            if (n == 0 || (n > 1 && vec_t != ~0u && vec_t != t)) {
+                ok = false;
+                return;
+            }
+            if (n > 1) vec_t = t;
+            if (n > best_n) {
+                best = t;
+                best_n = n;
+            }
+        };
+        for (const AirInst& in : mod.insts) {
+            for (const auto& pi : in.phi_incoming) {
+                if (pi.first >= 0 && ptrs.count(static_cast<uint32_t>(pi.first))) ok = false;
+            }
+            for (size_t k = 0; k < in.args.size() && ok; ++k) {
+                if (!ptrs.count(in.args[k])) continue;
+                if (in.rec_code == 3 /* CAST */ && in.op_kind == 11 /* BITCAST */) continue;
+                if (in.rec_code == 20 /* LOAD */ && k == 0) {
+                    access(in.explicit_type);
+                } else if ((in.rec_code == 44 || in.rec_code == 24) /* STORE */ && k == 0 && in.args.size() >= 2 &&
+                           in.args[1] < nv) {
+                    access(mod.values[in.args[1]].type_id);
+                } else if (in.rec_code == 34 /* CALL */ && in.callee_val_idx < nv) {
+                    const std::string& n = mod.values[in.callee_val_idx].name;
+                    if (n.rfind("llvm.lifetime.", 0) == 0) continue;
+                    if (k == 1 && n.rfind("air.atomic.", 0) == 0 && n.find(".cmpxchg.") != std::string::npos &&
+                        in.args.size() >= 3 && in.args[2] < nv) {
+                        access(mod.values[in.args[2]].type_id);
+                    } else {
+                        ok = false;
+                    }
+                } else {
+                    ok = false;
+                }
+            }
+            if (!ok) break;
+        }
+        if (!ok || best == ~0u || best_n * 4ull > air_type_byte_size(mod, et)) continue;
+        mod.values[al.val_idx].local_alloca_elem_air_type = best;
+        al.op_kind = best;
+    }
+}
+
+// Promotes read-only local allocas that are field-for-field copies of a `constant` (addrspace 2) buffer parameter
+// (created when Apple's compiler passes a large uniform struct with arrays by value to an inlined helper function,
+// and the callee spills it to a local alloca to dynamically index an array member). Rewriting the alloca's GEPs to
+// index the constant parameter directly and pruning the dead copy eliminates giant register arrays and inner-loop
+// stp/ldp spills (e.g. NMS SSR fs:dd3710a910dd: two 1184-byte allocas -> 36 stp / 180 ldp spills in Hi-Z march).
+void promote_const_buffer_allocas(AirModule& mod, const std::string& fn_name) {
+    const size_t nv = mod.values.size();
+    const size_t ni = mod.insts.size();
+    if (ni == 0) return;
+
+    bool has_agg_alloca = false;
+    for (const auto& ins : mod.insts) {
+        if (ins.rec_code == 19 /* ALLOCA */ && ins.val_idx < nv) {
+            const uint32_t et = mod.values[ins.val_idx].local_alloca_elem_air_type;
+            if (et < mod.types.size() &&
+                (mod.types[et].kind == AirType::Struct || mod.types[et].kind == AirType::Array)) {
+                has_agg_alloca = true;
+                break;
+            }
+        }
+    }
+    if (!has_agg_alloca) return;
+
+    std::vector<int32_t> def(nv, -1);
+    for (size_t i = 0; i < ni; ++i) {
+        if (mod.insts[i].val_idx < nv) def[mod.insts[i].val_idx] = static_cast<int32_t>(i);
+    }
+
+    auto is_plain_const = [&](uint32_t vid) {
+        if (vid >= nv) return false;
+        const AirValue& v = mod.values[vid];
+        return v.kind == AirValue::Const && v.ce_rec_code == 0 && !v.is_undef && v.elems.empty() &&
+               v.data_words.empty();
+    };
+
+    auto resolve_agg = [&](auto& self, uint32_t vid, std::vector<uint32_t> path, int depth) -> uint32_t {
+        if (depth > 96 || vid >= nv || def[vid] < 0) return vid;
+        const AirInst& ins = mod.insts[static_cast<size_t>(def[vid])];
+        if (ins.rec_code == 26 /* EXTRACTVAL */ && !ins.args.empty()) {
+            std::vector<uint32_t> np = ins.indices;
+            np.insert(np.end(), path.begin(), path.end());
+            return self(self, ins.args[0], std::move(np), depth + 1);
+        }
+        if (ins.rec_code == 27 /* INSERTVAL */ && ins.args.size() >= 2 && !path.empty()) {
+            if (ins.indices.size() <= path.size() &&
+                std::equal(ins.indices.begin(), ins.indices.end(), path.begin())) {
+                std::vector<uint32_t> rest(path.begin() + static_cast<std::ptrdiff_t>(ins.indices.size()), path.end());
+                if (rest.empty()) return ins.args[1];
+                return self(self, ins.args[1], std::move(rest), depth + 1);
+            }
+            return self(self, ins.args[0], std::move(path), depth + 1);
+        }
+        return vid;
+    };
+
+    std::unordered_map<uint32_t, uint32_t> promote;  // alloca val_idx -> addrspace-2 Param val_idx
+    std::vector<uint8_t> dead_inst(ni, 0);
+
+    for (size_t ai = 0; ai < ni; ++ai) {
+        const AirInst& ains = mod.insts[ai];
+        if (ains.rec_code != 19 /* ALLOCA */ || ains.val_idx >= nv) continue;
+        const uint32_t av = ains.val_idx;
+        const uint32_t aet = mod.values[av].local_alloca_elem_air_type;
+        if (aet >= mod.types.size() ||
+            (mod.types[aet].kind != AirType::Struct && mod.types[aet].kind != AirType::Array)) {
+            continue;
+        }
+        std::unordered_set<uint32_t> ptrs{av};
+        std::unordered_set<uint32_t> lifetime_casts;
+        std::vector<size_t> dead_for_alloca;
+        bool ok = true;
+        uint32_t src_param = UINT32_MAX;
+        int matched_stores = 0;
+        // Every pointer into the alloca first (its direct GEPs, the bitcasts of lifetime markers), then the uses: the
+        // instructions are in block order, not dominance order, so a use listed before the GEP that defines its
+        // pointer would otherwise go unchecked.
+        for (bool grew = true; grew;) {
+            grew = false;
+            for (size_t i = 0; i < ni; ++i) {
+                const AirInst& ins = mod.insts[i];
+                if (ins.val_idx >= nv || ins.args.empty()) continue;
+                if (ins.rec_code == 43 /* GEP */ && ins.args[0] == av && ins.explicit_type == aet) {
+                    grew |= ptrs.insert(ins.val_idx).second;
+                } else if (ins.rec_code == 3 /* CAST */ && ins.op_kind == 11 /* BITCAST */ &&
+                           (ins.args[0] == av || lifetime_casts.count(ins.args[0]))) {
+                    grew |= lifetime_casts.insert(ins.val_idx).second;
+                }
+            }
+        }
+
+        for (size_t i = 0; i < ni && ok; ++i) {
+            const AirInst& ins = mod.insts[i];
+            for (const auto& pi : ins.phi_incoming) {
+                if (pi.first >= 0 && (ptrs.count(static_cast<uint32_t>(pi.first)) ||
+                                      lifetime_casts.count(static_cast<uint32_t>(pi.first)))) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) break;
+            bool uses_ptr = false, uses_lt = false;
+            for (uint32_t a : ins.args) {
+                if (ptrs.count(a)) uses_ptr = true;
+                if (lifetime_casts.count(a)) uses_lt = true;
+            }
+            if (!uses_ptr && !uses_lt) continue;
+
+            if (ins.rec_code == 3 /* CAST */ && ins.op_kind == 11 /* BITCAST */ && !ins.args.empty() &&
+                (ins.args[0] == av || lifetime_casts.count(ins.args[0])) && ins.val_idx < nv) {
+                lifetime_casts.insert(ins.val_idx);
+                dead_for_alloca.push_back(i);
+            } else if (ins.rec_code == 34 /* CALL */ && ins.callee_val_idx < nv &&
+                       (mod.values[ins.callee_val_idx].name.rfind("llvm.lifetime.start.", 0) == 0 ||
+                        mod.values[ins.callee_val_idx].name.rfind("llvm.lifetime.end.", 0) == 0)) {
+                dead_for_alloca.push_back(i);
+            } else if (uses_lt) {
+                ok = false;
+                break;
+            } else if (ins.rec_code == 43 /* GEP */ && !ins.args.empty() && ins.args[0] == av && ins.val_idx < nv &&
+                       ins.explicit_type == aet) {
+                for (size_t k = 1; k < ins.args.size(); ++k) if (ptrs.count(ins.args[k])) ok = false;
+                if (ok) ptrs.insert(ins.val_idx);
+            } else if ((ins.rec_code == 24 || ins.rec_code == 44) /* STORE */ && ins.args.size() >= 2 &&
+                       ptrs.count(ins.args[0]) && ins.args[0] != av && !ptrs.count(ins.args[1])) {
+                const int32_t gdi = def[ins.args[0]];
+                if (gdi < 0) { ok = false; break; }
+                const AirInst& dst_g = mod.insts[static_cast<size_t>(gdi)];
+                const uint32_t leaf = resolve_agg(resolve_agg, ins.args[1], {}, 0);
+                bool store_ok = false;
+                if (leaf < nv && def[leaf] >= 0 && mod.insts[static_cast<size_t>(def[leaf])].rec_code == 20 /* LOAD */) {
+                    const AirInst& lins = mod.insts[static_cast<size_t>(def[leaf])];
+                    if (!lins.args.empty() && lins.args[0] < nv && def[lins.args[0]] >= 0) {
+                        const AirInst& src_g = mod.insts[static_cast<size_t>(def[lins.args[0]])];
+                        if (src_g.rec_code == 43 && !src_g.args.empty() && src_g.explicit_type == aet &&
+                            src_g.args.size() == dst_g.args.size()) {
+                            const uint32_t sp = src_g.args[0];
+                            if (sp < nv && mod.values[sp].kind == AirValue::Param &&
+                                mod.values[sp].type_id < mod.types.size() &&
+                                mod.types[mod.values[sp].type_id].kind == AirType::Pointer &&
+                                mod.types[mod.values[sp].type_id].addrspace == 2) {
+                                bool eq = true;
+                                for (size_t k = 1; k < src_g.args.size(); ++k) {
+                                    if (!is_plain_const(src_g.args[k]) || !is_plain_const(dst_g.args[k]) ||
+                                        mod.values[src_g.args[k]].i_val != mod.values[dst_g.args[k]].i_val) {
+                                        eq = false;
+                                        break;
+                                    }
+                                }
+                                if (eq && (src_param == UINT32_MAX || src_param == sp)) {
+                                    src_param = sp;
+                                    store_ok = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!store_ok) { ok = false; break; }
+                dead_for_alloca.push_back(i);
+                ++matched_stores;
+            } else if (ins.rec_code == 20 /* LOAD */ && !ins.args.empty() && ptrs.count(ins.args[0]) &&
+                       ins.args[0] != av) {
+                // Valid load through a GEP of `av`.
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if (ok && src_param != UINT32_MAX && matched_stores > 0) {
+            promote[av] = src_param;
+            dead_inst[ai] = 1;
+            for (size_t si : dead_for_alloca) dead_inst[si] = 1;
+        }
+    }
+    if (promote.empty()) return;
+    // Rewrite every surviving GEP whose base is a promoted alloca to index the `constant` Param directly.
+    uint32_t rewritten_geps = 0;
+    for (size_t i = 0; i < ni; ++i) {
+        if (dead_inst[i]) continue;
+        AirInst& ins = mod.insts[i];
+        if (ins.rec_code == 43 /* GEP */ && !ins.args.empty()) {
+            if (auto it = promote.find(ins.args[0]); it != promote.end()) {
+                ins.args[0] = it->second;
+                ins.clamp_array_indices = true;  // the local array's index was clamped; the buffer's must be too
+                ++rewritten_geps;
+            }
+        }
+    }
+
+    // Iteratively eliminate dead pure instructions (now-unused GEPs, extractval, insertval, and side-effect-free
+    // constant-buffer LOADs that only existed to populate the promoted allocas).
+    auto is_pure_dce = [](uint32_t rc) {
+        return rc == 43 /* GEP */ || rc == 26 /* EXTRACTVAL */ || rc == 27 /* INSERTVAL */ || rc == 20 /* LOAD */;
+    };
+    uint32_t removed = 0;
+    for (size_t i = 0; i < ni; ++i) removed += dead_inst[i];
+    for (bool changed = true; changed;) {
+        changed = false;
+        std::vector<uint32_t> uses(nv, 0);
+        for (size_t i = 0; i < ni; ++i) {
+            if (dead_inst[i]) continue;
+            const AirInst& ins = mod.insts[i];
+            for (uint32_t a : ins.args) {
+                if (a < nv) ++uses[a];
+            }
+            for (const auto& pi : ins.phi_incoming) {
+                if (pi.first >= 0 && static_cast<size_t>(pi.first) < nv) ++uses[static_cast<size_t>(pi.first)];
+            }
+            if (ins.callee_val_idx < nv) ++uses[ins.callee_val_idx];
+        }
+        for (size_t i = 0; i < ni; ++i) {
+            if (dead_inst[i]) continue;
+            const AirInst& ins = mod.insts[i];
+            if (ins.val_idx < nv && uses[ins.val_idx] == 0 && is_pure_dce(ins.rec_code)) {
+                if (ins.rec_code == 20) {
+                    if (ins.args.empty() || ins.args[0] >= nv) continue;
+                    uint32_t root = ins.args[0];
+                    if (def[root] >= 0 && mod.insts[static_cast<size_t>(def[root])].rec_code == 43 &&
+                        !mod.insts[static_cast<size_t>(def[root])].args.empty()) {
+                        root = mod.insts[static_cast<size_t>(def[root])].args[0];
+                    }
+                    const uint32_t pt = mod.values[ins.args[0]].type_id;
+                    const uint32_t rpt = root < nv ? mod.values[root].type_id : 0;
+                    const bool is_const_as =
+                        (pt < mod.types.size() && mod.types[pt].kind == AirType::Pointer &&
+                         mod.types[pt].addrspace == 2) ||
+                        (rpt < mod.types.size() && mod.types[rpt].kind == AirType::Pointer &&
+                         mod.types[rpt].addrspace == 2);
+                    if (!is_const_as) continue;
+                }
+                dead_inst[i] = 1;
+                ++removed;
+                changed = true;
+            }
+        }
+    }
+
+    std::vector<AirInst> kept;
+    kept.reserve(ni - removed);
+    for (size_t i = 0; i < ni; ++i) {
+        if (!dead_inst[i]) kept.push_back(std::move(mod.insts[i]));
+    }
+    mod.insts = std::move(kept);
+    MLR_LOGI("AIR2SPV", "%s: promoted %zu constant-buffer alloca(s) (%u GEPs rewritten, %u dead insts removed)",
+             fn_name.c_str(), promote.size(), rewritten_geps, removed);
+}
+
 // Uniform constant-buffer loads hoisted into the entry block.
 //
 // A `constant` (addrspace 2) load at a constant offset from a uniform root (a buffer parameter, or a pointer

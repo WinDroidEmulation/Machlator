@@ -838,6 +838,7 @@ void completion_thread_main() {
                         // window (the game keeps submitting until the driver declares DEVICE_LOST).
                         static std::atomic<bool> s_hang_dumped{false};
                         if (!s_hang_dumped.exchange(true)) {
+                            dump_unfinished_submits(3);
                             dump_breadcrumbs(true);
                             // A hang does not always end in DEVICE_LOST: the player closes the game, or the
                             // system kills it (Frostpunk 2, 0.1.84: command buffer #6103 hung, no device loss, no
@@ -860,7 +861,10 @@ void completion_thread_main() {
         }
         const int64_t done_ns = mono_now_ns();
         if (pc.cb) staging_check::on_complete(pc.cb);  // before status / handlers let the engine reuse its buffers
-        if (status == 4 && pc.fence != VK_NULL_HANDLE) gpu_timing_collect(pc.seq);
+        if (status == 4 && pc.fence != VK_NULL_HANDLE) {
+            g_finished_ok_seq.store(pc.seq, std::memory_order_release);
+            gpu_timing_collect(pc.seq);
+        }
         if (pc.cb) {
             // GPU busy time: from max(submit, previous completion) to this completion.
             static int64_t s_prev_done = 0;

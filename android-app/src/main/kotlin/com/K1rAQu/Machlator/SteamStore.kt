@@ -637,6 +637,47 @@ object SteamStore {
      * The add-ons of [appId] the launcher installed: what the last installation kept; for a game installed before
      * 0.3.62, the add-ons the player chose for it (their download was that installation). Read in the game's process.
      */
+    /**
+     * The game's Steam Cloud rules (appinfo "ufs") for the runtime's download of its saves (steam_cloud.cpp): written to
+     * [dataDir]/steam_cloud_rules.vdf as text KeyValues, or the reason there are none to steam_cloud_rules.err. Both are
+     * removed first, at once; the rest runs on its own thread while the game's start signs the Steam host in.
+     */
+    fun writeCloudRules(ctx: Context, appId: Int, dataDir: File) {
+        val file = File(dataDir, "steam_cloud_rules.vdf")
+        val err = File(dataDir, "steam_cloud_rules.err")
+        file.delete()
+        err.delete()
+        val app = ctx.applicationContext
+        Thread({
+            val t0 = System.currentTimeMillis()
+            try {
+                val ufs = session(app).cloudRules(appId)
+                val text = StringBuilder()
+                if (ufs != null) vdf(ufs, text, 0)
+                val part = File(dataDir, "steam_cloud_rules.vdf.part")
+                part.writeText(text.toString())
+                if (!part.renameTo(file)) throw IllegalStateException("cannot write ${file.path}")
+                log("cloud rules of $appId: ${if (ufs == null) "none" else "${ufs.children.size} keys"} in ${System.currentTimeMillis() - t0} ms")
+            } catch (e: Throwable) {
+                log("cloud rules of $appId: $e")
+                runCatching { err.writeText(e.toString()) }
+            }
+        }, "mlr-steam-cloud-rules").start()
+    }
+
+    /** Text KeyValues, quoted, with \\ \" \n \t escaped (what steam_cloud.cpp reads). */
+    private fun vdf(kv: `in`.dragonbra.javasteam.types.KeyValue, out: StringBuilder, depth: Int) {
+        fun q(s: String?) = "\"" + (s ?: "").replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\t", "\\t") + "\""
+        val pad = "\t".repeat(depth)
+        if (kv.children.isEmpty() && kv.value != null) {
+            out.append(pad).append(q(kv.name)).append(' ').append(q(kv.value)).append('\n')
+            return
+        }
+        out.append(pad).append(q(kv.name)).append(" {\n")
+        for (c in kv.children) vdf(c, out, depth + 1)
+        out.append(pad).append("}\n")
+    }
+
     fun installedAddOnIds(ctx: Context, appId: Int): List<Int> {
         val p = ctx.getSharedPreferences("machlator_steam", Context.MODE_PRIVATE)
         val kept = p.getString("installed_addons_$appId", null)

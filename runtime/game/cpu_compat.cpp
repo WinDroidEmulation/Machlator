@@ -15,6 +15,7 @@
 #include "../core/logger.hpp"
 #include "../darwin/darwin_tsd.hpp"
 #include "../loader/dyld_compat.hpp"
+#include "stub_pool.hpp"
 #include "verified_patch.hpp"
 
 namespace machlator::game {
@@ -59,7 +60,7 @@ private:
 // SIGILL ILL_ILLOPC the first time one runs (2026-12-04 crash report, thread redDispatcher5). Each EOR3 becomes a
 // branch to a stub of two plain EORs (or one ORR) that branches back to the next instruction: same result, same
 // registers, no flags touched. The stubs live in one page allocated within branch range (+-128 MiB) of every site,
-// just below the image (the game's __text is ~83 MiB). Sites are found by encoding in the image's instruction
+// in the free gap nearest the sites (the game's __text is ~83 MiB). Sites are found by encoding in the image's instruction
 // sections; the group is written whole or not at all (apply_patch_group compares every word first).
 // CPUs without FEAT_FRINTTS (no HWCAP2_FRINT, ARMv8.2 cores such as Snapdragon 865 / 870 / 888): the main binary has 31
 // vector FRINT32X (0x100fbc6bc.., 0x103f24aec..), each directly followed by FCVTZS to int32 (clang's lrintf). FRINT32X
@@ -104,9 +105,6 @@ void patch_eor3_without_sha3(loader::LoadedImage* img) {
 #ifndef HWCAP_SHA3
 #define HWCAP_SHA3 (1 << 17)
 #endif
-#ifndef MAP_FIXED_NOREPLACE
-#define MAP_FIXED_NOREPLACE 0x100000
-#endif
     if ((getauxval(AT_HWCAP) & HWCAP_SHA3) != 0) return;
     const auto base = static_cast<uintptr_t>(img->base);
     struct Site {
@@ -139,23 +137,7 @@ void patch_eor3_without_sha3(loader::LoadedImage* img) {
     }
     const uintptr_t page_sz = static_cast<uintptr_t>(getpagesize());
     const size_t bytes = ((sites.size() * 3 * 4) + page_sz - 1) & ~(page_sz - 1);
-    constexpr intptr_t kRange = (128ll << 20) - (1 << 20);  // B reach, with a margin
-    auto in_range = [&](uintptr_t p) {
-        return static_cast<intptr_t>(hi - p) < kRange && static_cast<intptr_t>(p + bytes - lo) < kRange;
-    };
-    uint32_t* pool = nullptr;
-    for (int k = 1; k <= 96 && !pool; ++k) {
-        const uintptr_t want = (img->span_start - static_cast<uintptr_t>(k) * (1u << 20) - bytes) & ~(page_sz - 1);
-        if (!in_range(want)) break;
-        void* p = mmap(reinterpret_cast<void*>(want), bytes, PROT_READ | PROT_WRITE,
-                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-        if (p == MAP_FAILED) continue;
-        if (reinterpret_cast<uintptr_t>(p) == want || in_range(reinterpret_cast<uintptr_t>(p))) {
-            pool = static_cast<uint32_t*>(p);
-        } else {
-            munmap(p, bytes);  // an old kernel took the address as a hint and put it elsewhere
-        }
-    }
+    uint32_t* pool = map_stub_pool(lo, hi, bytes);
     if (!pool) {
         MLR_LOGE(kTag, "CPU without SHA3: no free memory within branch range of the game's %zu EOR3 instructions; "
                  "the game will stop with SIGILL when it runs one", sites.size());
@@ -306,9 +288,6 @@ namespace {
 
 void patch_tpidrro_reads(loader::LoadedImage* img) {
 #if defined(__aarch64__)
-#ifndef MAP_FIXED_NOREPLACE
-#define MAP_FIXED_NOREPLACE 0x100000
-#endif
     const auto base = static_cast<uintptr_t>(img->base);
     struct Site {
         uintptr_t addr;
@@ -351,26 +330,7 @@ void patch_tpidrro_reads(loader::LoadedImage* img) {
     constexpr size_t kStubWords = 14;
     const uintptr_t page_sz = static_cast<uintptr_t>(getpagesize());
     const size_t bytes = ((sites.size() * kStubWords * 4) + page_sz - 1) & ~(page_sz - 1);
-    constexpr intptr_t kRange = (128ll << 20) - (1 << 20);  // B reach, with a margin
-    auto in_range = [&](uintptr_t p) {
-        return static_cast<intptr_t>(hi - p) < kRange && static_cast<intptr_t>(p + bytes - lo) < kRange;
-    };
-    uint32_t* pool = nullptr;
-    // Below the image first (as the EOR3 stubs), then above it: a large __text may leave no room in reach below.
-    for (int k = 1; k <= 192 && !pool; ++k) {
-        const uintptr_t step = static_cast<uintptr_t>((k + 1) / 2) * (1u << 20);
-        const uintptr_t want = (k & 1) ? (img->span_start - step - bytes) & ~(page_sz - 1)
-                                       : (hi + step + page_sz) & ~(page_sz - 1);
-        if (!in_range(want)) continue;
-        void* p = mmap(reinterpret_cast<void*>(want), bytes, PROT_READ | PROT_WRITE,
-                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-        if (p == MAP_FAILED) continue;
-        if (reinterpret_cast<uintptr_t>(p) == want || in_range(reinterpret_cast<uintptr_t>(p))) {
-            pool = static_cast<uint32_t*>(p);
-        } else {
-            munmap(p, bytes);
-        }
-    }
+    uint32_t* pool = map_stub_pool(lo, hi, bytes);
     if (!pool) {
         MLR_LOGE(kTag, "Mac thread register: no free memory within branch range of the game's %zu reads of TPIDRRO_EL0; "
                  "NOT patched (the game will stop at the first read)", sites.size());

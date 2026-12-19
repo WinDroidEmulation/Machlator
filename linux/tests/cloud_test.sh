@@ -311,7 +311,8 @@ check "two-way: a PC save comes down where the Mac rules put it" "is '$U/user1.d
 check "two-way: a download keeps the cloud's time" "[ \"\$(stat -c %Y '$U/user1.dat')\" = 1700000000 ]"
 check "two-way: Steam's HTTP client is asked to fail a transfer after 60 s without a byte moving" "is '$W/cloud/stall' 60"
 synced A ok ok "echo mac > '$U/user1.dat' && touch -d @1700000100 '$U/user1.dat'"
-check "two-way: sticky without the switch; a save changed here goes up" "is '$CL/user1.dat' mac"
+check "two-way: sticky without the switch; a save changed here goes up" \
+    "is '$CL/user1.dat' mac && [ ! -e '$W/A/cloud.autocloud-batch' ] && [ ! -e '$W/cloud/batch' ]"
 check "two-way: an upload has the file's time and the rule's systems" \
     "grep -q 'user1.dat platforms 4294967295 time 1700000100' '$W/cloud/calls'"
 check "two-way: the home's archive is not used" "[ ! -e '$W/cloud/machlator-home.mlrcloud' ]"
@@ -333,14 +334,20 @@ synced A ok ok true
 check "two-way: ... and taken at the next start" "is '$U/user1.dat' pc4 && grep -rqx mac4 '$W/A/windows-cloud-conflicts'"
 
 rm "$U/user3.dat"
+: > "$W/log"
 synced A ok ok true
 check "two-way: deleted here, stays deleted, and the cloud's copy stays" "[ ! -e '$U/user3.dat' ] && [ -e '$CL/user3.dat' ]"
+check "two-way: ... and the log says so rather than in step" \
+    "grep -q '1 file(s) deleted here still in the cloud' '$W/log' && ! grep -q 'in step' '$W/log'"
 echo pc5 > "$CL/user3.dat"
 synced A ok ok true
 check "two-way: deleted here, then changed in the cloud: comes down" "is '$U/user3.dat' pc5"
 rm "$CL/user3.dat"
 : > "$W/cloud/calls"
+: > "$W/log"
 synced A ok ok true
+check "two-way: deleted in the cloud, the log says so" \
+    "grep -q '1 file(s) deleted in the cloud still here' '$W/log' && ! grep -q 'in step' '$W/log'"
 check "two-way: deleted in the cloud, stays here and is not uploaded again" \
     "[ -e '$U/user3.dat' ] && [ ! -e '$CL/user3.dat' ] && ! grep -q user3 '$W/cloud/calls'"
 echo mac6 > "$U/user3.dat"
@@ -374,21 +381,70 @@ check "two-way: then it syncs" "is '$U/user1.dat' cloud-dotdot && is '$CL/user2.
 : > "$W/cloud/calls"
 synced A ok kill_after_commit "echo k1 > '$U/user1.dat' && echo k2 > '$U/user2.dat'" || true
 check "two-way: killed after one of two commits" "[ \"\$(grep -c ^commit '$W/cloud/calls')\" = 1 ]"
+check "two-way: ... the batch is left open, and its id kept" \
+    "[ -s '$W/cloud/batch' ] && [ -s '$W/A/cloud.autocloud-batch' ]"
+: > "$W/log"
 synced A ok ok true
-check "two-way: the next sync uploads the rest" "is '$CL/user1.dat' k1 && is '$CL/user2.dat' k2"
+check "two-way: the next sync closes it first" \
+    "grep -q 'an upload cut short here was closed' '$W/log' && [ ! -e '$W/A/cloud.autocloud-batch' ]"
+check "two-way: ... and uploads the rest" "is '$CL/user1.dat' k1 && is '$CL/user2.dat' k2 && [ ! -e '$W/cloud/batch' ]"
 
 : > "$W/cloud/calls"
 synced A ok refuse_first "echo r1 > '$U/user1.dat' && echo r2 > '$U/user2.dat'"
 check "two-way: a file Steam refuses does not hold back the next" "! is '$CL/user1.dat' r1 && is '$CL/user2.dat' r2"
 synced A ok ok true
 check "two-way: ... and goes up at the next sync" "is '$CL/user1.dat' r1"
-FAKE_QUIT=0 synced A ok ok "echo q1 > '$U/user1.dat'"
-check "two-way: after Steam's Stop, an upload that fits the time left is made" "is '$CL/user1.dat' q1"
-: > "$W/log"
-FAKE_QUIT=10 synced A ok ok "echo q2 > '$U/user1.dat'"
-check "two-way: once the time after Steam's Stop is up, nothing is tried" \
-    "is '$CL/user1.dat' q1 && grep -q 'no time left after Steam' '$W/log'"
+echo q1 > "$U/user1.dat"
 synced A ok ok true
+: > "$W/log"
+: > "$W/cloud/calls"
+FAKE_QUIT=1 synced A ok ok "echo q2 > '$U/user1.dat'"
+check "two-way: after Steam's Stop, nothing is uploaded at exit" \
+    "is '$CL/user1.dat' q1 && grep -q 'asked to stop' '$W/log' && ! grep -q ^begin '$W/cloud/calls'"
+synced A ok ok true
+check "two-way: ... it goes up at the next start" "is '$CL/user1.dat' q2 && [ ! -e '$W/A/cloud.autocloud-batch' ]"
+: > "$W/cloud/calls"
+echo q3 > "$U/user1.dat"
+FAKE_QUIT_START=1 synced A ok ok true
+check "two-way: after Steam's Stop during the start, no upload is begun" \
+    "is '$CL/user1.dat' q2 && ! grep -q ^begin '$W/cloud/calls'"
+synced A ok ok true
+: > "$W/cloud/calls"
+# The batch closed as failed: nothing committed, none left open or recorded.
+closed_failed() {
+    grep -q '^complete 2' "$W/cloud/calls" && ! grep -q ^commit "$W/cloud/calls" && [ ! -e "$W/cloud/batch" ] &&
+        [ ! -e "$W/A/cloud.autocloud-batch" ]
+}
+synced A ok stop_in_put "echo q4 > '$U/user1.dat' && echo q4b > '$U/user2.dat'"
+check "two-way: Steam's Stop during an upload closes its batch at once, and sends no further file" \
+    "closed_failed && [ \"\$(grep -c ^file '$W/cloud/calls')\" = 1 ]"
+synced A ok ok true
+check "two-way: ... and the files go up at the next start" "is '$CL/user1.dat' q4 && is '$CL/user2.dat' q4b"
+: > "$W/cloud/calls"
+synced A ok stop_in_wait "echo q5 > '$U/user1.dat'"
+check "two-way: Steam's Stop ends the wait for an upload under way, and closes its batch" \
+    closed_failed
+synced A ok ok true
+check "two-way: ... and the file goes up at the next start" "is '$CL/user1.dat' q5"
+: > "$W/cloud/calls"
+: > "$W/log"
+mkdir "$W/A/cloud.autocloud-batch"
+synced A ok ok "echo q6 > '$U/user1.dat'"
+check "two-way: a batch whose record cannot be written is closed at once, nothing sent" \
+    "closed_failed && ! grep -q ^file '$W/cloud/calls' && grep -q 'could not be written: nothing uploaded' '$W/log'"
+synced A complete_lost complete_lost true
+check "two-way: a batch whose closing got no answer keeps its record" \
+    "is '$CL/user1.dat' q6 && [ -s '$W/A/cloud.autocloud-batch' ] && [ -s '$W/cloud/batch' ]"
+: > "$W/log"
+synced A ok ok "echo q7 > '$U/user1.dat'"
+check "two-way: ... it is closed at the next sync, which uploads" \
+    "grep -q 'an upload cut short here was closed' '$W/log' && is '$CL/user1.dat' q7 &&
+     [ ! -e '$W/A/cloud.autocloud-batch' ]"
+echo 4242 > "$W/A/cloud.autocloud-batch"
+: > "$W/log"
+synced A ok ok true
+check "two-way: a record of a batch Steam has no more is dropped" \
+    "grep -q 'was not open any more' '$W/log' && [ ! -e '$W/A/cloud.autocloud-batch' ]"
 synced A ok busy "echo b1 > '$U/user1.dat'"
 check "two-way: an upload that cannot begin (108) is left" "! is '$CL/user1.dat' b1"
 synced A ok ok true
@@ -407,8 +463,12 @@ check "two-way: a failed download is not taken" "! is '$U/user1.dat' pc8"
 synced A ok ok true
 check "two-way: ... and taken at the next sync" "is '$U/user1.dat' pc8 && is '$U/user2.dat' pc8b"
 
-synced A no_user cloud_off "echo off > '$U/user1.dat'"
-check "two-way: offline, nothing synced" "is '$CL/user1.dat' pc8"
+: > "$W/log"
+synced A offline offline "echo off > '$U/user1.dat'"
+check "two-way: Steam offline, nothing synced, and said so" \
+    "is '$CL/user1.dat' pc8 && grep -q 'Steam is offline' '$W/log' && ! grep -q 'could not be listed' '$W/log'"
+synced A no_user cloud_off true
+check "two-way: no user, then Steam Cloud off: nothing synced" "is '$CL/user1.dat' pc8"
 synced A ok ok true
 check "two-way: ... and synced at the next online start" "is '$CL/user1.dat' off"
 : > "$W/log"
@@ -437,6 +497,7 @@ two B ok ok true
 check "two-way: entering takes the home's archive first" "is '$UB/user7.dat' a-save"
 check "two-way: a save only here at entry is not uploaded as it is" \
     "[ ! -e '$CL/user7.dat' ] && ! grep -q user7 '$W/cloud/calls' && grep -q user7 '$W/B/cloud.autocloud'"
+check "two-way: ... nor reported as deleted in the cloud" "! grep -q 'deleted in the cloud' '$W/log'"
 synced B ok ok "echo b-save > '$UB/user7.dat'"
 check "two-way: ... and goes up once changed" "is '$CL/user7.dat' b-save"
 reset2
@@ -515,5 +576,68 @@ echo other > "$W/client/userdata/23/1/ac/WinAppDataLocalLow/Team Cherry/Game/23/
 two A ok ok true
 check "entering: another account's copy is not taken" "! ls -R '$W/A/home' '$W/cloud/auto' 2>/dev/null | grep -q user6"
 rm -rf "$W/client/userdata"
+
+# The sync after the game by the host's helper (MACHLATOR_CLOUD_HELPER): this one starts the command in the background
+# with no environment of the game's, as a service manager would, so it has only what its command line gives (and the
+# stand-in Steam client's own settings).
+cat > "$W/helper" <<EOF
+#!/bin/sh
+echo "\$@" >> "$W/helper-args"
+env -i FAKE_CLOUD_DIR="$W/cloud" FAKE_ACCOUNT="$FAKE_ACCOUNT" "\$@" &
+echo \$! > "$W/helper-pid"
+EOF
+chmod +x "$W/helper"
+helped() { MACHLATOR_CLOUD_HELPER="$W/helper" synced "$@"; }
+helper_done() { while kill -0 "$(cat "$W/helper-pid")" 2>/dev/null; do sleep 0.1; done; }
+reset2
+rm -f "$W/helper-args"
+mkdir -p "$U"
+two A ok ok true
+: > "$W/log"
+FAKE_QUIT=1 FAKE_AT_END="sleep 1 && echo late > '$U/user1.dat'" helped A ok ok "echo h1 > '$U/user1.dat'"
+check "helper: the game starts it once, with the sync's command line" \
+    "[ \"\$(cat '$W/helper-args')\" = '$W/driver --cloud-sync-exit --data $W/A SteamAppId=1 \
+STEAM_COMPAT_CLIENT_INSTALL_PATH=$W/client MACHLATOR_STEAM_LIBDIR=$W' ]"
+helper_done
+check "helper: after Steam's Stop, the save the game wrote last goes up once the game has ended" \
+    "is '$CL/user1.dat' late && [ ! -e '$W/cloud/batch' ] && [ ! -e '$W/A/cloud.autocloud-batch' ]"
+check "helper: the game says so, and the helper logs in the data folder" \
+    "grep -q 'synced again after the game by' '$W/log' && grep -q 'waits for it to end' '$W/A/logs/cloud-helper.txt'"
+echo pc-h > "$CL/user1.dat"
+flock "$W/A/cloud.autocloud-lock" sleep 2 &
+sleep 0.3
+: > "$W/log"
+synced A ok ok true
+check "helper: a start while the sync after the last session runs waits for it, then syncs" \
+    "is '$U/user1.dat' pc-h && ! grep -q 'still being synced' '$W/log'"
+wait
+echo 4343 > "$W/A/cloud.autocloud-batch"
+: > "$W/cloud/calls"
+flock "$W/A/cloud.autocloud-lock" sleep 2 &
+sleep 0.3
+FAKE_QUIT_START=1 synced A ok ok true
+check "helper: a start stopped while it waits for the sync after the last session syncs nothing" \
+    "! grep -q complete '$W/cloud/calls' && is '$W/A/cloud.autocloud-batch' 4343"
+wait
+rm "$W/A/cloud.autocloud-batch"
+MACHLATOR_CLOUD_HELPER=false synced A ok ok "echo h2 > '$U/user1.dat'"
+MACHLATOR_CLOUD_HELPER="$W/no-helper" synced A ok ok "echo h3 > '$U/user2.dat'"
+check "helper: one that fails to start leaves the sync to the game, and is said so" \
+    "is '$CL/user1.dat' h2 && is '$CL/user2.dat' h3 && [ \"\$(grep -c 'did not start' '$W/log')\" = 2 ]"
+flock "$W/A/cloud.autocloud-lock" sleep 3 &
+sleep 0.3
+"$W/driver" --cloud-sync-exit --data "$W/A" &
+sync_pid=$!
+sleep 0.3
+kill -TERM "$sync_pid"
+rc=0
+wait "$sync_pid" || rc=$?
+check "helper: a sync after the game that is stopped while it waits syncs nothing, and says so" \
+    "[ $rc = 1 ] && grep -q 'stopped before the game ended' '$W/A/logs/cloud-helper.txt'"
+wait
+reset
+rm -f "$W/helper-args"
+helped A ok ok "mkdir -p '$W/A/home/$G' && echo progress > '$W/A/home/$G/save.dat'"
+check "helper: not started for a game whose saves do not sync two-way" "[ ! -e '$W/helper-args' ]"
 
 [ "$failed" = 0 ] || { echo "--- log"; cat "$W/log"; exit 1; }

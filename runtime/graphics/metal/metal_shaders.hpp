@@ -490,7 +490,20 @@ bool translate_linked_vertex_to_spirv(
 //      hull kernels fetch the mesh's own vertex streams.
 // v68 (2026-12-16, Baldur's Gate 3): the module's own functions are inlined, float to bool conversions are comparisons,
 //      arrays of textures as parameters, [[texture(64..127)]], varyings without [[user()]] linked by name.
-constexpr uint32_t kShaderCacheVersion = 68;
+// v69 (2026-12-17, No Man's Sky): air.fmin3 / air.fmax3 (their .f16 and .v4f16 forms: the game's stageMain fragment
+//      shaders failed to translate and drew nothing, a black screen) and a wider value stored into a 16-bit local.
+//      (2026-12-17, No Man's Sky, still v69): a global's initializer wrapped in one-member aggregates (SPIRV-Cross's
+//      constant arrays: "aggregate of 1, type kind 7"), a static initializer's whole-global copies and its stores/
+//      loads through pointers it does not resolve, [[front_facing]] of any declared type, and no warning for a global
+//      the body never names.
+//      (2026-12-17, No Man's Sky, still v69): unknown varying names take the full 0..30 Location pool (linear probing
+//      on collision) when a stage has no known varying names: 0 duplicate Locations and 0 VS/FS mismatches over NMS's
+//      285 vertex/fragment pairs.
+// v70 (2026-12-18, performance, PR #73): rotate entry-block uniform constant-load chains ahead of leading structured-CFG
+//      BlockBegin wrappers on all stages (not only compute shaders with a grid clip), and promote read-only local
+//      allocas copied from constant-buffer parameters directly to those parameters (promote_const_buffer_allocas),
+//      their dynamic array indices still clamped to the array.
+constexpr uint32_t kShaderCacheVersion = 70;
 
 // Compute [[stage_in]] (a kernel fetching through the MTLStageInputOutputDescriptor of its pipeline: UE4's and
 // Unity's hull kernels). The descriptor is pipeline state: specialization constants SpecId kStageInSpecBase +
@@ -592,6 +605,18 @@ uint32_t record_gpu_fault_shader(const std::string& tag, const std::string& cont
 
 // Minimal valid stage module: vertex = degenerate position, fragment = magenta, compute = empty.
 std::vector<uint32_t> build_stub_spirv(ShaderStage stage);
+
+// The shader dump folder the launcher asked for (MetalDebugOptions::dump_dir; "" = dumps off). A shader that translates
+// with warnings has its AIR and SPIR-V written there as airwarn_<tag>.{air.bc,spv,warnings.txt}, and
+// MACHLATOR_SHADER_AUDIT (non-empty, not "0") reads no shader from the disk cache, so every shader translates — and is
+// audited — on this run even when its SPIR-V is already cached (shader cache bumps aside).
+const std::string& shader_dump_dir();
+// Set once with the launcher's options (set_debug_options): where the audit writes a shader that translated with
+// warnings. Declared here because the two live in different translation units.
+void set_shader_dump_dir(const std::string& dir);
+// MACHLATOR_SHADER_AUDIT (non-empty, not "0"): every shader is translated on this run — the function index and the disk
+// cache are not consulted — so each translation's warnings are logged under its tag. Asked by known_function() too.
+bool shader_audit_enabled();
 
 // Real implementations of the engine's runtime-compiled buffer helpers (CopyBufferCompute,
 // CopyBufferRender, ClearBufferCompute, ClearBufferRender). Empty for any other name.

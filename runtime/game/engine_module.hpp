@@ -60,6 +60,17 @@ struct ImageHookRegistration {
     explicit ImageHookRegistration(ImageHook hook) { register_image_hook(hook); }
 };
 
+// What a library a game brings along needs done to its ObjC classes (a method whose own code cannot run here answered
+// by the runtime): called for the executable and for every dylib and bundle once their ObjC metadata is registered,
+// before their initializers. The hook recognises its classes by their names. Registered like a module.
+using ClassesHook = void (*)(const loader::LoadedImage& img);
+void register_classes_hook(ClassesHook hook);
+void run_classes_hooks(const loader::LoadedImage& img);
+
+struct ClassesHookRegistration {
+    explicit ClassesHookRegistration(ClassesHook hook) { register_classes_hook(hook); }
+};
+
 // What an engine family adds to the game's command line (its own log written next to the runtime's), whatever the
 // bundle looks like, or what one game needs there: called once the game's arguments are known, before main(). The hook
 // recognises its engine or game by itself.

@@ -37,6 +37,9 @@ class ApfsVolume(private val read: (pos: Long, buf: ByteArray, off: Int, len: In
         var resourceSize = 0L
         /** Inline resource fork data (small forks are kept in the attribute record itself). */
         var resourceInline: ByteArray? = null
+        /** For the log: the inode's internal flags and its extended fields (type:size), as stored. */
+        var internalFlags = 0L
+        var xfieldList = ""
         val isCompressed: Boolean get() = (bsdFlags and 0x20) != 0 && decmpfs != null
         val compressionType: Int get() = decmpfs?.takeIf { it.size >= 16 }?.let { le32(it, 4).toInt() } ?: 0
         val contentSize: Long get() = decmpfs?.takeIf { it.size >= 16 }?.let { le64(it, 8) } ?: size
@@ -275,6 +278,7 @@ class ApfsVolume(private val read: (pos: Long, buf: ByteArray, off: Int, len: In
         val mode = le16(b, v + 80)
         var size = 0L
         var name = ""
+        val fields = StringBuilder()
         // Extended fields: a count and a used size, then (type, flags, size) per field, then the fields' data, each
         // padded to 8 bytes. Type 8 = the data stream (its size first), type 4 = the name.
         if (vl >= 96) {
@@ -283,13 +287,21 @@ class ApfsVolume(private val read: (pos: Long, buf: ByteArray, off: Int, len: In
             for (i in 0 until count) {
                 val type = b[v + 96 + i * 4].toInt() and 0xFF
                 val len = le16(b, v + 96 + i * 4 + 2)
-                if (data + len > v + vl) break
+                if (fields.isNotEmpty()) fields.append(',')
+                fields.append(type).append(':').append(len)
+                if (data + len > v + vl) {
+                    fields.append("(past the record)")
+                    break
+                }
                 if (type == 8 && len >= 8) size = le64(b, data)
                 if (type == 4 && len >= 1) name = String(b, data, len - 1, Charsets.UTF_8)
                 data += (len + 7) and 7.inv()
             }
         }
-        nodes[id] = Node(id, parent, name, mode, bsdFlags, privateId, size)
+        nodes[id] = Node(id, parent, name, mode, bsdFlags, privateId, size).also {
+            it.internalFlags = le64(b, v + 48)
+            it.xfieldList = fields.toString()
+        }
     }
 
     // ---------------------------------------------------------------- files
@@ -315,6 +327,12 @@ class ApfsVolume(private val read: (pos: Long, buf: ByteArray, off: Int, len: In
             if (e.physBlock != 0L && len > 0) out += Triple(e.physBlock * blockSize, len, e.logical)
         }
         return out
+    }
+
+    /** For the log: the extents a stream has whatever its size says: their count and the bytes they hold on the volume. */
+    fun extentsOf(streamId: Long): Pair<Int, Long> {
+        val list = extents[streamId] ?: return 0 to 0L
+        return list.size to list.filter { it.physBlock != 0L }.sumOf { it.length }
     }
 
     /** A whole stream in memory (resource forks, small files). */

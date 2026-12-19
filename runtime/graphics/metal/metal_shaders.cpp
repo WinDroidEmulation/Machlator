@@ -769,6 +769,7 @@ bool translate_air_to_spirv_uncached(
     }
 
     std::string lower_err;
+    air_warnings_begin();
     if (lower_air_bitcode_to_spirv(fn, out_spirv, lower_err) && !out_spirv.empty()) {
         ctr.translated[si].fetch_add(1, std::memory_order_relaxed);
         ctr.total.fetch_add(1, std::memory_order_relaxed);
@@ -1805,6 +1806,11 @@ void note_subgroup_use(const MetallibFunction& fn, const std::vector<uint32_t>& 
 }
 }  // namespace
 
+// Shader audit (defined below): MACHLATOR_SHADER_AUDIT reads no shader from the disk cache, and a shader that
+// translated with warnings gets one line under its tag plus its AIR / SPIR-V in the dump folder.
+bool shader_audit_enabled();
+void report_translation_warnings(const MetallibFunction& fn, const std::vector<uint32_t>& spirv);
+
 bool translate_air_to_spirv(
     const MetallibFunction& fn,
     std::vector<uint32_t>& out_spirv,
@@ -1836,7 +1842,7 @@ bool translate_air_to_spirv(
     const std::string dir = is_spirv ? std::string() : disk_cache_dir();
     std::string path;
     uint64_t key = 0;
-    if (!dir.empty()) {
+    if (!dir.empty() && !shader_audit_enabled()) {
         key = shader_function_key(fn);
         path = dir + "/" + disk_cache_name(fn.stage, key);
         if (disk_cache_load(path, fn, key, out_spirv, info)) {
@@ -1864,6 +1870,7 @@ bool translate_air_to_spirv(
         }
     }
     if (!translate_air_to_spirv_uncached(fn, out_spirv, out_error, info)) return false;
+    report_translation_warnings(fn, out_spirv);
     if (!path.empty() && !info.passthrough && constexpr_sampler_registry_saved()) {
         disk_cache_store(path, fn, key, out_spirv, info);
     }
@@ -1874,6 +1881,70 @@ bool translate_air_to_spirv(
         info.post_processed = out_spirv.size() != words_before;
     }
     return true;
+}
+
+// --- Shader audit: what a shader's translation warned about, under its tag --------------------------------------
+// A translation warning names its symptom but not the shader ("front_facing parameter of unexpected type"), and a run
+// translates thousands of shaders, so the log cannot say which picture is wrong. The logger collects this thread's
+// AIR2SPV warnings (core/logger.cpp); here they become one line with the shader's tag, and the shader's AIR + SPIR-V
+// go to the dump folder so it can be read off the device.
+bool shader_audit_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("MACHLATOR_SHADER_AUDIT");
+        return v && *v && std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
+// Where the audit writes a shader that translated with warnings: metal_shaders.hpp's set_shader_dump_dir, set once by
+// set_debug_options (metal_runtime.cpp). A separate definition from the runtime's own state because a static string
+// here is private to this translation unit.
+namespace {
+std::string g_audit_dump_dir;
+}  // namespace
+void set_shader_dump_dir(const std::string& dir) { g_audit_dump_dir = dir; }
+const std::string& shader_dump_dir() { return g_audit_dump_dir; }
+
+void dump_audited_shader(const MetallibFunction& fn, const std::vector<uint32_t>& spirv,
+                         const std::vector<std::string>& warnings) {
+    const std::string& dir = shader_dump_dir();
+    if (dir.empty()) return;
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    std::string base = dir + "/airwarn_" + shader_stage_tag(fn.stage) + "_" + shader_hash_hex(fn, 6);
+    for (char& c : base) {
+        if (c == ':') c = '_';
+    }
+    auto write = [](const std::string& path, const void* data, size_t size) {
+        FILE* f = std::fopen(path.c_str(), "wb");
+        if (!f) return false;
+        const bool ok = std::fwrite(data, 1, size, f) == size;
+        std::fclose(f);
+        return ok;
+    };
+    if (!spirv.empty()) write(base + ".spv", spirv.data(), spirv.size() * sizeof(uint32_t));
+    if (!fn.bitcode.empty()) write(base + ".air.bc", fn.bitcode.data(), fn.bitcode.size());
+    std::string text;
+    for (const std::string& w : warnings) text += w + "\n";
+    write(base + ".warnings.txt", text.data(), text.size());
+}
+
+// Logs one line per shader whose translation warned (the tag names it) and dumps it. Called where the lowering ran.
+// Only with MACHLATOR_SHADER_AUDIT: the dump folder is set on every Android run, and a cold cache would otherwise put a
+// summary line and three files per warned shader on the phone (hundreds in one start of a big game). The collected
+// warnings are taken either way, so the next translation on this thread starts empty.
+void report_translation_warnings(const MetallibFunction& fn, const std::vector<uint32_t>& spirv) {
+    std::vector<std::string> warnings = air_warnings_take();
+    if (warnings.empty() || !shader_audit_enabled()) return;
+    const std::string tag = std::string(shader_stage_tag(fn.stage)) + ":" + shader_hash_hex(fn, 6);
+    std::string joined;
+    for (const std::string& w : warnings) {
+        if (!joined.empty()) joined += " | ";
+        joined += w;
+    }
+    MLR_LOGW("AIR2SPV", "%s (%s, %zu AIR bytes): %zu warning(s): %s", tag.c_str(), fn.name.c_str(),
+             fn.bitcode.size(), warnings.size(), joined.c_str());
+    dump_audited_shader(fn, spirv, warnings);
 }
 
 bool translate_linked_vertex_to_spirv(
@@ -1908,7 +1979,7 @@ bool translate_linked_vertex_to_spirv(
     const std::string dir = disk_cache_dir();
     std::string path;
     uint64_t key = 0;
-    if (!dir.empty()) {
+    if (!dir.empty() && !shader_audit_enabled()) {
         key = shader_function_key(key_fn);
         path = dir + "/" + disk_cache_name(key_fn.stage, key);
         if (disk_cache_load(path, key_fn, key, out_spirv, info) && !info.fallback) {
@@ -1923,11 +1994,13 @@ bool translate_linked_vertex_to_spirv(
         info = ShaderTranslateInfo{};
         out_spirv.clear();
     }
+    air_warnings_begin();
     if (!lower_air_bitcode_to_spirv(fn, out_spirv, out_error, &linked, nullptr) || out_spirv.empty()) {
         if (out_error.empty()) out_error = "lowering produced an empty module";
         out_spirv.clear();
         return false;
     }
+    report_translation_warnings(fn, out_spirv);
     if (!path.empty() && constexpr_sampler_registry_saved()) disk_cache_store(path, key_fn, key, out_spirv, info);
     note_subgroup_use(fn, out_spirv);
     const size_t words_before = out_spirv.size();

@@ -686,6 +686,15 @@ void log_cpu_threads_window(double secs, uint64_t frames) {
              secs, tc[kTcRegion], tc[kTcSurfaces], tc[kTcWhole], tc[kTcShifted], tc[kTcLevels], tc[kTcLevelPairs],
              tc[kTcViews], tc[kTcSizeMismatch], tc[kTcBlit], tc[kTcSkipped], tc[kTcUploadViews], tc[kTcUploadMip0],
              tc[kTcUploadMipN]);
+    if (texture_max_side()) {
+        MLR_LOGI(kTag, "Texture size limit %u (run): %llu textures without their largest levels (%.1f MiB of texels left "
+                 "out), %llu uploads and %llu copies of such levels left out, %llu copies whose source level was missing",
+                 texture_max_side(), static_cast<unsigned long long>(g_stat_tex_cap.load(std::memory_order_relaxed)),
+                 static_cast<double>(g_stat_tex_cap_bytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0),
+                 static_cast<unsigned long long>(g_stat_tex_cap_uploads.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_stat_tex_cap_copies.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_stat_tex_cap_holes.load(std::memory_order_relaxed)));
+    }
 
     // CPU read-backs of GPU copies (0.2.15, host_read_*): getBytes: of texture CPU copies, how many found the last copy
     // How large the texture copies are: a copy of a whole screen-sized target costs like a pass, a small one next to
@@ -1034,6 +1043,7 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
              static_cast<unsigned long long>(cur.sig - prev.sig));
     log_device_thermal_state();
     log_cpu_threads_window(secs, df);
+    log_swap_depth_state(secs);
     stage0::log_window(secs, df);
     heapmem::log_stats(secs);
     texmem::log_stats(secs);
@@ -1287,6 +1297,8 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
         const loader::TlvStats tlv = loader::tlv_stats();
         uint64_t big_n = 0, big_bytes = 0;
         darwin_large_malloc_stats(&big_n, &big_bytes);
+        uint64_t mapped_frees = 0, kept_ranges = 0, refused_ranges = 0;
+        darwin_freed_memory_stats(&mapped_frees, &kept_ranges, &refused_ranges);
         {
             const uint64_t dv = g_stat_draws_vin.load(std::memory_order_relaxed);
             const uint64_t dp = g_stat_draws_pulled.load(std::memory_order_relaxed);
@@ -1302,7 +1314,8 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
                  "dropped: %llu SPIR-V + %llu AIR = %.1f MiB; shader modules dropped %llu = %.1f MiB of SPIR-V in the "
                  "driver, made again for a compile %llu x (%llu translated again, %llu failed), compiles by identifier %llu hit / "
                  "%llu missed, UBO pushes %llu (%llu bindings, %llu unknown) | TLV slow path "
-                 "%.1f/frame (%llu blocks) | zero-filled large malloc %.2f/frame (%.2f MiB/frame; %llu in the run)",
+                 "%.1f/frame (%llu blocks) | zero-filled large malloc %.2f/frame (%.2f MiB/frame; %llu in the run) | "
+                 "freed mapped blocks in the run %llu (%llu kept readable, %llu taken already)",
                  rss / 1024, anon / 1024, file / 1024, swap / 1024,
                  static_cast<unsigned long long>(g_stat_fn_spv_dropped.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_stat_fn_air_dropped.load(std::memory_order_relaxed)),
@@ -1322,7 +1335,8 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
                  static_cast<unsigned long long>(tlv.blocks),
                  static_cast<double>(big_n - s_prev_big_n) / static_cast<double>(df),
                  static_cast<double>(big_bytes - s_prev_big_bytes) / (1024.0 * 1024.0) / static_cast<double>(df),
-                 static_cast<unsigned long long>(big_n));
+                 static_cast<unsigned long long>(big_n), static_cast<unsigned long long>(mapped_frees),
+                 static_cast<unsigned long long>(kept_ranges), static_cast<unsigned long long>(refused_ranges));
         if (g_texel_views_on) {
             MLR_LOGI(kTag, "Texture buffers in the run: %u with a native texel-buffer view, %u without (%s)",
                      g_stat_tbuf_views.load(std::memory_order_relaxed), g_stat_tbuf_no_view.load(std::memory_order_relaxed),

@@ -153,7 +153,8 @@ void register_image_unwind(const LoadedImage& img) {
             if (img.base + got + sizeof(fn) <= span_end) std::memcpy(&fn, reinterpret_cast<void*>(img.base + got), sizeof(fn));
             pers.push_back(fn);
         }
-        // CIE group of a function: 0 = no language data, k = uses personality k (1-based) and has an LSDA;
+        // CIE group of a function: 0 = no personality routine, k = personality k (1-based), with or without an LSDA
+        // (LuaJIT's interpreter has a personality and no LSDA: it catches the errors of pcall there);
         // UINT32_MAX = nothing to synthesize (no unwind information, or described by __eh_frame).
         auto group_of = [&](size_t i) -> uint32_t {
             const Func& f = funcs[i];
@@ -161,15 +162,15 @@ void register_image_unwind(const LoadedImage& img) {
             const uint32_t next = i + 1 < funcs.size() ? funcs[i + 1].off : end_off;
             if ((mode != kModeFrameless && mode != kModeFrame) || next <= f.off) return UINT32_MAX;
             const uint32_t p = (f.enc >> kPersonalityShift) & kPersonalityMask;
-            const bool lsda = (f.enc & kHasLsda) && f.lsda != 0 && p >= 1 && p <= pers.size() && pers[p - 1] != 0;
-            return lsda ? p : 0u;
+            return p >= 1 && p <= pers.size() && pers[p - 1] != 0 ? p : 0u;
         };
         // Functions whose encoding says "has an LSDA" but that get none: no LSDA in the index, no personality index,
         // or an unbound personality slot. Exceptions then pass through them without running their cleanups or
         // catch clauses (std::terminate at worst), so they are counted and the first one is named.
         for (size_t i = 0; i < funcs.size(); ++i) {
             const Func& f = funcs[i];
-            if (!(f.enc & kHasLsda) || group_of(i) != 0) continue;
+            const uint32_t g = group_of(i);
+            if (!(f.enc & kHasLsda) || g == UINT32_MAX || (g != 0 && f.lsda != 0)) continue;
             if (lsda_dropped++ == 0) {
                 const uint32_t p = (f.enc >> kPersonalityShift) & kPersonalityMask;
                 first_dropped_off = f.off;
@@ -226,7 +227,7 @@ void register_image_unwind(const LoadedImage& img) {
                     out.u8(0);
                 } else {
                     out.u8(8);
-                    out.u64(img.base + f.lsda);
+                    out.u64((f.enc & kHasLsda) && f.lsda != 0 ? img.base + f.lsda : 0);  // 0: no LSDA
                 }
                 uint32_t slot = 0;           // saved registers go down from the CFA in 8-byte slots
                 if ((f.enc & kModeMask) == kModeFrame) {

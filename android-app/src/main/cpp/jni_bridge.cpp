@@ -17,6 +17,7 @@
 #include "darwin/thread_placement.hpp"
 #include "frameworks/frameworks_core.hpp"
 #include "frameworks/host_net.hpp"
+#include "frameworks/steam_cloud.hpp"
 #include "game/game_profile.hpp"
 #include "game/game_runner.hpp"
 #include "graphics/framegen/lsfg_host.hpp"
@@ -275,6 +276,31 @@ void relaunch_through_launcher(const char* request_file) {
     });
 }
 
+// Steam Cloud saves that differ on both sides (frameworks::set_cloud_choice_sink) -> MachlatorJni.cloudChoice(line):
+// the game's start screen asks the player and this waits for the answer. Called on the runner's thread before the
+// game's main().
+jmethodID g_cloud_choice = nullptr;
+
+int cloud_choice_from_launcher(const char* line) {
+    if (!g_vm || !g_jni_class || !g_cloud_choice) return -1;
+    int answer = -1;
+    run_on_jni_stack([&] {
+        VmThread vm;
+        JNIEnv* env = vm.env();
+        if (!env) return;
+        if (jstring s = env->NewStringUTF(line ? line : "")) {
+            answer = static_cast<int>(env->CallStaticIntMethod(g_jni_class, g_cloud_choice, s));
+            if (!env->ExceptionCheck()) env->DeleteLocalRef(s);
+        }
+        if (env->ExceptionCheck()) {
+            const std::string exc = take_jni_exception(env);
+            MLR_LOGW("MLR_CLOUD", "cloudChoice: exception: %s", exc.c_str());
+            answer = -1;
+        }
+    });
+    return answer;
+}
+
 void host_http_impl(const machlator::frameworks::HostHttpRequest& req, machlator::frameworks::HostHttpResponse& resp) {
     VmThread vm;
     JNIEnv* env = vm.env();
@@ -513,6 +539,19 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_K1rAQu_Machlator_MachlatorJni_nativeUiFormEvent(JNIEnv* env, jclass, jint id, jint kind, jstring text, jdouble number) {
     const std::string t = text ? jstring_to_std(env, text) : std::string();
     machlator::frameworks::ui_form_event(static_cast<int>(id), static_cast<int>(kind), t.c_str(), static_cast<double>(number));
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetCloudChoiceSink(JNIEnv* env, jclass clazz, jboolean present) {
+    if (present != JNI_TRUE) {
+        machlator::frameworks::set_cloud_choice_sink(nullptr);
+        return;
+    }
+    if (!g_vm) env->GetJavaVM(&g_vm);
+    if (!g_jni_class) g_jni_class = static_cast<jclass>(env->NewGlobalRef(clazz));
+    if (!g_cloud_choice) g_cloud_choice = env->GetStaticMethodID(g_jni_class, "cloudChoice", "(Ljava/lang/String;)I");
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    machlator::frameworks::set_cloud_choice_sink(g_cloud_choice ? &cloud_choice_from_launcher : nullptr);
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -1012,6 +1051,21 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetLaunchScript(JNIEnv* env, jclass
         if (eq != std::string::npos && eq > 0) kv.emplace_back(s.substr(0, eq), s.substr(eq + 1));
     }
     machlator::game::set_launch_script(read(args), std::move(kv), jstring_to_std(env, cwd));
+}
+
+// The debug tab's environment variables, "KEY=VALUE" each (game::set_user_env); before nativeRunGame.
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetUserEnv(JNIEnv* env, jclass /*clazz*/, jobjectArray vars) {
+    std::vector<std::pair<std::string, std::string>> kv;
+    const jsize n = vars ? env->GetArrayLength(vars) : 0;
+    for (jsize i = 0; i < n; ++i) {
+        auto s = static_cast<jstring>(env->GetObjectArrayElement(vars, i));
+        const std::string line = jstring_to_std(env, s);
+        if (s) env->DeleteLocalRef(s);
+        const size_t eq = line.find('=');
+        if (eq != std::string::npos && eq > 0) kv.emplace_back(line.substr(0, eq), line.substr(eq + 1));
+    }
+    machlator::game::set_user_env(std::move(kv));
 }
 
 // "Do not wait for shader compiles" (gfx::metal::set_render_pipelines_no_wait); before or while the game runs.

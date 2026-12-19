@@ -1,5 +1,6 @@
 #include "logger.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cerrno>
@@ -264,7 +265,43 @@ bool log_first_time(const char* key) {
     return s_seen.insert(h).second;
 }
 
+// --- The translator's warnings of the shader this thread lowers (logger.hpp) -----------------------------------
+namespace {
+// Per thread: the AIR2SPV warnings logged since air_warnings_begin(). Deduped by text, capped so a pathological shader
+// cannot grow it without bound.
+thread_local std::vector<std::string> t_air_warnings;
+
+void note_air_warning(const char* text) {
+    if (!text || !*text) return;
+    auto& v = t_air_warnings;
+    if (v.size() >= 64) return;
+    for (const std::string& s : v) {
+        if (s == text) return;
+    }
+    v.emplace_back(text, std::min(std::strlen(text), static_cast<size_t>(300)));
+}
+}  // namespace
+
+void air_warnings_begin() { t_air_warnings.clear(); }
+
+std::vector<std::string> air_warnings_take() {
+    std::vector<std::string> out;
+    out.swap(t_air_warnings);
+    return out;
+}
+
 void log_msg(LogLevel level, const char* tag, const char* fmt, ...) {
+    // The translator's warnings are collected for the shader this thread lowers (air_warnings_take), even when the log
+    // level would drop the line: the caller logs one line per shader with its tag.
+    const bool air_warn = level == LogLevel::Warn && tag && std::strcmp(tag, "AIR2SPV") == 0;
+    char air_buf[2048];
+    if (air_warn) {
+        va_list air_args;
+        va_start(air_args, fmt);
+        std::vsnprintf(air_buf, sizeof(air_buf), fmt, air_args);
+        va_end(air_args);
+        note_air_warning(air_buf);
+    }
     if (static_cast<int>(level) < static_cast<int>(g_min_level.load(std::memory_order_relaxed))) {
         return;
     }

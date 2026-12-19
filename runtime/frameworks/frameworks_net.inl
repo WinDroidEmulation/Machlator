@@ -77,6 +77,18 @@ HostHttpRequest snapshot_request(void* req) {
         const auto* p = static_cast<const uint8_t*>(fw_msg<const void*>(b, "bytes"));
         const uint64_t n = fw_msg<uint64_t>(b, "length");
         if (p && n) r.body.assign(p, p + n);
+    } else if (void* stream = fw_msg(req, "HTTPBodyStream")) {
+        // libHttpClient / PlayFabMultiplayer pass request bodies via an NSInputStream subclass.
+        constexpr size_t kMaxStreamBody = 64u << 20;
+        fw_msg<void>(stream, "open");
+        uint8_t chunk[16384];
+        while (r.body.size() < kMaxStreamBody) {
+            const int64_t got = fw_msg<int64_t>(stream, "read:maxLength:", chunk, static_cast<uint64_t>(sizeof(chunk)));
+            if (got <= 0) break;
+            const size_t take = std::min<size_t>(static_cast<size_t>(got), sizeof(chunk));
+            r.body.insert(r.body.end(), chunk, chunk + take);
+        }
+        fw_msg<void>(stream, "close");
     }
     return r;
 }
@@ -760,26 +772,42 @@ const std::vector<SecCertObj*>& system_roots() {
     if (g_roots_loaded) return g_roots;
     g_roots_loaded = true;
     // Android 14+: the Conscrypt APEX carries the updatable store; older: /system/etc/security/cacerts.
+    // Linux: system CA bundles (Debian/Ubuntu/SteamOS, Fedora/Armada/RHEL, Alpine/generic).
     const char* dirs[] = {"/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts"};
     const char* used = nullptr;
+    auto add_pem_file = [&](const std::string& path) {
+        std::ifstream f(path, std::ios::binary);
+        if (!f) return;
+        const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        for (auto& der : net::pem_certificates(text)) {
+            if (!net::certificate_key(der.data(), der.size())) continue;
+            auto* c = objc::make_object<SecCertObj>(g_cls_sec_cert);
+            c->der = std::move(der);
+            g_roots.push_back(c);
+        }
+    };
     for (const char* d : dirs) {
         DIR* dir = opendir(d);
         if (!dir) continue;
         while (dirent* e = readdir(dir)) {
             if (e->d_name[0] == '.') continue;
-            std::ifstream f(std::string(d) + "/" + e->d_name, std::ios::binary);
-            const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-            for (auto& der : net::pem_certificates(text)) {
-                if (!net::certificate_key(der.data(), der.size())) continue;
-                auto* c = objc::make_object<SecCertObj>(g_cls_sec_cert);
-                c->der = std::move(der);
-                g_roots.push_back(c);
-            }
+            add_pem_file(std::string(d) + "/" + e->d_name);
         }
         closedir(dir);
         if (!g_roots.empty()) {
             used = d;
             break;
+        }
+    }
+    if (g_roots.empty()) {
+        const char* bundles[] = {"/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/certs/ca-bundle.crt",
+                                 "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem"};
+        for (const char* b : bundles) {
+            add_pem_file(b);
+            if (!g_roots.empty()) {
+                used = b;
+                break;
+            }
         }
     }
     MLR_LOGI(kNetTag, "System root certificates: %zu from %s", g_roots.size(), used ? used : "nowhere (none readable)");

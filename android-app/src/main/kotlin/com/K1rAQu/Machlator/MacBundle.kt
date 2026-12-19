@@ -1,7 +1,10 @@
 package com.K1rAQu.Machlator
 
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.RandomAccessFile
+import java.util.zip.CRC32
+import java.util.zip.Deflater
 
 /**
  * What the launcher reads from a macOS game on disk: the .app bundle's Info.plist, its icon, the architecture of its
@@ -123,13 +126,17 @@ object Icns {
     /**
      * An .icns is "icns" + total length, then chunks of type (4 chars) + length (big-endian, header included) + data.
      * The modern types (ic07 128, ic08 256, ic09 512, ic10 1024, ic11 32@2x, ic12 64@2x, ic13 256@2x, ic14 512@2x) hold
-     * a PNG file as it is; older types (ic04, ic05: ARGB, is32 / il32: packed RGB) and JPEG 2000 payloads are skipped.
+     * a PNG file as it is. The older types (is32, il32, ih32, it32: packed RGB with the mask beside it, and ic04, ic05:
+     * packed ARGB) are unpacked into a PNG when they are larger than any PNG in the file ([packedPicture]); JPEG 2000
+     * payloads are skipped. A file that is a PNG itself, whatever its name, is taken as it is.
      * Returns the largest PNG whose longer side is at most [maxSide], or the smallest one when all are larger; null
-     * when the file has no PNG picture.
+     * when the file has no picture that can be read.
      */
     fun bestPng(icns: ByteArray, maxSide: Int = 512): Picture? {
-        if (icns.size < 16 || icns[0] != 'i'.code.toByte() || icns[1] != 'c'.code.toByte() ||
-            icns[2] != 'n'.code.toByte() || icns[3] != 's'.code.toByte()) return null
+        if (icns.size >= 24 && PNG_SIGNATURE.indices.all { icns[it] == PNG_SIGNATURE[it] }) {
+            return Picture(icns, be32(icns, 16), be32(icns, 20))
+        }
+        if (!isIcns(icns)) return null
         var best: Picture? = null
         var off = 8
         while (off + 8 <= icns.size) {
@@ -155,7 +162,109 @@ object Icns {
             }
             off += len
         }
-        return best
+        val packed = runCatching { packedPicture(icns, maxSide) }.getOrNull()
+        val cur = best
+        return if (packed != null && (cur == null || packed.width > maxOf(cur.width, cur.height))) packed else cur
+    }
+
+    /** The chunk types of an .icns and their sizes, for the log of an icon that could not be read. */
+    fun describe(icns: ByteArray): String = if (!isIcns(icns)) "not an .icns file (${icns.size} bytes)"
+        else chunks(icns).entries.joinToString(" ") { "${it.key}:${it.value.second}" }.ifEmpty { "no pictures" }
+
+    private fun isIcns(b: ByteArray): Boolean = b.size >= 16 && b[0] == 'i'.code.toByte() && b[1] == 'c'.code.toByte() &&
+        b[2] == 'n'.code.toByte() && b[3] == 's'.code.toByte()
+
+    /** Every chunk by its type: where its data starts and how long it is. */
+    private fun chunks(icns: ByteArray): Map<String, Pair<Int, Int>> {
+        val out = LinkedHashMap<String, Pair<Int, Int>>()
+        var off = 8
+        while (off + 8 <= icns.size) {
+            val len = be32(icns, off + 4)
+            if (len < 8 || off.toLong() + len > icns.size) break
+            out[String(icns, off, 4, Charsets.ISO_8859_1)] = Pair(off + 8, len - 8)
+            off += len
+        }
+        return out
+    }
+
+    private class Packed(val type: String, val side: Int, val mask: String?, val skip: Int)
+
+    // Largest first. it32 starts with four zero bytes; the ARGB types with the word "ARGB".
+    private val PACKED = listOf(Packed("it32", 128, "t8mk", 4), Packed("ih32", 48, "h8mk", 0), Packed("il32", 32, "l8mk", 0),
+        Packed("ic05", 32, null, 4), Packed("is32", 16, "s8mk", 0), Packed("ic04", 16, null, 4))
+
+    /** The largest picture of the pre-PNG types (Mac OS X up to 10.6, and games packed with old tools) as a PNG. */
+    private fun packedPicture(icns: ByteArray, maxSide: Int): Picture? {
+        val all = chunks(icns)
+        for (p in PACKED) {
+            if (p.side > maxSide) continue
+            val (at, len) = all[p.type] ?: continue
+            if (len <= p.skip) continue
+            val n = p.side * p.side
+            val argb = p.mask == null
+            if (argb && String(icns, at, 4, Charsets.ISO_8859_1) != "ARGB") continue
+            val planes = unpack(icns, at + p.skip, at + len, n * if (argb) 4 else 3) ?: continue
+            val mask = p.mask?.let { all[it] }?.takeIf { it.second >= n }
+            val rgba = ByteArray(n * 4)
+            for (i in 0 until n) {
+                val first = if (argb) n else 0
+                rgba[i * 4] = planes[first + i]
+                rgba[i * 4 + 1] = planes[first + n + i]
+                rgba[i * 4 + 2] = planes[first + 2 * n + i]
+                rgba[i * 4 + 3] = if (argb) planes[i] else if (mask != null) icns[mask.first + i] else 0xFF.toByte()
+            }
+            return Picture(png(rgba, p.side), p.side, p.side)
+        }
+        return null
+    }
+
+    /** Icon run-length packing: below 0x80 that many bytes + 1 as they are, else the next byte (value - 0x80 + 3) times. */
+    private fun unpack(b: ByteArray, from: Int, to: Int, size: Int): ByteArray? {
+        val out = ByteArray(size)
+        var i = from
+        var o = 0
+        while (o < size) {
+            if (i >= to) return null
+            val c = b[i++].toInt() and 0xFF
+            if (c < 0x80) {
+                val n = minOf(c + 1, size - o)
+                if (i + n > to) return null
+                b.copyInto(out, o, i, i + n)
+                i += c + 1
+                o += n
+            } else {
+                if (i >= to) return null
+                val n = minOf(c - 0x80 + 3, size - o)
+                out.fill(b[i++], o, o + n)
+                o += n
+            }
+        }
+        return out
+    }
+
+    private fun png(rgba: ByteArray, side: Int): ByteArray {
+        val rows = ByteArray(side * (side * 4 + 1))  // every row starts with its filter, 0 = none
+        for (y in 0 until side) rgba.copyInto(rows, y * (side * 4 + 1) + 1, y * side * 4, (y + 1) * side * 4)
+        val deflater = Deflater()
+        deflater.setInput(rows)
+        deflater.finish()
+        val packed = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        while (!deflater.finished()) packed.write(buf, 0, deflater.deflate(buf))
+        deflater.end()
+        val out = ByteArrayOutputStream()
+        fun int(v: Int) = byteArrayOf((v ushr 24).toByte(), (v ushr 16).toByte(), (v ushr 8).toByte(), v.toByte())
+        fun chunk(type: String, data: ByteArray) {
+            val body = type.toByteArray(Charsets.ISO_8859_1) + data
+            out.write(int(data.size))
+            out.write(body)
+            out.write(int(CRC32().apply { update(body) }.value.toInt()))
+        }
+        out.write(PNG_SIGNATURE)
+        chunk("IHDR", int(side) + int(side) + byteArrayOf(8, 6, 0, 0, 0))  // 8 bits, RGBA
+        chunk("IDAT", packed.toByteArray())
+        chunk("IEND", ByteArray(0))
+        return out.toByteArray()
     }
 
     private fun be32(b: ByteArray, o: Int): Int =
@@ -490,8 +599,14 @@ object MacBundles {
             ?.let { runCatching { Plist.parseDict(it.readBytes()) }.getOrNull() }?.get("CFBundleGetInfoString") as? String
         val arch = exe?.let { MachO.probe(it) } ?: MachO.Info(emptyList(), false)
         val resources = child(contents, "Resources")
+        // The icon Info.plist names; else the .icns of the game's folder that is called like the game, or the largest.
         val icon = str("CFBundleIconFile")?.let { n ->
             child(resources, n)?.takeIf { it.isFile } ?: child(resources, "$n.icns")?.takeIf { it.isFile }
+        } ?: run {
+            val all = listOfNotNull(resources, child(gameContents, "Resources")).distinct()
+                .flatMap { it.listFiles()?.toList().orEmpty() }
+                .filter { it.isFile && !it.name.startsWith(".") && it.name.endsWith(".icns", ignoreCase = true) }
+            all.firstOrNull { it.name.dropLast(5).equals(appName, ignoreCase = true) } ?: all.maxByOrNull { it.length() }
         }
         val dataRoot = app.absoluteFile.parentFile ?: app
         // The second check beside the executable's: an arm64 executable may be a wrapper running Windows code.

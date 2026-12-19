@@ -103,7 +103,11 @@ constexpr uint32_t kImplSgsr2 = 1;
 constexpr uint32_t kImplFsr3 = 2;
 // FSR 3.1 followed by the port's INT8 network (runtime/graphics/nn, nn_vk.hpp); FSR 3.1 alone when the network cannot run.
 constexpr uint32_t kImplFsr4 = 3;
-constexpr const char* kImplNames[4] = {"basic passes (TAAU + RCAS)", "SGSR 2", "FSR 3.1", "FSR 4 (FSR 3.1 + network)"};
+// Vela's FSR 4.1.1 provider (runtime/graphics/vela/vela_fsr4.hpp), its network on the NPU with Vela's Vulkan layer
+// (VELA_NPU=1); FSR 3.1 when it cannot run. Chosen by MLR_VELA_FSR4=1 (in place of FSR 3.1 / FSR 4) or by id 4.
+constexpr uint32_t kImplVela4 = 4;
+constexpr const char* kImplNames[5] = {"basic passes (TAAU + RCAS)", "SGSR 2", "FSR 3.1", "FSR 4 (FSR 3.1 + network)",
+                                       "Vela FSR 4 (NPU)"};
 constexpr bool is_fsr3_based(uint32_t impl) { return impl == kImplFsr3 || impl == kImplFsr4; }
 std::atomic<uint32_t> g_impl{kImplFsr3};
 // What the last temporal encode did, for the in-game panel (get_mtlfx_upscale_state).
@@ -1781,6 +1785,266 @@ void retire_state(State* st) {
 
 }  // namespace fsr3
 
+// --- Vela FSR 4: the fifth implementation (kImplVela4) ------------------------------------------------------------
+// The game's colour / depth / motion go straight to Vela's FSR 4.1.1 provider (vela_fsr4.hpp), which records its
+// passes into the command buffer; its output (ours, RGBA16F) is then blitted to the game's output texture.
+namespace vela4 {
+vk::VkAllocatedImage g_out{};
+const MlrMTLFXScaler* g_last_scaler = nullptr;
+int64_t g_last_ns = 0;
+uint64_t g_encodes = 0;
+
+// Images of earlier sizes. Command buffers being recorded may still name them, so they wait four encodes and then go
+// through the deferred release (once the GPU is done with what was submitted). With dynamic resolution the size
+// changes about twice a second: kept for ever, they took some 30 MiB/s until the device ran out of memory.
+struct Retired {
+    vk::VkAllocatedImage img{};
+    uint64_t epoch = 0;
+};
+std::vector<Retired> g_retired;
+
+void retire(vk::VkAllocatedImage& img) {
+    if (img.image != VK_NULL_HANDLE) g_retired.push_back({img, g_encodes});
+    img = {};
+}
+
+void sweep_retired() {
+    for (size_t i = 0; i < g_retired.size();) {
+        if (g_retired[i].epoch + 4 > g_encodes) {
+            ++i;
+            continue;
+        }
+        const vk::VkAllocatedImage& im = g_retired[i].img;
+        DeferredRelease d;
+        d.ticket = make_retire_ticket();
+        d.image = im.image;
+        d.owner.memory = im.memory;
+        d.owner.alloc_bytes = im.alloc_bytes;
+        d.owner.suballoc = im.suballoc;
+        if (im.view != VK_NULL_HANDLE) d.owner.views.push_back(im.view);
+        {
+            std::lock_guard lock(g_release_mtx);
+            g_releases.push_back(std::move(d));
+        }
+        g_retired[i] = g_retired.back();
+        g_retired.pop_back();
+    }
+}
+
+::machlator::gfx::vela::Image vimg(const MlrMTLTexture* t) {
+    return {t->vk_img.image, t->vk_img.format, static_cast<uint32_t>(t->width), static_cast<uint32_t>(t->height)};
+}
+
+VkImageAspectFlags aspect_of(VkFormat f) {
+    if (f == VK_FORMAT_D32_SFLOAT || f == VK_FORMAT_D16_UNORM) return VK_IMAGE_ASPECT_DEPTH_BIT;
+    if (f == VK_FORMAT_D32_SFLOAT_S8_UINT || f == VK_FORMAT_D24_UNORM_S8_UINT)
+        return VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+    return VK_IMAGE_ASPECT_COLOR_BIT;
+}
+
+// Dynamic resolution: the game renders a top-left w x h area of larger textures, while the provider reads whole
+// images. That area is copied into images of exactly its size (one per input, kept while size and format hold).
+vk::VkAllocatedImage g_crop[3]{};
+VkFormat g_crop_fmt[3]{};
+
+bool ensure_crop(int i, VkFormat fmt, uint32_t w, uint32_t h) {
+    vk::VkAllocatedImage& im = g_crop[i];
+    if (im.image != VK_NULL_HANDLE && im.width == w && im.height == h && g_crop_fmt[i] == fmt) return true;
+    retire(im);
+    const bool depth = aspect_of(fmt) != VK_IMAGE_ASPECT_COLOR_BIT;
+    const VkImageUsageFlags u = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : 0u);
+    if (!g_vk->create_image(w, h, 1, 1, fmt, u, depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, im)) {
+        im = {};
+        return false;
+    }
+    g_crop_fmt[i] = fmt;
+    return true;
+}
+
+// Copies the top-left w x h of `t` (in its home layout) into `dst`, left in SHADER_READ_ONLY_OPTIMAL.
+void crop_copy(VkCommandBuffer cmd, MlrMTLTexture* t, const vk::VkAllocatedImage& dst, uint32_t w, uint32_t h) {
+    const VkImageAspectFlags asp = aspect_of(t->vk_img.format);
+    const VkImageLayout home = tex_home_layout(t);
+    cmd_transition_image(cmd, t->vk_img.image, asp, t->vk_img.mip_levels, t->vk_img.array_layers, home,
+                         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    cmd_transition_image(cmd, dst.image, asp, 1, 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    const VkImageAspectFlags one = (asp & VK_IMAGE_ASPECT_DEPTH_BIT) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+    VkImageCopy r{};
+    r.srcSubresource = {one, 0, 0, 1};
+    r.dstSubresource = {one, 0, 0, 1};
+    r.extent = {w, h, 1};
+    vkCmdCopyImage(cmd, t->vk_img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image,
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+    cmd_transition_image(cmd, dst.image, asp, 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    cmd_transition_image(cmd, t->vk_img.image, asp, t->vk_img.mip_levels, t->vk_img.array_layers,
+                         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, home);
+}
+
+bool ensure_out(uint32_t w, uint32_t h) {
+    if (g_out.image != VK_NULL_HANDLE && g_out.width == w && g_out.height == h) return true;
+    retire(g_out);
+    if (!g_vk->create_image(w, h, 1, 1, VK_FORMAT_R16G16B16A16_SFLOAT,
+                            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                            VK_IMAGE_ASPECT_COLOR_BIT, g_out)) {
+        g_out = {};
+        return false;
+    }
+    return true;
+}
+
+bool encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb, MlrMTLTexture* motion, MlrMTLTexture* depth, uint32_t cw,
+            uint32_t ch, uint32_t out_w, uint32_t out_h, std::string* why) {
+    namespace vl = ::machlator::gfx::vela;
+    if (!depth || !motion || depth->vk_img.image == VK_NULL_HANDLE || motion->vk_img.image == VK_NULL_HANDLE) {
+        *why = "depth or motion image missing";
+        return false;
+    }
+    sweep_retired();
+    vl::Frame f;
+    f.color = vimg(s->color);
+    f.depth = vimg(depth);
+    f.motion = vimg(motion);
+    f.render_w = cw;
+    f.render_h = ch;
+    f.out_w = out_w;
+    f.out_h = out_h;
+    // The provider reads whole input images: a rendered area smaller than its textures (dynamic resolution) is
+    // copied into images of exactly its size first.
+    MlrMTLTexture* const srcs[3] = {s->color, depth, motion};
+    const bool crop = f.color.width != cw || f.color.height != ch || f.depth.width != cw || f.depth.height != ch ||
+                      f.motion.width != cw || f.motion.height != ch;
+    if (crop) {
+        vl::Image* const dsts[3] = {&f.color, &f.depth, &f.motion};
+        for (int i = 0; i < 3; ++i) {
+            if (srcs[i]->width < cw || srcs[i]->height < ch) {
+                *why = "an input texture is smaller than the rendered area";
+                return false;
+            }
+            if (!ensure_crop(i, srcs[i]->vk_img.format, cw, ch)) {
+                *why = "dynamic-resolution copy images could not be created";
+                return false;
+            }
+            *dsts[i] = {g_crop[i].image, srcs[i]->vk_img.format, cw, ch};
+        }
+    }
+    if (const char* u = vl::unsupported(f)) {
+        *why = u;
+        return false;
+    }
+    // The provider writes straight into the game's output when that is a one-subresource RGBA16F / R11G11B10F storage image of the
+    // output size: no intermediate image, no 1080p blit and none of its two barriers (MLR_VELA_NO_DIRECT=1: always the
+    // intermediate image, A/B).
+    static const bool s_no_direct = [] { const char* e = std::getenv("MLR_VELA_NO_DIRECT"); return e && *e == '1'; }();
+    MlrMTLTexture* const o = s->output;
+    const VkFormat of = o->vk_img.format;
+    const bool direct = !s_no_direct && o->storage &&
+                        (of == VK_FORMAT_R16G16B16A16_SFLOAT || of == VK_FORMAT_B10G11R11_UFLOAT_PACK32) &&
+                        o->vk_img.mip_levels <= 1 && o->vk_img.array_layers <= 1 && o->view_base_mip == 0 &&
+                        o->view_base_layer == 0 && static_cast<uint32_t>(o->width) == out_w &&
+                        static_cast<uint32_t>(o->height) == out_h;
+    {
+        static std::atomic<int> s_said{-1};
+        if (s_said.exchange(direct ? 1 : 0, std::memory_order_relaxed) != (direct ? 1 : 0)) {
+            MLR_LOGI(kTag, "MTLFX Vela FSR 4 output: %s (game output format %d, storage %d, %llux%llu, mips %u layers %u)",
+                     direct ? "written directly into the game's texture" : "intermediate image + blit",
+                     static_cast<int>(o->vk_img.format), o->storage ? 1 : 0, static_cast<unsigned long long>(o->width),
+                     static_cast<unsigned long long>(o->height), o->vk_img.mip_levels, o->vk_img.array_layers);
+        }
+    }
+    if (direct) {
+        f.output = {o->vk_img.image, of, out_w, out_h};
+    } else {
+        if (!ensure_out(out_w, out_h)) {
+            *why = "output image could not be created";
+            return false;
+        }
+        f.output = {g_out.image, VK_FORMAT_R16G16B16A16_SFLOAT, out_w, out_h};
+    }
+    f.jitter_x = s->jitter_x;
+    f.jitter_y = s->jitter_y;
+    f.mv_scale_x = s->mv_scale_x;  // MetalFX: to input pixels, prev = cur + mv; FFX: the same (pixels)
+    f.mv_scale_y = s->mv_scale_y;
+    f.pre_exposure = s->pre_exposure > 0.0f ? s->pre_exposure : 1.0f;
+    const int64_t now = steady_now_ns();
+    f.frame_ms = g_last_ns ? std::clamp(static_cast<float>(now - g_last_ns) * 1e-6f, 1.0f, 100.0f) : 16.6f;
+    f.reset = s->reset || g_last_scaler != s;
+    f.depth_inverted = s->depth_reversed;
+
+    RecGuard rg(cb);
+    upload_run_close_locked(cb);
+    VkCommandBuffer cmd = cb->cmd;
+    interp_to_home(cmd, s->color);
+    interp_to_home(cmd, motion);
+    interp_to_home(cmd, depth);
+    if (s->output->storage) interp_to_home(cmd, s->output);
+    if (crop)
+        for (int i = 0; i < 3; ++i) crop_copy(cmd, srcs[i], g_crop[i], cw, ch);
+    // The provider samples its inputs in SHADER_READ_ONLY_OPTIMAL: storage textures (home GENERAL) move there and back.
+    MlrMTLTexture* const ins[] = {s->color, depth, motion};
+    for (MlrMTLTexture* t : ins) {
+        if (crop) break;  // the provider reads the copies, already there
+        const VkImageLayout home = tex_home_layout(t);
+        if (home != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+            cmd_transition_image(cmd, t->vk_img.image, aspect_of(t->vk_img.format), t->vk_img.mip_levels,
+                                 t->vk_img.array_layers, home, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    }
+    const VkImageLayout o_home = tex_home_layout(o);
+    if (direct) {
+        // Written whole: its old contents do not matter, so it may start from UNDEFINED.
+        if (o_home != VK_IMAGE_LAYOUT_GENERAL || layout_now(o->vk_img) == VK_IMAGE_LAYOUT_UNDEFINED)
+            cmd_transition_image(cmd, o->vk_img.image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, VK_IMAGE_LAYOUT_UNDEFINED,
+                                 VK_IMAGE_LAYOUT_GENERAL);
+    } else if (g_out.current_layout != VK_IMAGE_LAYOUT_GENERAL) {
+        cmd_transition_image(cmd, g_out.image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, VK_IMAGE_LAYOUT_UNDEFINED,
+                             VK_IMAGE_LAYOUT_GENERAL);
+        g_out.current_layout = VK_IMAGE_LAYOUT_GENERAL;
+    }
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                       VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+
+    const bool ok = vl::record(g_vk->device(), g_vk->physical_device(), VK_API_VERSION_1_3, cmd, f, why);
+    for (MlrMTLTexture* t : ins) {
+        if (crop) break;
+        const VkImageLayout home = tex_home_layout(t);
+        if (home != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+            cmd_transition_image(cmd, t->vk_img.image, aspect_of(t->vk_img.format), t->vk_img.mip_levels,
+                                 t->vk_img.array_layers, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, home);
+    }
+    cb->compute_desc_bound = false;  // the provider bound its own pipelines and descriptor buffers
+    if (!ok) return false;
+    if (direct) {
+        if (o_home != VK_IMAGE_LAYOUT_GENERAL)
+            cmd_transition_image(cmd, o->vk_img.image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, VK_IMAGE_LAYOUT_GENERAL, o_home);
+        if (layout_now(o->vk_img) == VK_IMAGE_LAYOUT_UNDEFINED) set_layout(o->vk_img, o_home);
+    } else {
+        copy_to_output(cmd, g_out.image, s->output, out_w, out_h);
+    }
+    cenc_finish_dispatch(cmd);
+    const uint64_t n = g_encodes++;
+    if (n < 4 || (n & 1023) == 0) {
+        MLR_LOGI(kTag, "MTLFX encode #%llu temporal Vela FSR 4%s: %ux%u -> %ux%u jitter=(%.3f,%.3f) mvscale=(%.3f,%.3f) "
+                 "preExposure=%.3f depthReversed=%d reset=%d",
+                 static_cast<unsigned long long>(n), crop ? " (dynamic resolution, cropped)" : "", cw, ch, out_w,
+                 out_h, f.jitter_x, f.jitter_y, f.mv_scale_x,
+                 f.mv_scale_y, f.pre_exposure, f.depth_inverted ? 1 : 0, f.reset ? 1 : 0);
+    }
+    g_last_scaler = s;
+    g_last_ns = now;
+    s->encodes++;
+    s->reset = false;
+    return true;
+}
+}  // namespace vela4
+
 void encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb) {
     static std::atomic<uint32_t> s_err{0};
     auto fail = [&](const char* why) {
@@ -1824,7 +2088,10 @@ void encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb) {
     // runs without the other in between. A choice that cannot run for this scaler: SGSR 2 (it needs the motion vectors
     // alone, at either resolution), then the basic passes below.
     if (s->temporal) {
-        const uint32_t impl = g_impl.load(std::memory_order_relaxed);
+        uint32_t impl = g_impl.load(std::memory_order_relaxed);  // Vela FSR 4 that cannot run continues as FSR 3.1
+        // MLR_VELA_FSR4=1: Vela's FSR 4 in place of FSR 3.1 / FSR 4 (a player's SGSR 2 stays).
+        static const bool s_vela_env = ::machlator::gfx::vela::wanted();
+        if (s_vela_env && is_fsr3_based(impl)) impl = kImplVela4;
         if (impl != s->impl) {
             if (s->encodes != 0) {
                 MLR_LOGI(kTag, "MTLFX temporal scaler (encode %llu): %s -> %s, history restarts",
@@ -1852,6 +2119,24 @@ void encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb) {
         // permutation): a motion texture of the output's size (SGSR 2's "full size" case) leaves it to SGSR 2.
         const bool mv_fullres = use_motion && motion->width == out_w && motion->height == out_h &&
                                 motion->width != s->color->width;
+        if (impl == kImplVela4) {
+            std::string vwhy = !use_motion ? "the game set no motion texture"
+                               : !use_depth ? "the game set no depth texture"
+                                            : "";
+            if (vwhy.empty() && vela4::encode(s, cb, motion, depth, icw, ich, out_w, out_h, &vwhy)) {
+                s->hist_valid = false;
+                s->sg_hist_valid = false;
+                if (s->fsr3) s->fsr3->history = false;
+                note_temporal(kImplVela4, icw, ich, out_w, out_h);
+                return;
+            }
+            static std::atomic<uint32_t> s_vela_fallback{0};
+            if (s_vela_fallback.fetch_add(1, std::memory_order_relaxed) < 8) {
+                MLR_LOGW(kTag, "MTLFX Vela FSR 4 not possible for encode %llu (%s): FSR 3.1 runs",
+                         static_cast<unsigned long long>(s->encodes), vwhy.c_str());
+            }
+            impl = kImplFsr3;
+        }
         // Records the frame with one implementation; nullptr = done, else why it could not (nothing recorded).
         const auto run = [&](uint32_t which) -> const char* {
             const bool fsr = is_fsr3_based(which);
@@ -2048,7 +2333,7 @@ void encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb) {
 }  // namespace mtlfx
 
 void set_mtlfx_upscaler(uint32_t impl) {
-    if (impl < mtlfx::kImplSgsr2 || impl > mtlfx::kImplFsr4) impl = mtlfx::kImplFsr3;
+    if (impl < mtlfx::kImplSgsr2 || impl > mtlfx::kImplVela4) impl = mtlfx::kImplFsr3;
     const uint32_t prev = mtlfx::g_impl.exchange(impl, std::memory_order_relaxed);
     if (prev != impl) {
         MLR_LOGI(kTag, "MetalFX temporal upscaler: %s -> %s (from the next encode)", mtlfx::kImplNames[prev],

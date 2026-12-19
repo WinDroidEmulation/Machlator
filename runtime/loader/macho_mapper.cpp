@@ -98,6 +98,7 @@ struct ChainedImportEntry {
     std::string lib_name;
     bool weak = false;
     bool weak_lookup = false;  // BIND_SPECIAL_DYLIB_WEAK_LOOKUP: coalesced over all images
+    bool flat_missing = false;  // a flat-namespace import not found yet (rebind_flat_imports)
     int64_t addend = 0;
     void* resolved = nullptr;
 };
@@ -226,7 +227,10 @@ bool apply_chained_fixups(
         if (speaks_for_game) note_controller_api(entry.name);
         entry.lib_name = lib_name_from_ordinal(img.parsed, ord);
         entry.weak_lookup = ord == macho::kOrdinalWeakLookup;
-        entry.resolved = resolver.resolve(entry.lib_name, entry.name, entry.weak, uses.use_of(entry.name));
+        void* flat = ord == macho::kOrdinalFlatLookup ? resolver.find(entry.lib_name, entry.name) : nullptr;
+        entry.flat_missing = ord == macho::kOrdinalFlatLookup && !flat;
+        entry.resolved = flat ? flat
+                              : resolver.resolve(entry.lib_name, entry.name, entry.weak, uses.use_of(entry.name));
         imports.push_back(std::move(entry));
     }
 
@@ -340,6 +344,10 @@ bool apply_chained_fixups(
                                                                    imp.addend);
                         *reinterpret_cast<uint64_t*>(chain_addr) = val;
                         ++bound;
+                        if (imp.flat_missing) {
+                            img.flat_bind_sites.push_back({reinterpret_cast<uintptr_t>(chain_addr), imp.name,
+                                                           static_cast<int64_t>(inline_addend) + imp.addend});
+                        }
                         if (imp.weak_lookup && img.parsed.header.filetype != macho::kMhExecute) {
                             img.weak_bind_sites.push_back({reinterpret_cast<uintptr_t>(chain_addr), imp.name,
                                                            static_cast<int64_t>(inline_addend) + imp.addend});
@@ -521,7 +529,10 @@ bool apply_dyld_info_bind_region(
         if (speaks_for_game) note_controller_api(sym_name);
         std::string lib_name = lib_name_from_ordinal(img.parsed, lib_ord);
         const ImportUse use = is_lazy ? ImportUse::kCall : (uses ? uses->use_of(sym_name) : ImportUse::kUnknown);
-        void* resolved = resolver.resolve(lib_name, sym_name, weak_sym, use);
+        const bool flat = !force_weak && lib_ord == macho::kOrdinalFlatLookup;
+        void* resolved = flat ? resolver.find(lib_name, sym_name) : nullptr;
+        const bool flat_missing = flat && !resolved;
+        if (!resolved) resolved = resolver.resolve(lib_name, sym_name, weak_sym, use);
         // A lazy-bind slot is only ever called through (__stubs), so a missing weak import there is a function. From a
         // system library it gets a logging stub (see resolve_missing_weak_call); a library the game ships keeps the
         // real weak meaning, null, since that library decides what exists.
@@ -536,6 +547,7 @@ bool apply_dyld_info_bind_region(
                                : static_cast<uint64_t>(reinterpret_cast<intptr_t>(resolved) + addend);
             *reinterpret_cast<uint64_t*>(ptr) = val;
             ++bound;
+            if (flat_missing) img.flat_bind_sites.push_back({reinterpret_cast<uintptr_t>(ptr), sym_name, addend});
         }
     };
     auto check_ordinal = [&]() {
@@ -938,6 +950,38 @@ std::unique_ptr<LoadedImage> map_macho_image(
     return img;
 }
 
+namespace {
+
+// Makes the image's data segments (never code: other threads may run it) writable for `rewrite`, then restores them.
+// False (logged) when one cannot be made writable: nothing is rewritten then.
+template <typename F>
+bool with_data_writable(LoadedImage& img, const char* what, F&& rewrite) {
+    std::vector<const MappedSegment*> opened;
+    for (const auto& ms : img.mapped_segments) {
+        if ((ms.initprot & 0x4u /* VM_PROT_EXECUTE */) || ms.initprot == 0 || ms.size == 0 || ms.segname == "__LINKEDIT") {
+            continue;
+        }
+        if (mprotect(reinterpret_cast<void*>(ms.start), ms.size, PROT_READ | PROT_WRITE) != 0) {
+            // A bind into this segment would fault: none is written at all (until 2026-12-09 the rewrite went on).
+            const int e = errno;
+            for (const MappedSegment* o : opened) {
+                mprotect(reinterpret_cast<void*>(o->start), o->size, to_posix_prot(o->initprot));
+            }
+            MLR_LOGW(kTag, "%s: %s not bound again: segment %s cannot be made writable (errno %d)",
+                     img.parsed.path.c_str(), what, ms.segname.c_str(), e);
+            return false;
+        }
+        opened.push_back(&ms);
+    }
+    rewrite();
+    for (const MappedSegment* ms : opened) {
+        mprotect(reinterpret_cast<void*>(ms->start), ms->size, to_posix_prot(ms->initprot));
+    }
+    return true;
+}
+
+}  // namespace
+
 // dyld coalesces weak definitions over all images, the main executable's first: a game that defines operator new /
 // delete (Unreal's FMemory) has them used by every dylib that weak-binds them. Here the dylibs are mapped and bound
 // before the executable, so their weak binds found libc++'s (the host's) while the libc++ bridge allocates with the
@@ -947,36 +991,25 @@ std::unique_ptr<LoadedImage> map_macho_image(
 int rebind_weak_imports(LoadedImage& img, SymbolResolver& resolver) {
     const bool from_info = img.parsed.has_dyld_info && img.parsed.dyld_info.weak_bind_size != 0;
     if (!from_info && img.weak_bind_sites.empty()) return 0;
-    // Only the data segments (never code: other threads may run it) are made writable for the rewrite.
-    std::vector<const MappedSegment*> opened;
-    for (const auto& ms : img.mapped_segments) {
-        if ((ms.initprot & 0x4u /* VM_PROT_EXECUTE */) || ms.initprot == 0 || ms.size == 0 || ms.segname == "__LINKEDIT") {
-            continue;
-        }
-        if (mprotect(reinterpret_cast<void*>(ms.start), ms.size, PROT_READ | PROT_WRITE) != 0) {
-            // A bind into this segment would fault: none is written at all (until 2026-12-09 the rewrite went on).
-            const int e = errno;
-            for (const MappedSegment* o : opened) mprotect(reinterpret_cast<void*>(o->start), o->size, to_posix_prot(o->initprot));
-            MLR_LOGW(kTag, "%s: weak binds not coalesced: segment %s cannot be made writable (errno %d)",
-                     img.parsed.path.c_str(), ms.segname.c_str(), e);
-            return -1;
-        }
-        opened.push_back(&ms);
-    }
     std::string err;
-    const auto& di = img.parsed.dyld_info;
-    const bool ok = !from_info ||
-                    apply_dyld_info_bind_region(img, resolver, di.weak_bind_off, di.weak_bind_size, false, true, err);
-    // An image linked with chained fixups (macOS 12 and later) has no bind opcodes to run again: the places its weak
-    // lookups went to were kept when the chains were walked.
-    for (const WeakBindSite& s : img.weak_bind_sites) {
-        void* now = resolver.resolve(lib_name_from_ordinal(img.parsed, macho::kOrdinalWeakLookup), s.name, true);
-        if (now) {
-            *reinterpret_cast<uint64_t*>(s.at) = static_cast<uint64_t>(reinterpret_cast<intptr_t>(now) + s.addend);
-        }
+    bool ok = true;
+    if (!with_data_writable(img, "weak binds", [&] {
+            const auto& di = img.parsed.dyld_info;
+            ok = !from_info ||
+                 apply_dyld_info_bind_region(img, resolver, di.weak_bind_off, di.weak_bind_size, false, true, err);
+            // An image linked with chained fixups (macOS 12 and later) has no bind opcodes to run again: the places
+            // its weak lookups went to were kept when the chains were walked.
+            const std::string lib = lib_name_from_ordinal(img.parsed, macho::kOrdinalWeakLookup);
+            for (const BindSite& s : img.weak_bind_sites) {
+                if (void* now = resolver.resolve(lib, s.name, true)) {
+                    *reinterpret_cast<uint64_t*>(s.at) =
+                        static_cast<uint64_t>(reinterpret_cast<intptr_t>(now) + s.addend);
+                }
+            }
+            img.weak_bind_sites = {};
+        })) {
+        return -1;
     }
-    img.weak_bind_sites = {};
-    for (const MappedSegment* ms : opened) mprotect(reinterpret_cast<void*>(ms->start), ms->size, to_posix_prot(ms->initprot));
     if (!ok) {
         MLR_LOGW(kTag, "%s: weak binds not coalesced with the executable: %s", img.parsed.path.c_str(), err.c_str());
         return -1;
@@ -984,6 +1017,27 @@ int rebind_weak_imports(LoadedImage& img, SymbolResolver& resolver) {
     MLR_LOGI(kTag, "%s: weak binds resolved again with the executable's exports (dyld weak coalescing)",
              dylib_basename(img.parsed.path).c_str());
     return 1;
+}
+
+int rebind_flat_imports(LoadedImage& img, SymbolResolver& resolver) {
+    if (img.flat_bind_sites.empty()) return 0;
+    size_t found = 0;
+    const size_t sites = img.flat_bind_sites.size();
+    if (!with_data_writable(img, "flat-namespace imports", [&] {
+            for (const BindSite& s : img.flat_bind_sites) {
+                if (void* now = resolver.find("<FLAT_LOOKUP>", s.name)) {
+                    *reinterpret_cast<uint64_t*>(s.at) =
+                        static_cast<uint64_t>(reinterpret_cast<intptr_t>(now) + s.addend);
+                    ++found;
+                }
+            }
+        })) {
+        return -1;
+    }
+    img.flat_bind_sites = {};
+    MLR_LOGI(kTag, "%s: %zu of %zu flat-namespace binds found in images mapped after it",
+             dylib_basename(img.parsed.path).c_str(), found, sites);
+    return found ? 1 : 0;
 }
 
 }  // namespace machlator::loader

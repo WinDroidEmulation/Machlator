@@ -98,6 +98,22 @@ object MachlatorJni {
     @JvmStatic
     external fun nativeSetRelaunchSink(present: Boolean)
 
+    /** The game screen's question about Steam Cloud saves that differ on both sides: 0 cloud, 1 phone, -1 none. */
+    @Volatile private var cloudAsker: ((String) -> Int)? = null
+
+    /** Before nativeRunGame: the runtime asks [asker] which saves to keep (steam_cloud.cpp). */
+    fun attachCloudChoice(asker: (String) -> Int) {
+        cloudAsker = asker
+        nativeSetCloudChoiceSink(true)
+    }
+
+    /** Called by the runtime before the game's main(); waits for the player. See CloudChoiceInfo in steam_cloud.hpp. */
+    @JvmStatic
+    fun cloudChoice(line: String): Int = runCatching { cloudAsker?.invoke(line) ?: -1 }.getOrDefault(-1)
+
+    @JvmStatic
+    external fun nativeSetCloudChoiceSink(present: Boolean)
+
     // Before nativeRunGame: the game's NSURLConnection requests and SecTrust checks go to HostNet (Android's network
     // and the phone's trusted authorities). false = the game has no network (every request fails "not connected").
     @JvmStatic
@@ -214,10 +230,11 @@ object MachlatorJni {
     /**
      * Bits of nativeRunGame's abFlags (the Debug tab); must match RunnerConfig::kExp* (runtime/game/game_runner.hpp).
      * The old-code-path A/B switches and the one-off experiments were retired on 2026-12-08 (their bits are free
-     * but not reused, except 0x800 for EXP_PARALLEL_INLINE in 0.4.27; 0x20 carried the read-back pyramid "far" in 0.4.43 - 0.4.46, a larger GPU memory budget in 0.4.47 - 0.4.48, GPU occlusion culling off in 0.4.49 - 0.4.52 and "wait for the GPU at every commit" in 0.4.53 - 0.4.58, 0x40 "wait for the GPU when the game checks it" in 0.4.54 - 0.4.58, all gone);
+     * but not reused, except 0x800 for EXP_PARALLEL_INLINE in 0.4.27; 0x20 carried the read-back pyramid "far" in 0.4.43 - 0.4.46, a larger GPU memory budget in 0.4.47 - 0.4.48, GPU occlusion culling off in 0.4.49 - 0.4.52 and "wait for the GPU at every commit" in 0.4.53 - 0.4.58, 0x40 "wait for the GPU when the game checks it" in 0.4.54 - 0.4.58, all gone; since 0.4.70 0x20 is EXP_HEAP_TEXTURES);
      * DEBUG_FLAGS_KNOWN masks a saved value to what the Debug tab still offers.
      */
     const val EXP_PARALLEL_INLINE = 0x800  // parallel render passes drawn without secondary command buffers (0.4.27)
+    const val EXP_HEAP_TEXTURES = 0x20  // placement heap textures in the heap's own memory, uncompressed (0.4.70)
     const val EXP_OLD_THREAD_PLACEMENT = 0x1000  // threads on cores and clocks as before 0.3.72
     const val EXP_OLD_WAKES = 0x2000  // a semaphore signal wakes every sleeper itself, as before 0.3.72
     const val EXP_NO_UBO_CBUFFERS = 0x4000  // Qualcomm driver: constant buffers by address, no push-descriptor UBOs
@@ -239,7 +256,8 @@ object MachlatorJni {
     const val DEBUG_FLAGS_KNOWN = EXP_RAM_8GB or EXP_SYNC_FULL_BLIT or EXP_ZERO_NEW_TEXTURES or EXP_BARRIERS_ALL or
         EXP_ROBUST_BUFFER or EXP_DRAW_BOUNDS or EXP_RT_GPU_FAMILY or EXP_CPU_COUNT_MASK or EXP_NO_UBO_CBUFFERS or
         EXP_FREE_DISPLAY_LINK or EXP_OLD_THREAD_PLACEMENT or EXP_OLD_WAKES or EXP_UNCACHED_BUFFERS or
-        EXP_RELAXED_MATH or EXP_CPU_PROFILE or EXP_APPLE_DRAW_ORDER or EXP_GAME_MOLTENVK or EXP_PARALLEL_INLINE
+        EXP_RELAXED_MATH or EXP_CPU_PROFILE or EXP_APPLE_DRAW_ORDER or EXP_GAME_MOLTENVK or EXP_PARALLEL_INLINE or
+        EXP_HEAP_TEXTURES
 
     @JvmStatic
     external fun nativeGetPerfStats(outStats: LongArray)
@@ -467,6 +485,10 @@ object MachlatorJni {
     /** The bundle's launch script as [LaunchScript] read it: arguments, "KEY=VALUE" variables, working folder ("" = none). */
     @JvmStatic
     external fun nativeSetLaunchScript(args: Array<String>, vars: Array<String>, cwd: String)
+
+    /** The debug tab's environment variables, "NAME=value" each, for the next start (game::set_user_env). */
+    @JvmStatic
+    external fun nativeSetUserEnv(vars: Array<String>)
 
     // Presents stop waiting for the display's refresh (swapchain MAILBOX instead of FIFO): lifts the cap the game's
     // FSR 3 frame generation gets from vsync (half the refresh rate in game frames). Before or while the game runs.

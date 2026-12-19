@@ -166,7 +166,10 @@ constexpr uint32_t kVaryingHashBase = 20;
 // stages must reach the same Location for a name while their name lists differ (a fragment shader reads a subset),
 // so nothing here depends on the order or on the position of a name:
 //   1. names varying_location() knows take its Location;
-//   2. the others, in name order, take the one their hash picks among kVaryingHashBase..kVaryingMaxLocation.
+//   2. the others, in name order, take the one their hash picks among base..kVaryingMaxLocation (with linear probing
+//      on collision). When a stage has *only* unknown names (e.g. No Man's Sky's `generated(...)` varyings, 0 known
+//      names and up to 16 per shader), base = 0 so all 31 Locations 0..30 are used instead of crowding into 20..30;
+//      when a stage mixes known and unknown names, base = kVaryingHashBase (20) to stay out of 0..19.
 // Up to 0.2.33 step 2 numbered the unknown names from 26 in declaration order, per stage: Unity's shader graph names
 // (INTERP0..12, CUSTOM_INSTANCE_ID0) met at one Location only when both stages listed exactly the same names, and a
 // stage with more than five of them lost the rest (Combat Master, Death Must Die, Dredge, Saleblazers: no scene, or
@@ -202,19 +205,20 @@ inline std::vector<uint32_t> assign_varying_locations(const std::vector<std::str
         return locs;
     }
     std::stable_sort(rest.begin(), rest.end(), [&](size_t a, size_t b) { return names[a] < names[b]; });
-    const uint32_t span = kVaryingMaxLocation - kVaryingHashBase + 1;
+    const uint32_t hash_base = (used == 0) ? 0u : kVaryingHashBase;
+    const uint32_t span = kVaryingMaxLocation - hash_base + 1;
     for (size_t i : rest) {
         uint32_t h = 2166136261u;  // FNV-1a
         for (unsigned char c : names[i]) h = (h ^ c) * 16777619u;
         uint32_t loc = UINT32_MAX;
         for (uint32_t step = 0; step < span && loc == UINT32_MAX; ++step) {
-            const uint32_t s = kVaryingHashBase + (h % span + step) % span;
+            const uint32_t s = hash_base + (h % span + step) % span;
             if (!(used & (1u << s))) {
                 loc = s;
                 if (step != 0 && clashed) (*clashed)[i] = true;
             }
         }
-        for (uint32_t s = kVaryingHashBase; s-- > 0 && loc == UINT32_MAX;) {
+        for (uint32_t s = hash_base; s-- > 0 && loc == UINT32_MAX;) {
             if (!(used & (1u << s))) {
                 loc = s;
                 if (clashed) (*clashed)[i] = true;
@@ -605,7 +609,7 @@ private:
     uint32_t stage_args_bda{};
     // Null-page guard: Metal code dereferences nil buffers / argument-buffer pointers (address 0 +
     // offset), which faults the GPU on Vulkan (VK_EXT_device_fault reported reads at 0x0). Addresses
-    // below kNullGuardLimit are redirected into the runtime's zero-filled scratch buffer, whose address
+    // below kMinValidAddr are redirected into the runtime's zero-filled scratch buffer, whose address
     // arrives in push-constant member 3 (metal_runtime kNullBufBytes must be >= 2 * kNullGuardLimit).
     static constexpr uint64_t kNullGuardLimit = 0x80000;
     uint32_t null_pc_ptr{};
@@ -621,10 +625,12 @@ private:
     uint32_t thread_inactive{};  // bool id, 0 = every launched thread is real
     uint32_t write_sink{};  // u64 id: null_bda + kWriteSinkOffset
     // Wild pointers: game data read as a pointer (e.g. 0x492492490000 from fs:7249 / cs:704) faults just like
-    // nil. Valid addresses are [kNullGuardLimit, kWildAddrLimit) (one unsigned compare after the subtract);
+    // nil. Valid addresses are [kMinValidAddr, kWildAddrLimit) (one unsigned compare, addr_valid);
     // anything else reads the null buffer at (addr & (kNullGuardLimit - 1)). The runtime warns if Vulkan
-    // ever hands out a buffer address at or above kWildAddrLimit (metal_runtime kMaxGuardedBda).
+    // ever hands out a buffer address outside these limits (metal_runtime kMinGuardedBda / kMaxGuardedBda; Turnip's
+    // start at 4 GiB).
     static constexpr uint64_t kWildAddrLimit = 1ULL << 40;
+    static constexpr uint64_t kMinValidAddr = 1ULL << 24;
     uint32_t t_v2u32{};
     bool split_by_bitcast{};
     // Unguarded address arithmetic (texture-buffer elements, generic consumers of a guarded root + dynamic offset)
@@ -811,8 +817,13 @@ private:
 
     // --- air_lower_interface.cpp: Stage interface.
     bool is_compute_builtin(const std::string& s);
+    bool is_fragment_lane_builtin(const std::string& s);
     uint32_t load_u32_builtin(uint32_t var);
     uint32_t splat_x(uint32_t s);
+    // A 0 or 1 constant of the SPIR-V type `spv_t` whose AIR type is `air_tid`: bool, an integer of any width (the
+    // SPIR-V type's signedness is map_type's, so a constant of the width is built and bitcast when they differ), half,
+    // float, or a vector of those. `[[front_facing]]` is whatever the MSL source declared (No Man's Sky: float).
+    uint32_t scalar_const_of(uint32_t spv_t, uint32_t air_tid, bool one);
     uint32_t load_compute_builtin_u3(const std::string& s);
     uint32_t adapt_u3_to(uint32_t u3, uint32_t spv_t, uint32_t air_t);
     void emit_grid_clip();
@@ -823,6 +834,7 @@ private:
 
     // --- air_lower_memory.cpp: Memory: pointer guard and pointers.
     void split_u64(uint32_t v64, uint32_t& lo, uint32_t& hi);
+    uint32_t addr_valid(uint32_t lo, uint32_t hi);
     uint32_t guard_addr(uint32_t addr_u64, uint32_t* mask_out = nullptr);
     uint32_t store_addr(uint32_t addr_u64);
     uint32_t store_addr_of(uint32_t pvi);
@@ -872,6 +884,8 @@ private:
     void lower_load(const AirInst& inst);
     void lower_store(const AirInst& inst);
     void lower_atomicrmw(const AirInst& inst);
+    void lower_cmpxchg(const AirInst& inst);
+    uint32_t emit_compare_exchange(uint32_t pvi, uint32_t cmp, uint32_t val);
     void setup_memory_guard();
     void setup_local_pointers();
     void resolve_constant_exprs();
@@ -989,6 +1003,7 @@ private:
     bool call_simd_is_helper_thread(const AirInst& inst, const std::string& cname);
     bool call_atomic_memory(const AirInst& inst, const std::string& cname);
     bool atomic_load_store(const AirInst& inst, const std::string& cname, bool store);
+    bool atomic_cmpxchg(const AirInst& inst, const std::string& cname);
     bool call_inverse_trig(const AirInst& inst, const std::string& cname);
     bool call_atomic_fence(const AirInst& inst, const std::string& cname);
     bool call_tan(const AirInst& inst, const std::string& cname);
@@ -1000,6 +1015,7 @@ private:
     bool call_llvm_ctpop(const AirInst& inst, const std::string& cname);
     bool call_simd_is_first(const AirInst& inst, const std::string& cname);
     bool call_llvm_abs(const AirInst& inst, const std::string& cname);
+    bool call_llvm_usat(const AirInst& inst, const std::string& cname);
     bool call_popcount(const AirInst& inst, const std::string& cname);
     void lower_bit_op(const AirInst& inst, const std::string& cname, bool reverse);
     bool call_llvm_bitreverse(const AirInst& inst, const std::string& cname);
@@ -1013,6 +1029,7 @@ private:
     bool call_funnel_shift(const AirInst& inst, const std::string& cname);
     bool call_store_coherent(const AirInst& inst, const std::string& cname);
     bool call_load_coherent(const AirInst& inst, const std::string& cname);
+    bool call_render_command(const AirInst& inst, const std::string& cname);
     bool call_simd_shuffle(const AirInst& inst, const std::string& cname);
     void lower_call(const AirInst& inst);
     void declare_subgroup_and_demote();

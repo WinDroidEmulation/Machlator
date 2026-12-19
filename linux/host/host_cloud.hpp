@@ -27,7 +27,12 @@ namespace machlator::linux_host {
 // <data>/windows-cloud-conflicts.
 void cloud_pull(const std::string& data_dir);
 void cloud_push();
-// Steam's Stop came (async-signal-safe): what is synced at exit has to fit the 10 s the process has left.
+// Steam's Stop came (async-signal-safe): Steam kills the process about two seconds later, so a two-way sync uploads
+// nothing at exit: its saves go up at the next start (or after the game, by the host's helper).
 void cloud_quit_requested();
+// machlator --cloud-sync-exit --data <data folder> [NAME=VALUE...]: the two-way sync after the game, started by the
+// host's helper (MACHLATOR_CLOUD_HELPER, host_autocloud.cpp) outside the game's processes. It waits for the game to
+// end, then syncs. Returns the process's exit status.
+int cloud_sync_exit(int argc, char** argv);
 
 }  // namespace machlator::linux_host

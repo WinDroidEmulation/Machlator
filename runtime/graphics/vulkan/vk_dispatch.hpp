@@ -53,6 +53,7 @@
     X(vkGetDeviceQueue)                           \
     X(vkDeviceWaitIdle)                           \
     X(vkQueueSubmit)                              \
+    X(vkQueueBindSparse)                          \
     X(vkQueueWaitIdle)                            \
     X(vkQueuePresentKHR)                          \
     X(vkCreateSwapchainKHR)                       \
@@ -144,6 +145,8 @@
     X(vkCmdDrawIndexed)                           \
     X(vkCmdDrawIndexedIndirect)                   \
     X(vkCmdDrawIndirect)                          \
+    X(vkCmdDrawIndirectCount)                     \
+    X(vkCmdDrawIndexedIndirectCount)              \
     X(vkCmdFillBuffer)                            \
     X(vkCmdUpdateBuffer)                          \
     X(vkCmdPipelineBarrier)                       \

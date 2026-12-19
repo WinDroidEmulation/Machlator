@@ -35,12 +35,14 @@ runtime and Darwin interfaces that the runtime provides are written from scratch
 | AMD FidelityFX Super Resolution 1 (EASU, RCAS) | MIT | `runtime/graphics/metal/shaders/mtlfx_rcas.comp`, `fsr1_easu.frag`, `fsr1_rcas.frag` | yes, as SPIR-V inside `libmachlator.so` |
 | Qualcomm Snapdragon Game Super Resolution 1 and 2 | BSD-3-Clause | `runtime/graphics/metal/shaders/sgsr1.frag`, `sgsr2_convert.comp`, `sgsr2_upscale.comp` | yes, as SPIR-V inside `libmachlator.so` |
 | AMD FidelityFX Super Resolution 3.1: upscaler, frame interpolation, optical flow (FidelityFX SDK 1.1.4) | MIT | `runtime/third_party/fsr3/` | yes, as SPIR-V inside `libmachlator.so` |
+| AMD FidelityFX API headers (`ffx_api.h`, `ffx_api_types.h`, `ffx_upscale.h`) | MIT | `runtime/third_party/ffx_api/` (licence in `LICENSE.md` there) | no: headers only, to call Vela's FSR 4 provider, which is loaded at run time and is not part of this repository |
 | Kotlin standard library | Apache-2.0 | dexed from the Kotlin compiler distribution | yes, in `classes.dex` |
 | Libraries of the launcher's Steam client: JavaSteam and what it needs at run time (see below) | MIT, BSD, Apache-2.0 | downloaded from Maven Central by `tools/steam_libs.py`; not in the repository | yes, in `classes.dex`; zstd-jni also as `libzstd-jni-*.so` |
 | LLVM libc++ / libc++abi (Android NDK) | Apache-2.0 WITH LLVM-exception | statically linked | yes, in every `.so` |
 | CyPort (Thijs2004/CyPort) | MIT | reference and specification; see below | no code |
 | [libadrenotools](https://github.com/bylaws/libadrenotools), [liblinkernsbypass](https://github.com/bylaws/liblinkernsbypass) | BSD-2-Clause | the loader of custom Vulkan drivers (`runtime/graphics/vulkan/vk_driver_loader.cpp`) follows their method and takes their driver packages (a `.zip` with `meta.json`) | no code: an implementation of our own |
 | Mesa BPTC tables (BC6H / BC7 partitions, anchors, modes) | MIT | `runtime/graphics/metal/shaders/bcn_decode_tables.glsl` | yes, as SPIR-V inside `libmachlator.so` |
+| Mesa 26.3.2: Zink, EGL, the GL core (with libdrm 2.4.133 linked in) | MIT, BSL-1.0 | built from the signed release tarball by `tools/zink/build_zink.sh` (our patch: `tools/zink/patch_zink.py`); not in the repository; see below | yes, as `libEGL_mesa.so` and `libgallium-26.3.2.so` when the build had them |
 | Android NDK interfaces (AAudio, media, native_window, log) | Apache-2.0 | `linux/compat/`: declarations of the part the runtime uses, with the NDK's values; implemented by `linux/host/android_*.cpp` | no; Linux build only |
 | LLVM libc++ / libc++abi / libunwind 18.1.8, built with the NDK's `__ndk1` namespace | Apache-2.0 WITH LLVM-exception | `linux/docker/Dockerfile`, statically linked | no; in the Linux `machlator` executable |
 | FFmpeg 8.0.1: libavformat, libavcodec, libavutil, libswresample, libswscale (decoders only) | LGPL-2.1-or-later | built by `linux/docker/Dockerfile` from the release tarball; see below | no; shared libraries in the Linux package's `lib/` |
@@ -189,6 +191,17 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
+
+## Mesa (Zink, OpenGL over Vulkan): MIT, BSL-1.0
+
+- Where: OpenGL games on Android draw through Mesa's Zink. `tools/zink/build_zink.sh` builds Mesa 26.3.2 (release
+  tarball from <https://archive.mesa3d.org/>, signature checked) and libdrm 2.4.133 (through Mesa's own wrap) for
+  Android arm64; `tools/zink/patch_zink.py` is our one change (Zink takes the Vulkan driver the runtime loaded). The
+  APK carries `libEGL_mesa.so` and `libgallium-26.3.2.so`, and the licence texts as `Mesa-*.txt`.
+- Licences: what is compiled in is MIT (Mesa, libdrm) and BSL-1.0 (`src/c11/impl/threads_posix.c`). The GPL text in the
+  Bison-generated parsers (`glcpp-parse.c`, `glsl_parser.cpp`, `program_parse.tab.c`) carries Bison's special
+  exception, which allows them under any licence. Checked by the SPDX tags of every compiled source.
+- Source: <https://gitlab.freedesktop.org/mesa/mesa>, <https://gitlab.freedesktop.org/mesa/drm>.
 
 ## Qualcomm Snapdragon Game Super Resolution 2: BSD-3-Clause
 

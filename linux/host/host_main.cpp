@@ -1,6 +1,7 @@
 // Machlator on Linux: runs a macOS arm64 game bundle as a Steam game would run, in an X11 window.
 //
 //   machlator [--data DIR] [--log FILE] [--width W --height H] <Game.app | folder with a .app | executable> [args...]
+//   machlator --cloud-sync-exit --data DIR [NAME=VALUE...]   (the Steam Cloud sync after a game, host_cloud.hpp)
 //
 // Started by the Steam compatibility tool (linux/steam/machlator-tool) for games whose macOS depot Steam downloaded,
 // or by hand. It is the Linux counterpart of android-app/src/main/cpp/jni_bridge.cpp: it finds the bundle, makes the
@@ -29,8 +30,10 @@
 #include "frameworks/frameworks_core.hpp"
 #include "game/game_profile.hpp"
 #include "game/game_runner.hpp"
+#include "graphics/metal/metal_api.hpp"
 #include "host_cloud.hpp"
 #include "host_input.hpp"
+#include "host_net.hpp"
 #include "host_plist.hpp"
 
 namespace fs = std::filesystem;
@@ -93,10 +96,12 @@ bool parse_args(int argc, char** argv, Options& o) {
     return !o.target.empty();
 }
 
-// The .app bundle the target names: the bundle itself, a file inside it, or the only .app in a folder.
+// The app bundle the target names: the bundle itself, a file inside it, the only .app in a folder, or a folder that is
+// a bundle without the .app name (Contents/Info.plist).
 std::string find_bundle(const std::string& target) {
     std::error_code ec;
-    fs::path p = fs::absolute(target, ec);
+    fs::path p = fs::absolute(target, ec).lexically_normal();
+    if (!p.has_filename()) p = p.parent_path();  // "dir/" -> "dir"
     for (fs::path q = p; !q.empty() && q != q.root_path(); q = q.parent_path()) {
         if (q.extension() == ".app" && fs::is_directory(q, ec)) return q.string();
     }
@@ -108,7 +113,12 @@ std::string find_bundle(const std::string& target) {
                 found = e.path().string();
             }
         }
-        return found;
+        if (!found.empty()) return found;
+    }
+    // Without a .app: a folder with Contents/Info.plist. Steam installs some games' bundle as the game folder itself
+    // (Dome Keeper).
+    for (fs::path q = p; !q.empty() && q != q.root_path(); q = q.parent_path()) {
+        if (fs::is_regular_file(q / "Contents" / "Info.plist", ec)) return q.string();
     }
     return {};
 }
@@ -183,8 +193,9 @@ bool read_display_hdr() {
 std::atomic<int> g_quit_signals{0};
 
 void on_quit_signal(int) {
-    // Steam's Stop (SIGTERM through the reaper) and Ctrl+C: the game is asked to quit like Cmd+Q would. A second
-    // signal, or a game that has not quit 10 s after the first, ends the process.
+    // Steam's Stop (SIGINT, then SIGTERM a second later and SIGKILL about a second after that) and Ctrl+C: the game is
+    // asked to quit like Cmd+Q would. A second signal, or a game that has not quit 10 s after the first, ends the
+    // process.
     if (g_quit_signals.fetch_add(1) == 0) {
         machlator::linux_host::cloud_quit_requested();
         machlator::frameworks::request_app_quit();
@@ -237,6 +248,9 @@ void on_quit_signal(int) {
 
 int main(int argc, char** argv) {
     std::set_terminate(&on_terminate);
+    if (argc > 1 && std::strcmp(argv[1], "--cloud-sync-exit") == 0) {
+        return machlator::linux_host::cloud_sync_exit(argc, argv);
+    }
     Options opt;
     if (!parse_args(argc, argv, opt)) {
         usage();
@@ -246,7 +260,7 @@ int main(int argc, char** argv) {
 
     const std::string bundle = find_bundle(opt.target);
     if (bundle.empty()) {
-        std::fprintf(stderr, "machlator: no .app bundle found at %s\n", opt.target.c_str());
+        std::fprintf(stderr, "machlator: no app bundle found at %s\n", opt.target.c_str());
         return 1;
     }
     const BundleInfo info = read_bundle_info(bundle);
@@ -297,9 +311,31 @@ int main(int argc, char** argv) {
         const unsigned long long v = std::strtoull(mb, nullptr, 10);
         if (v > 0) darwin_set_reported_memory(static_cast<uint64_t>(v) << 20);
     }
+    // The launcher's Debug tab is the Android app's; on Linux the same diagnostics are reachable from the environment:
+    // GPU profiling, driver shader statistics, and the present brightness probe, which copies an 8x8 grid of the
+    // swapchain image back and logs its luma (min/avg/max, black frames, "presented without being rendered") every
+    // 10 s. Added for a macOS game whose picture stays black while presents and draws are reported (No Man's Sky,
+    // mac-experiment/recon/03-boot-log.md): the probe tells a black *content* from a broken *display* path.
+    if (const char* pd = std::getenv("MACHLATOR_PERF_DIAG")) cfg.perf_diagnostics = (pd[0] != '\0' && pd[0] != '0');
 
     std::fprintf(stderr, "machlator: %s (%s) %ux%u, data %s, log %s\n", bundle.c_str(), id.c_str(), cfg.width,
                  cfg.height, data_dir.c_str(), log_file.c_str());
+
+    // Select the MetalFX temporal upscaler backend (Linux counterpart of the Android launcher's setting):
+    //   sgsr2 / 1 = Snapdragon Game Super Resolution 2 (2-pass compute; 4x faster than FSR 3.1 on Adreno)
+    //   fsr3  / 2 = AMD FSR 3.1 (8-pass compute, current default)
+    //   fsr4  / 3 = FSR 3.1 + INT8 network
+    if (const char* up = std::getenv("MACHLATOR_MTLFX_UPSCALER"); up && *up) {
+        if (std::strcmp(up, "sgsr2") == 0 || std::strcmp(up, "1") == 0) {
+            machlator::gfx::metal::set_mtlfx_upscaler(1u);
+        } else if (std::strcmp(up, "fsr3") == 0 || std::strcmp(up, "2") == 0) {
+            machlator::gfx::metal::set_mtlfx_upscaler(2u);
+        } else if (std::strcmp(up, "fsr4") == 0 || std::strcmp(up, "3") == 0) {
+            machlator::gfx::metal::set_mtlfx_upscaler(3u);
+        } else {
+            std::fprintf(stderr, "machlator: unknown MACHLATOR_MTLFX_UPSCALER='%s' (expected sgsr2|fsr3|fsr4)\n", up);
+        }
+    }
 
     struct sigaction sa{};
     sa.sa_handler = on_quit_signal;
@@ -309,6 +345,7 @@ int main(int argc, char** argv) {
 
     window.start_input_thread();
     start_gamepad_thread();
+    machlator::linux_host::init_host_net();
     machlator::linux_host::cloud_pull(data_dir);
     machlator::game::set_game_end_hook(&machlator::linux_host::cloud_push);
     const int rc = machlator::game::run_game(cfg);

@@ -599,6 +599,11 @@ struct GfxFixedState {
                 cbas[i].blendEnable = VK_FALSE;
             }
         }
+        // Diagnostic (2026-12-17, No Man's Sky's black screen): MACHLATOR_NO_BLEND=1 turns blending off for every
+        // pipeline, so a draw whose fragment colour is there but whose alpha is 0 still reaches the framebuffer.
+        if (g_no_blend) {
+            for (uint32_t i = 0; i < n_color; ++i) cbas[i].blendEnable = VK_FALSE;
+        }
         cb.attachmentCount = n_color;
         cb.pAttachments = n_color ? cbas.data() : nullptr;
         // Framebuffer fetch pass with rasterization order access (the subpass has the matching flag): input

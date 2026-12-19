@@ -265,6 +265,45 @@ private fun testIcns() {
     check("icns with a chunk past the end", Icns.bestPng(bad) == null)
     val zero = "icns".toByteArray() + be32(16) + "ic07".toByteArray() + be32(0)
     check("icns with a zero-length chunk ends", Icns.bestPng(zero) == null)
+
+    fun chunk(type: String, data: ByteArray) = type.toByteArray() + be32(data.size + 8) + data
+    fun icns(vararg c: ByteArray): ByteArray {
+        val body = c.fold(ByteArray(0)) { a, b -> a + b }
+        return "icns".toByteArray() + be32(body.size + 8) + body
+    }
+    // One plane of n equal bytes, packed in runs of up to 130.
+    fun run(value: Int, n: Int): ByteArray {
+        var out = ByteArray(0)
+        var left = n
+        while (left > 0) {
+            val k = if (left > 130 && left - 130 < 3) 127 else minOf(left, 130)
+            out += byteArrayOf((0x80 + k - 3).toByte(), value.toByte())
+            left -= k
+        }
+        return out
+    }
+    fun decode(p: Icns.Picture?): java.awt.image.BufferedImage? =
+        p?.let { javax.imageio.ImageIO.read(java.io.ByteArrayInputStream(it.png)) }
+    val n128 = 128 * 128
+    val mask = ByteArray(n128) { if (it < 128) 0 else 0xFF.toByte() }
+    val it32 = chunk("it32", ByteArray(4) + run(0x11, n128) + run(0x22, n128) + run(0x33, n128))
+    val big = decode(Icns.bestPng(icns(it32, chunk("t8mk", mask))))
+    eq("it32: size", big?.width to big?.height, 128 to 128)
+    eq("it32: colour", big?.getRGB(5, 5)?.let { "%08x".format(it) }, "ff112233")
+    eq("it32: the mask is its alpha", big?.getRGB(5, 0)?.ushr(24), 0)
+    // Bytes as they are: 32 x 32 in pieces of 128, no mask: opaque.
+    val literal = ByteArray(3 * 1024) { (it % 251).toByte() }
+    val packed = (0 until literal.size step 128).fold(ByteArray(0)) { a, o -> a + byteArrayOf(127) + literal.copyOfRange(o, o + 128) }
+    val small = decode(Icns.bestPng(icns(chunk("il32", packed))))
+    eq("il32: a pixel", small?.getRGB(7, 3)?.let { "%08x".format(it) },
+        "ff%02x%02x%02x".format((103 % 251), (1024 + 103) % 251, (2048 + 103) % 251))
+    val argb = decode(Icns.bestPng(icns(chunk("ic04", "ARGB".toByteArray() + run(0x80, 256) + run(1, 256) + run(2, 256) + run(3, 256)))))
+    eq("ic04: a pixel", argb?.getRGB(1, 1)?.let { "%08x".format(it) }, "80010203")
+    check("it32 cut short", Icns.bestPng(icns(it32.copyOf(60).also { be32(60).copyInto(it, 4) })) == null)
+    val png = Icns.bestPng(icns(it32))!!.png
+    check("a PNG called .icns", Icns.bestPng(png)?.width == 128)
+    check("a larger PNG is taken first", Icns.bestPng(icns(chunk("il32", packed), chunk("ic07", png)))?.png.contentEquals(png))
+    check("describe", Icns.describe(icns(it32)).startsWith("it32:"), Icns.describe(icns(it32)))
 }
 
 fun main(args: Array<String>) {

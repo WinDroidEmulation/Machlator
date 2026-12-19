@@ -216,6 +216,7 @@ class MainActivity : Activity() {
     private lateinit var driversBox: LinearLayout
     private lateinit var tuDebugValue: TextView
     private lateinit var tuDebugExtra: EditText
+    private lateinit var envVarsField: EditText
     private lateinit var turboSelect: (Int) -> Unit
     private lateinit var lsfgStatusText: TextView
     private lateinit var debugBody: LinearLayout
@@ -536,6 +537,7 @@ class MainActivity : Activity() {
             .putString(LogStorage.KEY_TU_DEBUG_EXTRA, tuDebugExtraText().trim())
             .putString(LogStorage.KEY_TU_AUTOTUNE, tuAutotune)
             .putString(LogStorage.KEY_IR3_DEBUG, ir3Debug)
+            .putString(LogStorage.KEY_ENV_VARS, envVarsText())
             .apply()
         val trimmedMac = macAddress.trim()
         if (isMacAddress(trimmedMac)) {
@@ -553,8 +555,122 @@ class MainActivity : Activity() {
 
     private fun tuDebugString(): String = TuDebugFlags.join(tuFlags, tuDebugExtraText())
 
+    /** The debug tab's environment variables: its field once that page exists, the stored text until then. */
+    private fun envVarsText(): String =
+        if (::envVarsField.isInitialized) envVarsField.text.toString().trim()
+        else prefs().getString(LogStorage.KEY_ENV_VARS, "") ?: ""
+
     /** The game's folder: the library entry's (another folder = add the game again in the library). */
     private fun gameRootPath(): String = game.dataRoot.trim()
+
+    /** A runtime switch the debug variables window offers: the line it puts in the variables field, and what it does. */
+    private class RuntimeSwitch(val name: String, val value: String, val hint: String)
+
+    private fun runtimeSwitches(): List<Pair<String, List<RuntimeSwitch>>> = listOf(
+        tr("Saves", "Сохранения", "Збереження") to listOf(
+            RuntimeSwitch("MACHLATOR_CLOUD_SAVES", "off", tr(
+                "Turns off the download of the game's Steam Cloud saves before a start with Steam (on by default).",
+                "Выключает скачивание сохранений игры из Steam Cloud перед запуском через Steam (по умолчанию включено).",
+                "Вимикає завантаження збережень гри зі Steam Cloud перед запуском через Steam (типово увімкнено)."))),
+        tr("Shaders", "Шейдеры", "Шейдери") to listOf(
+            RuntimeSwitch("MACHLATOR_SHADER_AUDIT", "1", tr(
+                "The shader translator's warnings in the log, and each such shader's AIR and SPIR-V in the dump folder.",
+                "Предупреждения переводчика шейдеров в лог, а AIR и SPIR-V каждого такого шейдера — в папку дампов.",
+                "Попередження перекладача шейдерів у лог, а AIR і SPIR-V кожного такого шейдера — до теки дампів.")),
+            RuntimeSwitch("MACHLATOR_AIR_STATIC_INIT_TRACE", "1", tr(
+                "Logs the shaders' static initializers the translator evaluates.",
+                "Пишет в лог статические инициализаторы шейдеров, которые вычисляет переводчик.",
+                "Пише в лог статичні ініціалізатори шейдерів, які обчислює перекладач."))),
+        tr("Picture checks", "Проверка картинки", "Перевірка картинки") to listOf(
+            RuntimeSwitch("MACHLATOR_BINDLESS_FALLBACK", "magenta", tr(
+                "Textures the game samples but never gave show magenta instead of black.",
+                "Текстуры, которые игра читает, но не передала, видны пурпурными, а не чёрными.",
+                "Текстури, які гра читає, але не передала, видно пурпуровими, а не чорними.")),
+            RuntimeSwitch("MACHLATOR_SWAP_CLEAR", "1", tr(
+                "The screen's pass is cleared magenta: what the game never draws over stays magenta.",
+                "Проход вывода на экран очищается пурпурным: всё, что игра не нарисовала, остаётся пурпурным.",
+                "Прохід виводу на екран очищається пурпуровим: усе, що гра не намалювала, лишається пурпуровим.")),
+            RuntimeSwitch("MACHLATOR_NO_DEPTH", "1", tr(
+                "Depth test off for the screen's draws: tells whether a black picture is lost to the depth test.",
+                "Тест глубины выключен для отрисовки на экран: показывает, не теряется ли картинка на тесте глубины.",
+                "Тест глибини вимкнено для малювання на екран: показує, чи не губиться картинка на тесті глибини.")),
+            RuntimeSwitch("MACHLATOR_NO_BLEND", "1", tr(
+                "Blending off: a draw whose alpha is 0 still shows.",
+                "Смешивание выключено: отрисовка с альфой 0 всё равно видна.",
+                "Змішування вимкнено: малювання з альфою 0 однаково видно."))),
+        tr("Memory", "Память", "Пам'ять") to listOf(
+            RuntimeSwitch("MACHLATOR_HEAP_SCAN", "1", tr(
+                "Every ~30 s logs how much of the game's placement heaps holds data (which parts could stay without memory). Costs a short pause each time.",
+                "Примерно раз в 30 с пишет в лог, какая часть куч размещения игры заполнена данными (какие части могли бы обойтись без памяти). Каждый раз даёт короткую паузу.",
+                "Приблизно раз на 30 с пише в лог, яка частина куп розміщення гри заповнена даними (які частини могли б обійтися без пам'яті). Щоразу дає коротку паузу.")),
+            RuntimeSwitch("MACHLATOR_TEXTURE_MAX", "256", tr(
+                "Textures without their largest detail levels: no more than 256 texels a side (write 512 or 1024 for less loss). For games whose textures do not fit the phone's memory: surfaces close by are blurrier.",
+                "Текстуры без самых крупных уровней детализации: не больше 256 точек по стороне (можно вписать 512 или 1024 — потеря меньше). Для игр, чьи текстуры не помещаются в память телефона: поверхности вблизи более размытые.",
+                "Текстури без найбільших рівнів деталізації: не більше 256 точок по стороні (можна вписати 512 або 1024 — втрата менша). Для ігор, чиї текстури не вміщуються в пам'ять телефону: поверхні зблизька більш розмиті.")),
+            RuntimeSwitch("MACHLATOR_SPARSE_HEAPS", "1", tr(
+                "Experimental: the game's placement heaps get memory only where it puts its buffers and textures or first writes (textures laid over each other share it, as on a Mac), not their whole size at once (sparse binding; Turnip). Meant for games that reserve far more than they use (Assassin's Creed Shadows); what only the GPU writes elsewhere in a heap is lost.",
+                "Экспериментально: кучи размещения игры получают память только там, где игра кладёт свои буферы и текстуры или впервые пишет (наложенные друг на друга текстуры делят её, как на Mac), а не сразу на весь размер (sparse; Turnip). Для игр, которые резервируют гораздо больше, чем используют (Assassin's Creed Shadows); то, что пишет в другие места кучи только видеокарта, теряется.",
+                "Експериментально: купи розміщення гри отримують пам'ять лише там, де гра кладе свої буфери й текстури або вперше пише (накладені одна на одну текстури ділять її, як на Mac), а не одразу на весь розмір (sparse; Turnip). Для ігор, які резервують набагато більше, ніж використовують (Assassin's Creed Shadows); те, що пише в інші місця купи лише відеокарта, втрачається.")),
+            RuntimeSwitch("MACHLATOR_SPARSE_SYNC", "1", tr(
+                "Only with MACHLATOR_SPARSE_HEAPS: every change of the game's memory waits until the graphics chip has finished its work. Slower; a test for games that end with a hung graphics chip.",
+                "Только вместе с MACHLATOR_SPARSE_HEAPS: каждое изменение памяти игры ждёт, пока видеокарта закончит свою работу. Медленнее; проверка для игр, которые вылетают из-за зависания видеокарты.",
+                "Лише разом з MACHLATOR_SPARSE_HEAPS: кожна зміна пам'яті гри чекає, поки відеокарта закінчить свою роботу. Повільніше; перевірка для ігор, які вилітають через зависання відеокарти."))),
+        tr("Processor", "Процессор", "Процесор") to listOf(
+            RuntimeSwitch("MACHLATOR_CLOCK_SPIN", "1", tr(
+                "A game thread that waits for the next frame by reading the clock over and over keeps a core busy, as before; without this it sleeps in short steps. To compare load and smoothness.",
+                "Поток игры, который ждёт следующего кадра, непрерывно спрашивая время, занимает ядро целиком, как раньше; без этого он спит короткими шагами. Чтобы сравнить нагрузку и плавность.",
+                "Потік гри, який чекає на наступний кадр, безперервно питаючи час, займає ядро повністю, як раніше; без цього він спить короткими кроками. Щоб порівняти навантаження й плавність."))),
+        "OpenGL" to listOf(
+            RuntimeSwitch("MACHLATOR_GL_PROBE", "1", tr(
+                "A few seconds after the start, makes an OpenGL context through Zink once and logs what it is (works with any game, also one without OpenGL).",
+                "Через несколько секунд после запуска один раз создаёт контекст OpenGL через Zink и пишет в лог, что получилось (работает с любой игрой, даже без OpenGL).",
+                "Через кілька секунд після запуску один раз створює контекст OpenGL через Zink і пише в лог, що вийшло (працює з будь-якою грою, навіть без OpenGL)."))),
+        tr("Crashes", "Падения", "Падіння") to listOf(
+            RuntimeSwitch("MACHLATOR_TRACE_SIGNALS", "1", tr(
+                "Logs every fault the game's own handlers take (for games whose crash handler hangs).",
+                "Пишет в лог каждый сбой, который ловят обработчики самой игры (для игр, у которых зависает свой обработчик падений).",
+                "Пише в лог кожен збій, який ловлять обробники самої гри (для ігор, у яких зависає власний обробник падінь)."))),
+    )
+
+    /** The variables field's lines with [name] set to [value] (or removed when null), other lines as they are. */
+    private fun withEnvVar(text: String, name: String, value: String?): String {
+        val lines = text.lines().filter { line ->
+            val l = line.trim().removePrefix("export ").trim()
+            !(l.startsWith("$name=") || l.startsWith("$name ="))
+        }.filter { it.isNotBlank() }.toMutableList()
+        if (value != null) lines += "$name=$value"
+        return lines.joinToString("\n")
+    }
+
+    private fun runtimeSwitchesLabel(): String {
+        val set = LogStorage.parseEnvVars(envVarsText()).map { it.substringBefore('=') }.toSet()
+        val on = runtimeSwitches().flatMap { it.second }.filter { it.name in set }.map { it.name.removePrefix("MACHLATOR_") }
+        return if (on.isEmpty()) tr("Runtime switches: none", "Переключатели рантайма: нет", "Перемикачі рантайму: немає")
+        else tr("Runtime switches: ", "Переключатели рантайма: ", "Перемикачі рантайму: ") + on.joinToString(", ")
+    }
+
+    /** The runtime's switches as check boxes: each one is a line of the variables field. A tick counts at once. */
+    private fun chooseRuntimeSwitchesDialog(label: TextView) {
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val set = LogStorage.parseEnvVars(envVarsText()).associate { it.substringBefore('=') to it.substringAfter('=') }
+        runtimeSwitches().forEachIndexed { i, (title, switches) ->
+            list.addView(ui.label(title, Ui.ACCENT, top = if (i == 0) 0 else 14))
+            for (s in switches) {
+                list.addView(ui.check("${s.name}=${s.value}", s.hint, set[s.name] == s.value) { on ->
+                    envVarsField.setText(withEnvVar(envVarsField.text.toString(), s.name, if (on) s.value else null))
+                    label.text = runtimeSwitchesLabel()
+                    savePrefs()
+                }, ui.full(View(this), 0))
+            }
+        }
+        val box = ui.panel()
+        box.addView(ui.header("", tr("Runtime switches", "Переключатели рантайма", "Перемикачі рантайму")))
+        box.addView(ScrollView(this).apply { addView(list) },
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        val dialog = ui.dialog(this, box)
+        box.addView(ui.primary(tr("Done", "Готово", "Готово")) { dialog.dismiss() }, ui.full(View(this), 12))
+        dialog.show()
+    }
 
     /** The TU_DEBUG flags as check boxes in a window of their own. A tick counts at once; the button only closes. */
     private fun chooseTuDebugDialog() {
@@ -1890,6 +2006,53 @@ class MainActivity : Activity() {
             "Для DEVICE_LOST на Adreno 830 (Snapdragon 8 Elite): indexed draw понад 6144 індекси йде на GPU частинами з " +
             "очікуванням між ними. «Авто» вмикає це лише для Turnip на Adreno 830; «Увімк» — на будь-якому драйвері, " +
             "зокрема Qualcomm. Трохи повільніше."), Ui.DIM, 11f))
+        diag.addView(ui.label(tr("Environment variables", "Переменные окружения", "Змінні оточення"), top = 14))
+        val switchesValue = TextView(this).apply {
+            setTextColor(Ui.ACCENT2)
+            textSize = 13f
+            typeface = Ui.MEDIUM
+        }
+        val switchesField = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(48)
+            background = RoundDrawable(Ui.BG_DEEP, Ui.LINE, dp(1).toFloat(), dp(12).toFloat())
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            addView(switchesValue, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            addView(TextView(this@MainActivity).apply {
+                text = "▾"
+                setTextColor(Ui.MUTED)
+                textSize = 15f
+                setPadding(dp(10), 0, 0, 0)
+            })
+            ui.tappable(this, 12f)
+            ui.once(this) { chooseRuntimeSwitchesDialog(switchesValue) }
+        }
+        diag.addView(switchesField, ui.full(View(this), 6))
+        diag.addView(ui.body(tr("Tap to choose the runtime's switches; each one is a line of the field below. Other variables are typed there.",
+            "Нажмите, чтобы выбрать переключатели рантайма; каждый — строка в поле ниже. Другие переменные вписываются туда.",
+            "Натисніть, щоб вибрати перемикачі рантайму; кожен — рядок у полі нижче. Інші змінні вписуються туди."), Ui.DIM, 11f))
+        envVarsField = ui.input(prefs().getString(LogStorage.KEY_ENV_VARS, "") ?: "").apply {
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            isSingleLine = false
+            minLines = 2
+            maxLines = 8
+            gravity = Gravity.TOP or Gravity.START
+            hint = "MACHLATOR_SHADER_AUDIT=1"
+            setOnFocusChangeListener { _, focused -> if (!focused) { savePrefs(); switchesValue.text = runtimeSwitchesLabel() } }
+        }
+        diag.addView(envVarsField)
+        switchesValue.text = runtimeSwitchesLabel()
+        diag.addView(ui.body(tr("One NAME=value a line, set for this game's process at its start, after the ones of its " +
+            "launch script. For the runtime's own diagnostic switches (MACHLATOR_...) and the driver's. Only in debug " +
+            "mode; every value goes into the log.",
+            "По одной ИМЯ=значение в строке, ставятся процессу этой игры при запуске, после переменных её скрипта " +
+                "запуска. Для диагностических переключателей рантайма (MACHLATOR_...) и драйвера. Только в режиме " +
+                "отладки; каждое значение пишется в лог.",
+            "По одній НАЗВА=значення в рядку, ставляться процесу цієї гри під час запуску, після змінних її скрипта " +
+                "запуску. Для діагностичних перемикачів рантайму (MACHLATOR_...) і драйвера. Лише в режимі " +
+                "налагодження; кожне значення пишеться в лог."), Ui.DIM, 11f))
         debugBody.addView(diag, ui.panelLp())
 
         val tu = ui.panel(Ui.ACCENT)
@@ -2063,6 +2226,23 @@ class MainActivity : Activity() {
                 "спрятано. ВКЛЮЧЕНО — порядок, который Unity берёт для GPU Apple, без сортировки; только для сравнения.",
                 "Для звичайної гри залиште ВИМКНЕНИМ: спершу малюється близьке, і GPU не витрачає сили на те, що за ним " +
                 "сховане. УВІМКНЕНО — порядок, який Unity бере для GPU Apple, без сортування; лише для порівняння."))
+        flagToggle(ab, MachlatorJni.EXP_HEAP_TEXTURES, tr("Textures in the game's heap memory",
+            "Текстуры в памяти пулов игры", "Текстури в пам'яті пулів гри"),
+            tr("Saves memory in games that keep textures in their own memory pools (Metal placement heaps): such a " +
+                "texture is put inside the pool, where the game placed it, as on a Mac, instead of getting extra memory " +
+                "next to the pool. Up to about half a gigabyte less in Assassin's Creed Shadows. These textures lose " +
+                "the GPU's compression, so the game may run a little slower. If you see squares of garbage or wrong " +
+                "textures, turn it off. The log line \"Placement heap textures in heap memory\" shows how much it saved.",
+                "Экономит память в играх, которые держат текстуры в собственных пулах памяти (Metal placement heaps): " +
+                "такая текстура кладётся внутрь пула, туда, куда её поставила игра, как на Mac, а не получает " +
+                "отдельную память рядом с пулом. В Assassin's Creed Shadows это до полугигабайта. Эти текстуры теряют " +
+                "сжатие GPU, поэтому игра может работать чуть медленнее. Если видны квадраты мусора или неправильные " +
+                "текстуры, выключите. Сколько сэкономлено, видно в логе в строке \"Placement heap textures in heap memory\".",
+                "Заощаджує пам'ять в іграх, які тримають текстури у власних пулах пам'яті (Metal placement heaps): " +
+                "така текстура кладеться всередину пулу, туди, куди її поставила гра, як на Mac, а не отримує окрему " +
+                "пам'ять поруч із пулом. В Assassin's Creed Shadows це до пів гігабайта. Ці текстури втрачають стиснення " +
+                "GPU, тому гра може працювати трохи повільніше. Якщо видно квадрати сміття або неправильні текстури, " +
+                "вимкніть. Скільки заощаджено, видно в лозі в рядку \"Placement heap textures in heap memory\"."))
         flagToggle(ab, MachlatorJni.EXP_GAME_MOLTENVK, tr("Vulkan games through their MoltenVK",
             "Игры на Vulkan через их MoltenVK", "Ігри на Vulkan через їхній MoltenVK"),
             tr("Leave OFF for normal play: a Mac game written for Vulkan (with MoltenVK in it) then draws straight with the " +
@@ -2547,7 +2727,12 @@ class MainActivity : Activity() {
         // pipelines are compiled, not on this page), then the game starts with Valve's client or, if the player chooses,
         // offline. Only a Steam install shows the switch, so only one starts with Steam (a stored "on" of another game is kept).
         val steamApp = if (steamMode && !psoWarmupOnly && canUseSteamMode()) steamAppId() else 0
-        startGameNow(psoWarmupOnly, gameRoot, exe, driver, mesa, dbg, logFile, dataDir, steamApp)
+        // Steam Cloud saves downloaded before every start with Steam (owner, 2026-12-18: on by default on Android; the
+        // debug switch MACHLATOR_CLOUD_SAVES=off turns it off): the runtime needs the game's save rules, which the
+        // launcher's own Steam session reads meanwhile.
+        val cloudSaves = steamApp > 0 && !(dbg && "MACHLATOR_CLOUD_SAVES=off" in LogStorage.parseEnvVars(envVarsText()))
+        if (cloudSaves) SteamStore.writeCloudRules(this, steamApp, dataDir)
+        startGameNow(psoWarmupOnly, gameRoot, exe, driver, mesa, dbg, logFile, dataDir, steamApp, cloudSaves)
     }
 
     /** The game came from the Mac App Store (has Contents/_MASReceipt or exited with 173): it checks a receipt at start. */
@@ -2604,12 +2789,13 @@ class MainActivity : Activity() {
     }
 
     private fun startGameNow(psoWarmupOnly: Boolean, gameRoot: String, exe: File, driver: DriverStore.Driver?, mesa: Boolean,
-                             dbg: Boolean, logFile: File, dataDir: File, steamApp: Int) {
+                             dbg: Boolean, logFile: File, dataDir: File, steamApp: Int, cloudSaves: Boolean = false) {
         // EXPERIMENTAL (branch experimental/steam): downloads from the stores make way for the game.
         StoreJob.pauseForGame(this)
         val intent = Intent(this, GameActivity::class.java).apply {
             // > 0: the game screen signs the Steam host in for this app before the runtime starts.
             putExtra(GameActivity.EXTRA_STEAM_APP_ID, steamApp)
+            putExtra(GameActivity.EXTRA_STEAM_CLOUD_SAVES, cloudSaves)
             putExtra(GameActivity.EXTRA_GAME_ROOT, gameRoot)
             putExtra(GameActivity.EXTRA_GAME_ID, game.id)
             putExtra(GameActivity.EXTRA_PROFILE_ID, game.profileId)
@@ -2630,6 +2816,7 @@ class MainActivity : Activity() {
             putExtra(GameActivity.EXTRA_TU_DEBUG, if (dbg) tuDebugString() else "")
             putExtra(GameActivity.EXTRA_TU_AUTOTUNE, if (dbg && mesa) tuAutotune else "")
             putExtra(GameActivity.EXTRA_IR3_DEBUG, if (dbg && mesa) ir3Debug else "")
+            putExtra(GameActivity.EXTRA_ENV_VARS, if (dbg) LogStorage.parseEnvVars(envVarsText()).toTypedArray() else emptyArray())
             putExtra(GameActivity.EXTRA_GPU_TURBO, live.gpuTurbo)
             putExtra(GameActivity.EXTRA_PERF_DIAG, dbg && perfDiag)
             putExtra(GameActivity.EXTRA_GPU_BREADCRUMBS, dbg && gpuBreadcrumbs)

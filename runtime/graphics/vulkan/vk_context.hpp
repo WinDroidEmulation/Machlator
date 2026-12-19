@@ -53,6 +53,12 @@ struct VkAllocatedBuffer {
     VkDeviceSize bound_offset = 0;
     VkDeviceSize memory_bytes = 0;  // size of `memory` (at least alloc_bytes: it may come from a larger released buffer)
     uint32_t mem_type = UINT32_MAX;
+    // A sparse placement heap's buffer (MemoryPlacement::sparse): every such buffer has device addresses of its own over
+    // the memory it shares with the heap's others. alias_addr names its first byte by heap and offset instead, so
+    // overlaps between them can be told (0: device_address does). sparse_span: it covers half the heap or more and
+    // backs nothing itself, so what the GPU is to write through it needs memory first (heapmem::back_range).
+    uint64_t alias_addr = 0;
+    bool sparse_span = false;
 };
 
 struct VkAllocatedImage {
@@ -80,6 +86,9 @@ struct MemoryPlacement {
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkDeviceSize offset = 0;
     void* mapped = nullptr;  // host address of `offset` (set for buffers that asked for host-visible memory)
+    bool sparse = false;     // a sparse buffer the placer bound itself (memory / offset unused)
+    uint64_t alias_addr = 0;   // ... VkAllocatedBuffer::alias_addr
+    bool sparse_span = false;  // ... VkAllocatedBuffer::sparse_span
 };
 struct MemoryPlaceRequest {
     uint64_t handle = 0;  // the new VkBuffer / VkImage
@@ -89,11 +98,28 @@ struct MemoryPlaceRequest {
     bool need_map = false;            // host-visible memory was asked for: `mapped` must be set
     bool prefers_dedicated = false;   // VkMemoryDedicatedRequirements of an image (a hint)
     bool requires_dedicated = false;  // ... (placing it is not allowed)
+    bool sparse = false;              // made as a sparse buffer (MemoryPlacer::sparse said so): only the placer binds it
+};
+// Set by the caller around create_image (this thread only): the image is made with VK_IMAGE_COMPRESSION_DISABLED_EXT
+// where the device has VK_EXT_image_compression_control (VkContext::can_disable_image_compression). For an image bound
+// over memory other resources write too (a Metal placement heap's texture placed at the game's offset): Adreno's
+// compression keeps metadata of its own, which such writes would leave stale.
+extern thread_local bool t_image_uncompressed;
+struct UncompressedImageScope {
+    bool prev;
+    explicit UncompressedImageScope(bool on) : prev(t_image_uncompressed) { t_image_uncompressed = on; }
+    ~UncompressedImageScope() { t_image_uncompressed = prev; }
+    UncompressedImageScope(const UncompressedImageScope&) = delete;
+    UncompressedImageScope& operator=(const UncompressedImageScope&) = delete;
 };
 struct MemoryPlacer {
     bool (*place)(void* ctx, const MemoryPlaceRequest& r, MemoryPlacement& out) = nullptr;
     void (*cancel)(void* ctx, uint64_t handle) = nullptr;
     void* ctx = nullptr;
+    // Asked by create_buffer before the buffer exists: true = make it a sparse buffer (sparse binding, residency,
+    // aliased), which `place` binds itself (VkContext::sparse_heaps). If `place` then refuses it, create_buffer makes
+    // the buffer again without the flags. Null: never.
+    bool (*sparse)(void* ctx) = nullptr;
 };
 
 class VkContext {
@@ -137,6 +163,8 @@ public:
     bool present(uint32_t image_idx, VkSemaphore wait_sem, VkResult* out_result = nullptr);
     // VK_EXT_filter_cubic is on: samplers may use VK_FILTER_CUBIC_EXT with formats that have the feature bit.
     bool has_filter_cubic() const { return has_filter_cubic_; }
+    // Vulkan 1.2 drawIndirectCount is on and vkCmdDraw(Indexed)IndirectCount resolved (Metal indirect command buffers).
+    bool has_draw_indirect_count() const { return has_draw_indirect_count_ && vkCmdDrawIndirectCount && vkCmdDrawIndexedIndirectCount; }
     // VK_GOOGLE_display_timing is on: presents carry ids and a "Display timing" line reports their times on screen.
     bool has_display_timing() const { return has_display_timing_; }
     // The swapchain's refresh cycle (vkGetRefreshCycleDurationGOOGLE), ns; 0 = unknown.
@@ -188,6 +216,18 @@ public:
         // atomic views of RG32Uint textures); VK_FORMAT_UNDEFINED for none.
         VkFormat extra_view_format = VK_FORMAT_UNDEFINED);
     void destroy_image(VkAllocatedImage& img);
+    // A 2D image of one mip and one layer in LINEAR tiling (DRM format modifier 0) on a dedicated allocation exported
+    // as a dma-buf, for another API on this GPU to draw into (graphics/gl: the host's GL). `fd` is the caller's to
+    // close; `pitch` the bytes between rows. Created in VK_IMAGE_LAYOUT_UNDEFINED. False when dma_buf_export() is off
+    // or the driver refuses.
+    struct DmaBuf {
+        int fd = -1;
+        uint64_t offset = 0;
+        uint64_t pitch = 0;
+    };
+    bool create_dmabuf_image(uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage,
+                             VkAllocatedImage& out_img, DmaBuf& out_buf);
+    bool dma_buf_export() const { return has_dmabuf_export_; }
     // A 2D image of one mip and one layer in LINEAR tiling over the bytes of `buf` from `offset`, rows `row_pitch`
     // bytes apart (Metal -[MTLBuffer newTextureWithDescriptor:offset:bytesPerRow:]): bound to the buffer's own memory,
     // so writes through either are seen by the other. Created in VK_IMAGE_LAYOUT_PREINITIALIZED (its texels are the
@@ -205,6 +245,36 @@ public:
     void* map_block(VkDeviceMemory mem, VkDeviceSize size);  // the whole block; nullptr on failure
     void free_block(VkDeviceMemory mem, VkDeviceSize size, bool mapped);
     VkDeviceSize buffer_image_granularity() const { return buffer_image_granularity_; }
+
+    // Metal placement heaps backed only where the game places buffers (launcher runtime switch
+    // MACHLATOR_SPARSE_HEAPS=1, read in init()): on when the driver offers sparse buffers with aliased residency on the
+    // graphics queue and placed memory maps (VK_EXT_map_memory_placed); its features are enabled only then.
+    bool sparse_heaps() const { return sparse_heaps_; }
+    // Alignment of an address map_block_at() may map at (minPlacedMemoryMapAlignment).
+    VkDeviceSize placed_map_alignment() const { return placed_map_align_; }
+    // Maps the whole of `mem` at `addr` (MAP_FIXED over what is there, e.g. an anonymous reservation of the caller).
+    bool map_block_at(VkDeviceMemory mem, VkDeviceSize size, void* addr);
+    // Undoes map_block_at: the range becomes inaccessible anonymous memory, still reserved (the caller unmaps it).
+    void unmap_block_at(VkDeviceMemory mem, VkDeviceSize size);
+    // unmap_block_at() leaves the address range reserved (VK_MEMORY_UNMAP_RESERVE_BIT_EXT): without it another mapping
+    // could land inside the caller's reservation, so nothing may be unmapped while the reservation is in use.
+    bool unmap_keeps_reservation() const { return unmap_reserve_; }
+    // One range of a sparse buffer, or of a sparse-binding image's opaque memory (`image` set, `buffer` null), bound to
+    // `memory` (VK_NULL_HANDLE: unbound) at memory_offset.
+    struct SparseBufferBind {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceSize resource_offset = 0, size = 0;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkDeviceSize memory_offset = 0;
+        VkImage image = VK_NULL_HANDLE;
+    };
+    // vkQueueBindSparse on the graphics queue (takes queue_mutex()). Ordered before the command buffers submitted after
+    // it on that queue (Turnip on KGSL: an aux command in the GPU's queue). Sorts `binds` by resource.
+    bool bind_sparse_buffers(std::vector<SparseBufferBind>& binds);
+    // The number of the command buffer being submitted (the Metal layer's), so a bind's place among them is known.
+    void note_submit(uint64_t seq) { submit_mark_.store(seq, std::memory_order_relaxed); }
+    // After a lost device: the binds queued since command buffer `finished`, the last one the GPU is known to have ended.
+    void log_recent_binds(uint64_t finished);
 
     // Device memory sub-allocation (GpuAllocator, docs/runtime-audit.md M1 + M3): buffers and images that no placer
     // took get a range of a shared block instead of a vkAllocateMemory of their own, and dedicated memory is freed on
@@ -437,6 +507,14 @@ public:
     PFN_vkGetShaderModuleIdentifierEXT get_module_identifier() const { return get_module_identifier_; }
     // VK_EXT_image_compression_control enabled for its query only (nullptr = unavailable).
     PFN_vkGetImageSubresourceLayout2EXT get_image_layout2() const { return has_img_compression_query_ ? get_image_layout2_ : nullptr; }
+    // VK_EXT_image_compression_control is on: t_image_uncompressed can take an image's compression out.
+    bool can_disable_image_compression() const { return has_img_compression_query_; }
+    // Memory requirements of an uncompressed optimal-tiling image as create_image would make it under
+    // t_image_uncompressed (a throw-away image is created and destroyed; no memory is allocated). False when the
+    // device cannot make it.
+    bool uncompressed_image_requirements(VkImageType type, VkFormat format, VkExtent3D extent, uint32_t mips,
+                                         uint32_t layers, VkSampleCountFlagBits samples, VkImageUsageFlags usage,
+                                         VkImageCreateFlags flags, VkMemoryRequirements& out);
     // VK_AMD_buffer_marker enabled: vkCmdWriteBufferMarkerAMD, allowed inside a render pass (null when not enabled).
     PFN_vkCmdWriteBufferMarkerAMD write_buffer_marker() const { return write_buffer_marker_; }
     // The driver the runtime was developed against (Mesa Turnip). Used only to leave its shaders exactly as they
@@ -526,6 +604,18 @@ private:
     VkDevice device_ = VK_NULL_HANDLE;
     VkQueue graphics_queue_ = VK_NULL_HANDLE;
     std::mutex queue_mtx_;
+    struct BindNote {
+        uint64_t after = 0;  // queued after this command buffer
+        int64_t ns = 0;
+        uint32_t buffers = 0, images = 0, bound = 0, unbound = 0;
+        uint64_t bytes = 0;
+    };
+    std::atomic<uint64_t> submit_mark_{0};
+    std::mutex bind_notes_mtx_;
+    std::vector<BindNote> bind_notes_;  // ring
+    uint64_t bind_note_count_ = 0;
+    VkFence bind_idle_fence_ = VK_NULL_HANDLE;  // MACHLATOR_SPARSE_SYNC=1 (queue_mtx_)
+    std::atomic<uint64_t> bind_idle_waits_{0}, bind_idle_ns_{0}, bind_idle_late_{0};
     uint32_t graphics_qf_ = 0;
     VkCommandPool command_pool_ = VK_NULL_HANDLE;
     VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
@@ -569,6 +659,7 @@ private:
     float max_sampler_aniso_ = 1.0f;
     bool update_unused_while_pending_ = false;
     bool has_mirror_clamp_ = false;
+    bool has_draw_indirect_count_ = false;
     bool has_headless_ = false;
     bool has_swapchain_colorspace_ = false;  // VK_EXT_swapchain_colorspace (instance): HDR / wide-gamut color spaces
     bool surface_formats_logged_ = false;    // every format / color space of the surface, logged at the first swapchain
@@ -586,6 +677,12 @@ private:
     bool has_exec_props_ = false;
     bool has_gpl_ = false;
     bool has_image_atomic64_ = false;
+    bool has_dmabuf_export_ = false;
+    bool sparse_heaps_ = false;              // see sparse_heaps()
+    VkDeviceSize placed_map_align_ = 4096;   // see placed_map_alignment()
+    PFN_vkVoidFunction map_memory2_ = nullptr;    // vkMapMemory2KHR (own structures in vk_context.cpp: older headers)
+    PFN_vkVoidFunction unmap_memory2_ = nullptr;  // vkUnmapMemory2KHR
+    bool unmap_reserve_ = false;             // VK_MEMORY_UNMAP_RESERVE_BIT_EXT is offered
     bool gpl_fast_linking_ = false;
     bool has_cache_control_ = false;
     bool has_int_dot_ = false;

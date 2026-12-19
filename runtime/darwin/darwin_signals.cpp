@@ -1,5 +1,6 @@
 #include "darwin_abi.hpp"
 
+#include <sys/syscall.h>
 #include <sys/ucontext.h>
 #include <unistd.h>
 
@@ -8,9 +9,13 @@
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <thread>
 
 #include "../core/logger.hpp"
+#include "../game/game_runner.hpp"  // report_fault: the runtime's crash report for a guest-handled fatal signal
 
 extern "C" bool darwin_is_jit_address(uintptr_t addr);  // darwin_memory.cpp
 
@@ -116,18 +121,46 @@ bool is_probe_handler(const DarwinSigaction* act) {
     return h > 1 && !(act->sa_flags & 0x0040 /* SA_SIGINFO */);
 }
 
+// MACHLATOR_TRACE_SIGNALS=1: before a guest crash handler for a fatal signal runs, the runtime writes its own crash
+// report (registers, guest call chain, memory at the registers). Such a handler is installed with a plain
+// handler(int), so it gets no siginfo and cannot say where the fault was; and a handler that hangs instead of writing
+// its own dump leaves nothing behind at all (No Man's Sky 4.70 deadlocks in pthread_mutex_lock inside its
+// HandleSignal). Read once, from darwin_sigaction (never from a signal handler).
+bool trace_guest_faults() {
+    static const bool on = [] {
+        const char* v = std::getenv("MACHLATOR_TRACE_SIGNALS");
+        return v && *v && std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
 // What the guest set for each signal it handles itself (by Linux number), and whether the kernel calls
 // guest_signal_thunk for it (a real handler) or has SIG_DFL / SIG_IGN / something the guest never set.
 DarwinSigaction g_guest_actions[65] = {};
 bool g_guest_thunked[65] = {};
+bool g_trace_logged[65] = {};
 void guest_signal_thunk(int lsig, siginfo_t* info, void* uctx);
+void guest_fault_trace_thunk(int lsig, siginfo_t* info, void* uctx);
+// Watches a guest fatal-signal handler that never returns (defined with the handler entry below). Only armed with
+// MACHLATOR_TRACE_SIGNALS=1: darwin_sigaction sets g_watch_guest_handlers.
+void start_guest_handler_watchdog();
+// Set by darwin_sigaction below (never from a handler) and read by the handler entry; the arming is opt-in with
+// the trace. Declared here because the definition is with the handler entry, further down.
+extern std::atomic<bool> g_watch_guest_handlers;
 
 }  // namespace
 
 extern "C" int darwin_sigaction(int sig, const DarwinSigaction* act, DarwinSigaction* oact) {
     int lsig = darwin_sig_to_linux(sig);
     const bool fatal = lsig > 0 && lsig < 65 && runtime_keeps_signal(lsig);
+    // MACHLATOR_TRACE_SIGNALS=1: a plain handler(int) for a fatal signal is wrapped below, so the runtime's crash
+    // report is written before the handler runs (the report says so; the handler itself still runs unchanged).
+    const bool trace_guest = fatal && act && is_probe_handler(act) && trace_guest_faults();
     if (fatal) {
+        if (trace_guest_faults()) {
+            g_watch_guest_handlers.store(true, std::memory_order_relaxed);
+            start_guest_handler_watchdog();  // a guest fatal handler may not return: guest_handler_watchdog
+        }
         const DarwinSigaction previous = g_guest_fatal_actions[lsig];
         if (act) {
             if (!g_runtime_fatal_saved[lsig]) {
@@ -135,6 +168,11 @@ extern "C" int darwin_sigaction(int sig, const DarwinSigaction* act, DarwinSigac
                 g_runtime_fatal_saved[lsig] = true;
             }
             g_guest_fatal_actions[lsig] = *act;
+            if (trace_guest && !g_trace_logged[lsig]) {
+                g_trace_logged[lsig] = true;
+                MLR_LOGI(kTag, "MACHLATOR_TRACE_SIGNALS=1: signal %d (Darwin %d), guest crash handler %p: the "
+                         "runtime's crash report is written before it runs", lsig, sig, act->handler);
+            }
         }
         if (!act || !is_probe_handler(act)) {
             if (act) {
@@ -173,8 +211,9 @@ extern "C" int darwin_sigaction(int sig, const DarwinSigaction* act, DarwinSigac
     if (act) {
         const bool real_handler = reinterpret_cast<uintptr_t>(act->handler) > 1;
         if (real_handler) {
-            lact.sa_sigaction = &guest_signal_thunk;
+            lact.sa_sigaction = trace_guest ? &guest_fault_trace_thunk : &guest_signal_thunk;
             lact.sa_flags = SA_SIGINFO;
+            if (trace_guest) lact.sa_flags |= SA_ONSTACK;  // the report reads the faulting stack, not ours
         } else {
             lact.sa_handler = reinterpret_cast<void (*)(int)>(act->handler);
             lact.sa_flags = 0;
@@ -318,10 +357,85 @@ uint8_t* find_frame_record(ucontext_t* uc, uint32_t want_magic, uint32_t min_siz
 
 std::atomic<uint64_t> g_guest_faults_handled{0};
 
+// --- A guest crash handler that never returns ----------------------------------------------------------------------
+// A guest's own handler for a fatal signal may block for ever: No Man's Sky 4.70's HandleSignal waits in
+// pthread_mutex_lock, and the game then shows a black window with nothing in the log (mac-experiment/recon/01). Two
+// seconds after such a handler was entered, the watchdog writes the runtime's report (when the trace did not already),
+// says the handler did not return and ends the process - a reported crash instead of a hang.
+//
+// Part of MACHLATOR_TRACE_SIGNALS=1: a build without the trace never arms a watch (g_watch_guest_handlers, set from
+// darwin_sigaction), so it can never end a run over a handler that does not come back. A watch is armed only for the
+// signals a handler is likely to wait on for ever (SIGSEGV, SIGBUS, SIGABRT) - a probe handler (SIGILL / SIGTRAP for a
+// CPU-feature test) recovers by siglongjmp and never returns through our frame, so it must not leave one armed. The
+// watch is per thread (a free slot of g_watch): a second thread entering a handler does not overwrite or disarm the
+// first. The handler side only stores a few words and a copy of the siginfo / ucontext (async-signal-safe); the thread
+// itself is started from darwin_sigaction, never from a handler.
+constexpr int64_t kGuestHandlerLimitNs = 2'000'000'000LL;
+constexpr int kMaxWatchedGuestHandlers = 8;
+struct GuestHandlerWatch {
+    std::atomic<int64_t> deadline{0};  // CLOCK_MONOTONIC ns the handler must return by; 0 = free, 1 = being armed
+    std::atomic<int> sig{0};
+    siginfo_t info{};
+    ucontext_t uctx{};
+};
+GuestHandlerWatch g_watch[kMaxWatchedGuestHandlers];
+std::atomic<bool> g_watch_started{false};
+// Set once from darwin_sigaction (never from a handler) when MACHLATOR_TRACE_SIGNALS=1 is on; the handler side reads it
+// to decide whether to arm a watch. An atomic so the handler's thread sees the writer's store.
+std::atomic<bool> g_watch_guest_handlers{false};
+thread_local int t_watch_slot = -1;  // slot arm_guest_handler_watch took on this thread, -1 = none
+
+int64_t monotonic_ns() {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1'000'000'000 + ts.tv_nsec;
+}
+
+void guest_handler_watchdog() {
+    for (;;) {
+        const int64_t now = monotonic_ns();
+        for (int i = 0; i < kMaxWatchedGuestHandlers; ++i) {
+            const int64_t deadline = g_watch[i].deadline.load(std::memory_order_acquire);
+            if (deadline <= 1 || now < deadline) continue;  // 0 = free, 1 = being armed
+            const int sig = g_watch[i].sig.load(std::memory_order_relaxed);
+            machlator::game::report_fault(sig, &g_watch[i].info, &g_watch[i].uctx,
+                                          "  (the guest's crash handler did not return within 2 s: the process is ended "
+                                          "here, the log above is all there is)\n");
+            _exit(128 + sig);
+        }
+        usleep(50 * 1000);
+    }
+}
+
+void start_guest_handler_watchdog() {
+    if (g_watch_started.exchange(true, std::memory_order_acq_rel)) return;
+    std::thread(guest_handler_watchdog).detach();
+}
+
+// Takes a free slot and publishes the deadline last, so the watchdog never reads a half-written entry (1 = claimed).
+void arm_guest_handler_watch(int lsig, siginfo_t* info, void* uctx) {
+    for (int i = 0; i < kMaxWatchedGuestHandlers; ++i) {
+        int64_t expect = 0;
+        if (!g_watch[i].deadline.compare_exchange_strong(expect, 1, std::memory_order_acq_rel)) continue;
+        g_watch[i].sig.store(lsig, std::memory_order_relaxed);
+        if (info) std::memcpy(&g_watch[i].info, info, sizeof(siginfo_t));
+        if (uctx) std::memcpy(&g_watch[i].uctx, uctx, sizeof(ucontext_t));
+        t_watch_slot = i;
+        g_watch[i].deadline.store(monotonic_ns() + kGuestHandlerLimitNs, std::memory_order_release);
+        return;
+    }
+}
+
+void disarm_guest_handler_watch() {
+    if (t_watch_slot < 0) return;
+    g_watch[t_watch_slot].deadline.store(0, std::memory_order_release);
+    t_watch_slot = -1;
+}
+
 // Entry of every guest signal handler (darwin_sigaction): the handler gets the Darwin signal number and, with
 // SA_SIGINFO, Darwin's siginfo_t and a ucontext_t with the interrupted thread's registers (read-only: what the handler
 // changes there is not written back; only faults in JIT code are resumed from a changed context, guest_fault_dispatch).
-void guest_signal_thunk(int lsig, siginfo_t* info, void* uctx) {
+void call_guest_handler(int lsig, siginfo_t* info, void* uctx) {
     if (lsig <= 0 || lsig >= 65) return;
     const DarwinSigaction act = g_guest_actions[lsig];
     if (reinterpret_cast<uintptr_t>(act.handler) <= 1) return;
@@ -331,8 +445,16 @@ void guest_signal_thunk(int lsig, siginfo_t* info, void* uctx) {
     }
     const int saved_errno = errno;
     const int dsig = linux_sig_to_darwin(lsig);
+    // Armed only with MACHLATOR_TRACE_SIGNALS=1 (g_watch_guest_handlers), and only for the signals a guest handler
+    // is likely to wait on for ever (No Man's Sky's HandleSignal does it on SIGSEGV): a probe handler (SIGILL /
+    // SIGTRAP for a CPU-feature test) recovers by siglongjmp and never comes back through this frame, so it must not
+    // leave a watch armed.
+    const bool watched = g_watch_guest_handlers.load(std::memory_order_relaxed) &&
+                         (lsig == SIGSEGV || lsig == SIGBUS || lsig == SIGABRT);
     if (!(act.sa_flags & 0x0040 /* SA_SIGINFO */)) {
+        if (watched) arm_guest_handler_watch(lsig, info, uctx);
         reinterpret_cast<void (*)(int)>(act.handler)(dsig);
+        if (watched) disarm_guest_handler_watch();
         errno = saved_errno;
         return;
     }
@@ -377,8 +499,30 @@ void guest_signal_thunk(int lsig, siginfo_t* info, void* uctx) {
 #else
     (void)uctx;
 #endif
+    if (watched) arm_guest_handler_watch(lsig, info, uctx);
     reinterpret_cast<void (*)(int, DarwinSiginfo*, DarwinUcontext*)>(act.handler)(dsig, &dinfo, &duc);
+    if (watched) disarm_guest_handler_watch();
     errno = saved_errno;
+}
+
+// The kernel's entry for a guest handler: the handler alone (as before).
+void guest_signal_thunk(int lsig, siginfo_t* info, void* uctx) { call_guest_handler(lsig, info, uctx); }
+
+// The kernel's entry with MACHLATOR_TRACE_SIGNALS=1 (darwin_sigaction): the runtime's crash report first, then the
+// guest's handler, unchanged. A fault in JIT code the guest turns into an exception is handled as without the trace
+// (Mono's NullReferenceException), not reported. A handler that hangs (No Man's Sky's does) leaves the report.
+void guest_fault_trace_thunk(int lsig, siginfo_t* info, void* uctx) {
+    if (guest_fault_dispatch(lsig, info, uctx)) return;
+    // One report per signal number: a game's own probes (SIGILL for CPU features, HttpClient and PlayFab take
+    // one each) repeat, and each report costs a few hundred lines and a stack walk - after the first, the
+    // guest's handler gets its signals as it always did.
+    static std::atomic<bool> s_reported[65];
+    if (lsig > 0 && lsig < 65 && !s_reported[lsig].exchange(true, std::memory_order_acq_rel)) {
+        machlator::game::report_fault(lsig, info, uctx,
+                                     "  (the guest's own crash handler runs after this report: if it does not return, "
+                                     "nothing else is written)\n");
+    }
+    call_guest_handler(lsig, info, uctx);
 }
 }  // namespace
 

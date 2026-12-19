@@ -279,6 +279,7 @@ void cb_commit_now(MlrMTLCommandBuffer* cb) {
 // Submission number and the bookkeeping that must follow submission order (first part of the g_submit_mtx section).
 void cb_number_locked(MlrMTLCommandBuffer* cb) MLR_REQUIRES(g_submit_mtx) {
     cb->submit_seq = ++g_next_submit_seq;
+    if (g_vk) g_vk->note_submit(cb->submit_seq);
     g_last_submitted_seq.store(cb->submit_seq, std::memory_order_release);
     g_open_cbs.close(cb->open);  // g_last_submitted_seq covers it now
     enqueue_order::on_commit(cb);

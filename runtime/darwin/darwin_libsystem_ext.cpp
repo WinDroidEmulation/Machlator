@@ -18,6 +18,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/sendfile.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -32,6 +33,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <thread>
 #include <cctype>
 #include <cerrno>
 #include <cstdarg>
@@ -58,6 +63,7 @@ namespace machlator::darwin {
 extern "C" FILE* darwin_fopen(const char* path, const char* mode);
 extern "C" ssize_t darwin_read(int fd, void* buf, size_t n);
 extern "C" int darwin_pthread_attr_set_qos_class_np(DarwinPthreadAttr* attr, int qos, int rel);
+extern "C" int darwin_pthread_create(pthread_t* thread, const DarwinPthreadAttr* attr, void* (*start)(void*), void* arg);
 extern "C" int darwin_pthread_get_qos_class_np(pthread_t thr, int* qos, int* rel);
 extern "C" void darwin_qos_note_main_thread();
 }  // namespace machlator::darwin
@@ -768,6 +774,127 @@ int mach_thread_resume(uint32_t port) {
     return kKernSuccess;
 }
 
+// --- pthread_create_suspended_np ------------------------------------------------------------------------------------
+// Darwin creates the thread with its Mach thread suspended: nothing of the start routine runs until the creator calls
+// thread_resume(pthread_mach_thread_np(t)) (usually after thread_policy_set). Here the thread is created, and before
+// the game's routine it waits on its slot's resume counter, its suspension count set to 1 by the creator before the
+// creator gets the handle back, so a thread_resume made at once is never lost. Until 0.4.62 the name was unresolved
+// (a stub that returned 0 and created nothing): Assassin's Creed Shadows creates its main 'G4' threads so, found no
+// thread and stopped itself ("Failed to create G4 thread", SIGSEGV at 0xdead00000004, 2026-12-18).
+namespace {
+struct SuspendedStart {
+    void* (*fn)(void*);
+    void* arg;
+    std::atomic<uint32_t> ready{0};  // 1: slot and gen are set (or the thread is not held: slot stays null)
+    ThreadSlot* slot = nullptr;
+    uint32_t gen = 0;
+};
+
+void* suspended_start(void* p) {
+    auto* st = static_cast<SuspendedStart*>(p);
+    while (st->ready.load(std::memory_order_acquire) == 0) futex_wait(&st->ready, 0);
+    void* (*const fn)(void*) = st->fn;
+    void* const arg = st->arg;
+    ThreadSlot* const slot = st->slot;
+    const uint32_t gen = st->gen;
+    delete st;
+    if (slot) {
+        while (slot->resume_gen.load(std::memory_order_acquire) == gen) futex_wait(&slot->resume_gen, gen);
+    }
+    return fn(arg);
+}
+
+int pthread_create_suspended(pthread_t* thread, const DarwinPthreadAttr* attr, void* (*fn)(void*), void* arg) {
+    auto* st = new SuspendedStart{fn, arg};
+    pthread_t t = 0;
+    const int rc = darwin_pthread_create(&t, attr, &suspended_start, st);
+    if (rc != 0) {
+        delete st;
+        return rc;
+    }
+    const pthread_t host = guest_to_host(t);
+    const auto tid = host ? static_cast<int32_t>(pthread_gettid_np(host)) : 0;
+    {
+        std::lock_guard lock(g_suspend_mtx);
+        if (ThreadSlot* s = tid > 0 ? slot_get(tid) : nullptr) {
+            s->suspend_count = 1;
+            st->slot = s;
+            st->gen = s->resume_gen.load(std::memory_order_acquire);
+        }
+    }
+    const bool held = st->slot != nullptr;
+    st->ready.store(1, std::memory_order_release);  // st belongs to the new thread from here on
+    futex_wake(&st->ready, 1);
+    static std::atomic<uint32_t> s_logged{0};
+    if (s_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+        MLR_LOGI(kTag, "pthread_create_suspended_np(start=%p) from %s -> thread %d, %s", reinterpret_cast<void*>(fn),
+                 caller_text(__builtin_return_address(0)).c_str(), static_cast<int>(tid),
+                 held ? "waits for thread_resume" : "NOT held (no slot for it): runs at once");
+    }
+    if (thread) *thread = t;
+    return 0;
+}
+
+// --- os_unfair_recursive_lock: {os_unfair_lock ourl_lock; uint32_t ourl_count;} -------------------------------------
+// The lock word holds the owner's thread id (its Mach port here), bit 31 set when a thread may sleep on it; ourl_count
+// counts the owner's extra acquisitions. Unresolved until 0.4.62 (stubs: trylock said "busy", lock and unlock did
+// nothing), first called by Assassin's Creed Shadows' static initializers.
+struct RecursiveLock {
+    std::atomic<uint32_t> word;
+    uint32_t count;
+};
+constexpr uint32_t kRlWaiters = 0x80000000u;
+
+bool rl_try(RecursiveLock* l, uint32_t me) {
+    uint32_t cur = l->word.load(std::memory_order_relaxed);
+    if ((cur & ~kRlWaiters) == me) {
+        ++l->count;
+        return true;
+    }
+    uint32_t expected = 0;
+    return l->word.compare_exchange_strong(expected, me, std::memory_order_acquire, std::memory_order_relaxed);
+}
+
+void rl_lock(RecursiveLock* l) {
+    if (!l) return;
+    const auto me = static_cast<uint32_t>(gettid());
+    if (rl_try(l, me)) return;
+    for (;;) {
+        uint32_t cur = l->word.load(std::memory_order_relaxed);
+        if (cur == 0) {
+            // Taken after a wait: others may still sleep on it, so the waiters bit goes with it.
+            if (l->word.compare_exchange_weak(cur, me | kRlWaiters, std::memory_order_acquire, std::memory_order_relaxed)) return;
+            continue;
+        }
+        if (!(cur & kRlWaiters) &&
+            !l->word.compare_exchange_weak(cur, cur | kRlWaiters, std::memory_order_relaxed, std::memory_order_relaxed)) {
+            continue;
+        }
+        futex_wait(&l->word, cur | kRlWaiters);
+    }
+}
+
+void rl_unlock(RecursiveLock* l) {
+    if (!l) return;
+    const auto me = static_cast<uint32_t>(gettid());
+    const uint32_t cur = l->word.load(std::memory_order_relaxed);
+    if ((cur & ~kRlWaiters) != me) {
+        static std::atomic<uint32_t> s_logged{0};
+        if (s_logged.fetch_add(1, std::memory_order_relaxed) < 4) {
+            MLR_LOGW(kTag, "os_unfair_recursive_lock_unlock(%p) by thread %u, held by %u: ignored (macOS would stop the "
+                     "program)", static_cast<void*>(l), me, cur & ~kRlWaiters);
+        }
+        return;
+    }
+    if (l->count > 0) {
+        --l->count;
+        return;
+    }
+    if (l->word.exchange(0, std::memory_order_release) & kRlWaiters) futex_wake(&l->word, 1);
+}
+static_assert(sizeof(RecursiveLock) == 8, "os_unfair_recursive_lock is 8 bytes");
+}  // namespace
+
 namespace {
 int fill_state(const ThreadSlot& s, int flavor, uint32_t* state, uint32_t* count) {
     if (flavor == kArmThreadState64 || flavor == kArmThreadState) {
@@ -1242,6 +1369,117 @@ int fstatfs_impl(int fd, DarwinStatfs* out) {
     std::strncpy(out->f_fstypename, "apfs", sizeof(out->f_fstypename) - 1);
     std::strncpy(out->f_mntonname, "/", sizeof(out->f_mntonname) - 1);
     std::strncpy(out->f_mntfromname, "/dev/disk1s1", sizeof(out->f_mntfromname) - 1);
+    return 0;
+}
+
+// getfsstat(buf, bytes, flags): the mounted volumes; one here, the root. buf null: how many there are.
+int getfsstat_impl(DarwinStatfs* buf, int bytes, int) {
+    if (!buf) return 1;
+    if (bytes < static_cast<int>(sizeof(DarwinStatfs))) return 0;
+    const char* home = std::getenv("HOME");
+    const int fd = ::open(home ? home : "/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return fail_host();
+    const int r = fstatfs_impl(fd, buf);
+    ::close(fd);
+    return r == 0 ? 1 : -1;
+}
+
+int mkstemps_impl(char* tmpl, int suffix) {
+    const size_t n = tmpl ? std::strlen(tmpl) : 0;
+    if (suffix < 0 || n < static_cast<size_t>(suffix) + 6) {
+        set_err(kDarwinEINVAL);
+        return -1;
+    }
+    std::string host = remap_darwin_path(tmpl);
+    vfs::prepare_create(host);  // a network game's folder: the file lands in the overlay (runtime/vfs)
+    const int fd = guest_fd_adopt(::mkstemps(host.data(), suffix));
+    if (fd < 0) return fail_host();
+    // The generated letters back into the caller's template.
+    const size_t s = static_cast<size_t>(suffix), m = host.size();
+    for (size_t i = 0; i < 6 && s + i < m; ++i) tmpl[n - 1 - s - i] = host[m - 1 - s - i];
+    return fd;
+}
+
+int getpeereid_impl(int fd, uid_t* uid, gid_t* gid) {
+    struct ucred c {};
+    socklen_t len = sizeof(c);
+    if (::getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &c, &len) != 0) return fail_host();
+    if (uid) *uid = c.uid;
+    if (gid) *gid = c.gid;
+    return 0;
+}
+
+// macOS: sendfile(file, socket, offset, &len, headers and trailers, flags). *len: in, how many bytes of the file at
+// most (0: to its end), headers included; out, how many bytes went out, also when it fails (EAGAIN).
+struct DarwinSfHdtr {
+    const struct iovec* headers;
+    int hdr_cnt;
+    const struct iovec* trailers;
+    int trl_cnt;
+};
+int sendfile_impl(int file, int sock, off_t offset, off_t* len, const DarwinSfHdtr* hd, int) {
+    const off_t limit = len ? *len : 0;
+    off_t sent = 0;
+    if (len) *len = 0;
+    auto vec = [&](const struct iovec* v, int n) {
+        for (int i = 0; v && i < n; ++i) {
+            size_t done = 0;
+            while (done < v[i].iov_len) {
+                const ssize_t w = ::send(sock, static_cast<const char*>(v[i].iov_base) + done, v[i].iov_len - done,
+                                         MSG_NOSIGNAL);
+                if (w < 0 && errno == EINTR) continue;
+                if (w <= 0) return false;
+                done += static_cast<size_t>(w);
+                sent += w;
+            }
+        }
+        return true;
+    };
+    bool ok = !hd || vec(hd->headers, hd->hdr_cnt);
+    while (ok && (limit == 0 || sent < limit)) {
+        const size_t want = limit == 0 ? 0x100000 : static_cast<size_t>(std::min<off_t>(limit - sent, 0x100000));
+        const ssize_t w = ::sendfile(sock, file, &offset, want);
+        if (w < 0 && errno == EINTR) continue;
+        if (w < 0) ok = false;
+        if (w <= 0) break;
+        sent += w;
+    }
+    if (ok && hd) ok = vec(hd->trailers, hd->trl_cnt);
+    const int e = errno;
+    if (len) *len = sent;
+    if (ok) return 0;
+    errno = e;
+    return fail_host();
+}
+
+// POSIX shared memory: Android has none. A file of the app's temporary folder does the same for the programs of one app.
+// The mode is not read (Apple passes a variadic argument on the stack); the file is the app's own.
+std::string shm_file(const char* name) {
+    const char* tmp = std::getenv("TMPDIR");
+    std::string n = name ? name : "";
+    for (char& c : n) {
+        if (c == '/') c = '_';
+    }
+    return (tmp ? std::string(tmp) : std::string("/data/local/tmp")) + "/mlr_shm_" + n;
+}
+int shm_open_impl(const char* name, int flags) {
+    int h = (flags & 3) | O_CLOEXEC;
+    if (flags & 0x0200) h |= O_CREAT;
+    if (flags & 0x0400) h |= O_TRUNC;
+    if (flags & 0x0800) h |= O_EXCL;
+    const int fd = guest_fd_adopt(::open(shm_file(name).c_str(), h, 0600));
+    return fd < 0 ? fail_host() : fd;
+}
+int shm_unlink_impl(const char* name) { return ::unlink(shm_file(name).c_str()) == 0 ? 0 : fail_host(); }
+
+// GSS.framework (Kerberos / NTLM sign-in, imported by Mono's System.Net.Security): not here. Every call answers
+// GSS_S_UNAVAILABLE; without this the stub's 0 meant "complete", with nothing in the results.
+uint32_t gss_unavailable(uint32_t* minor) {
+    if (minor) *minor = 0;
+    return 16u << 16;
+}
+uint32_t gss_released(uint32_t* minor) {
+    if (minor) *minor = 0;
     return 0;
 }
 
@@ -1960,9 +2198,16 @@ int accept_impl(int fd, void* addr, socklen_t* len) {
     return gc;
 }
 
-// Darwin struct addrinfo has Bionic's field order (ai_canonname before ai_addr); its addresses are Darwin's and
-// AI_NUMERICSERV is 0x1000 (Bionic 8). Bionic refuses AI_V4MAPPED / AI_ALL (EAI_BADFLAGS): dropped, as they only add
-// IPv4-mapped IPv6 results. Each node of the list given to the game is one allocation (freeaddrinfo_impl).
+// Darwin struct addrinfo has Bionic's field order (ai_canonname before ai_addr); its addresses are Darwin's.
+// Darwin AI_* flags differ from both Bionic and glibc:
+//   Darwin: AI_PASSIVE 0x0001, AI_CANONNAME 0x0002, AI_NUMERICHOST 0x0004, AI_ALL 0x0100, AI_ADDRCONFIG 0x0400,
+//           AI_V4MAPPED 0x0800, AI_NUMERICSERV 0x1000.
+//   glibc:  AI_PASSIVE 0x0001, AI_CANONNAME 0x0002, AI_NUMERICHOST 0x0004, AI_V4MAPPED 0x0008, AI_ALL 0x0010,
+//           AI_ADDRCONFIG 0x0020, AI_NUMERICSERV 0x0400.
+//   Bionic: AI_PASSIVE 0x0001, AI_CANONNAME 0x0002, AI_NUMERICHOST 0x0004, AI_NUMERICSERV 0x0008,
+//           AI_ADDRCONFIG 0x0400 (Bionic refuses AI_V4MAPPED / AI_ALL with EAI_BADFLAGS, so on Android we synthesize
+//           IPv4-mapped IPv6 results manually below when the caller asked for AF_INET6 + AI_V4MAPPED).
+// Also translate EAI_* return codes back to Darwin's positive BSD numbers (glibc uses negative EAI_* values).
 struct DarwinAddrinfo {
     int ai_flags;
     int ai_family;
@@ -1973,14 +2218,48 @@ struct DarwinAddrinfo {
     void* ai_addr;
     DarwinAddrinfo* ai_next;
 };
+constexpr int kDarwinAiAll = 0x0100;
+constexpr int kDarwinAiAddrConfig = 0x0400;
+constexpr int kDarwinAiV4Mapped = 0x0800;
+constexpr int kDarwinAiNumericServ = 0x1000;
+
 int ai_flags_to_host(int f) {
-    int h = f & (AI_PASSIVE | AI_CANONNAME | AI_NUMERICHOST | AI_ADDRCONFIG);
-    if (f & 0x1000) h |= AI_NUMERICSERV;
+    int h = 0;
+    if (f & 0x0001) h |= AI_PASSIVE;
+    if (f & 0x0002) h |= AI_CANONNAME;
+    if (f & 0x0004) h |= AI_NUMERICHOST;
+    if (f & kDarwinAiAddrConfig) h |= AI_ADDRCONFIG;
+    if (f & kDarwinAiNumericServ) h |= AI_NUMERICSERV;
+#if !defined(__ANDROID__)
+    if (f & kDarwinAiV4Mapped) h |= AI_V4MAPPED;
+    if (f & kDarwinAiAll) h |= AI_ALL;
+#endif
     return h;
 }
+int eai_to_darwin(int rc) {
+    switch (rc) {
+        case 0: return 0;
+        case EAI_AGAIN: return 2;
+        case EAI_BADFLAGS: return 3;
+        case EAI_FAIL: return 4;
+        case EAI_FAMILY: return 5;
+        case EAI_MEMORY: return 6;
+#ifdef EAI_NODATA
+        case EAI_NODATA: return 7;
+#endif
+        case EAI_NONAME: return 8;
+        case EAI_SERVICE: return 9;
+        case EAI_SOCKTYPE: return 10;
+        case EAI_SYSTEM: return 11;
+        case EAI_OVERFLOW: return 14;
+        default: return 4;  // EAI_FAIL
+    }
+}
 int getaddrinfo_impl(const char* node, const char* service, const DarwinAddrinfo* hints, DarwinAddrinfo** res) {
-    if (!res) return EAI_FAIL;
+    if (!res) return 4;  // Darwin EAI_FAIL
     *res = nullptr;
+    const bool want_v4mapped = hints && hints->ai_family == 30 && (hints->ai_flags & kDarwinAiV4Mapped);
+    const bool want_all = hints && (hints->ai_flags & kDarwinAiAll);
     addrinfo hh{};
     if (hints) {
         hh.ai_flags = ai_flags_to_host(hints->ai_flags);
@@ -1989,36 +2268,69 @@ int getaddrinfo_impl(const char* node, const char* service, const DarwinAddrinfo
         hh.ai_protocol = hints->ai_protocol;
     }
     addrinfo* host = nullptr;
-    const int rc = ::getaddrinfo(node, service, hints ? &hh : nullptr, &host);
+    int rc = ::getaddrinfo(node, service, hints ? &hh : nullptr, &host);
+#if defined(__ANDROID__)
+    // Bionic rejects AI_V4MAPPED/AI_ALL; synthesize ::ffff:a.b.c.d from an AF_INET lookup when AF_INET6 failed or AI_ALL.
+    addrinfo* host4 = nullptr;
+    if (want_v4mapped && (rc != 0 || want_all)) {
+        addrinfo hh4 = hh;
+        hh4.ai_family = AF_INET;
+        if (::getaddrinfo(node, service, &hh4, &host4) == 0 && host4) {
+            if (rc != 0) rc = 0;
+        }
+    }
+#else
+    (void)want_v4mapped;
+    (void)want_all;
+    addrinfo* host4 = nullptr;
+#endif
     if (rc != 0) {
         if (rc == EAI_SYSTEM) set_err(linux_errno_to_darwin(errno));
-        return rc;
+        return eai_to_darwin(rc);
     }
     DarwinAddrinfo** tail = res;
-    for (const addrinfo* a = host; a; a = a->ai_next) {
-        if (!a->ai_addr || a->ai_addrlen < 2) continue;
-        const size_t cn = a->ai_canonname ? std::strlen(a->ai_canonname) + 1 : 0;
-        auto* block = static_cast<uint8_t*>(std::calloc(1, sizeof(DarwinAddrinfo) + sizeof(sockaddr_storage) + cn));
-        if (!block) break;
-        auto* d = reinterpret_cast<DarwinAddrinfo*>(block);
-        d->ai_flags = hints ? hints->ai_flags : 0;
-        d->ai_family = af_to_darwin(a->ai_family);
-        d->ai_socktype = a->ai_socktype;
-        d->ai_protocol = a->ai_protocol;
-        sockaddr_storage h{};
-        const socklen_t hl = std::min<socklen_t>(a->ai_addrlen, sizeof(h));
-        std::memcpy(&h, a->ai_addr, hl);
-        d->ai_addr = block + sizeof(DarwinAddrinfo);
-        d->ai_addrlen = sockaddr_to_darwin(h, hl, d->ai_addr, sizeof(sockaddr_storage));
-        if (cn) {
-            d->ai_canonname = reinterpret_cast<char*>(block + sizeof(DarwinAddrinfo) + sizeof(sockaddr_storage));
-            std::memcpy(d->ai_canonname, a->ai_canonname, cn);
+    auto append_list = [&](const addrinfo* list, bool map_v4_to_v6) {
+        for (const addrinfo* a = list; a; a = a->ai_next) {
+            if (!a->ai_addr || a->ai_addrlen < 2) continue;
+            const size_t cn = a->ai_canonname ? std::strlen(a->ai_canonname) + 1 : 0;
+            auto* block = static_cast<uint8_t*>(std::calloc(1, sizeof(DarwinAddrinfo) + sizeof(sockaddr_storage) + cn));
+            if (!block) break;
+            auto* d = reinterpret_cast<DarwinAddrinfo*>(block);
+            d->ai_flags = hints ? hints->ai_flags : 0;
+            d->ai_socktype = a->ai_socktype;
+            d->ai_protocol = a->ai_protocol;
+            sockaddr_storage h{};
+            socklen_t hl = 0;
+            if (map_v4_to_v6 && a->ai_family == AF_INET && a->ai_addrlen >= sizeof(sockaddr_in)) {
+                const auto* s4 = reinterpret_cast<const sockaddr_in*>(a->ai_addr);
+                auto* s6 = reinterpret_cast<sockaddr_in6*>(&h);
+                s6->sin6_family = AF_INET6;
+                s6->sin6_port = s4->sin_port;
+                s6->sin6_addr.s6_addr[10] = 0xff;
+                s6->sin6_addr.s6_addr[11] = 0xff;
+                std::memcpy(&s6->sin6_addr.s6_addr[12], &s4->sin_addr, 4);
+                hl = sizeof(sockaddr_in6);
+                d->ai_family = 30;  // Darwin AF_INET6
+            } else {
+                hl = std::min<socklen_t>(a->ai_addrlen, sizeof(h));
+                std::memcpy(&h, a->ai_addr, hl);
+                d->ai_family = af_to_darwin(a->ai_family);
+            }
+            d->ai_addr = block + sizeof(DarwinAddrinfo);
+            d->ai_addrlen = sockaddr_to_darwin(h, hl, d->ai_addr, sizeof(sockaddr_storage));
+            if (cn) {
+                d->ai_canonname = reinterpret_cast<char*>(block + sizeof(DarwinAddrinfo) + sizeof(sockaddr_storage));
+                std::memcpy(d->ai_canonname, a->ai_canonname, cn);
+            }
+            *tail = d;
+            tail = &d->ai_next;
         }
-        *tail = d;
-        tail = &d->ai_next;
-    }
-    ::freeaddrinfo(host);
-    return *res ? 0 : EAI_NONAME;
+    };
+    append_list(host, false);
+    if (host4) append_list(host4, true);
+    if (host) ::freeaddrinfo(host);
+    if (host4) ::freeaddrinfo(host4);
+    return *res ? 0 : 8;  // Darwin EAI_NONAME
 }
 void freeaddrinfo_impl(DarwinAddrinfo* p) {
     while (p) {
@@ -2566,6 +2878,233 @@ void set_thread_stack_override(void* lo, size_t size) {
              lo ? static_cast<void*>(static_cast<uint8_t*>(lo) + size) : nullptr);
 }
 
+// --- POSIX asynchronous reads (aio_*) -------------------------------------------------------------------------------
+// Bionic has none. Assassin's Creed Shadows' file streaming queues its reads with aio_read, waits in aio_suspend, polls
+// aio_error (EINPROGRESS = 36) and takes the result with aio_return (2026-12-18); unresolved, every read "finished"
+// with 0 bytes at once. Here a few worker threads do the reads with darwin_pread (the runtime's own read path: short
+// and failed reads are completed and logged as for the game's other reads), in the order they were queued.
+// Darwin's struct aiocb (80 bytes): fildes@0 (int), offset@8, buf@16, nbytes@24, reqprio@32, sigevent@40 (32 bytes:
+// notify@40, signo@44, value@48, function@56, attributes@64), lio_opcode@72 (LIO_READ 1, LIO_WRITE 2).
+extern "C" ssize_t darwin_pread(int fd, void* buf, size_t n, off_t off);
+extern "C" ssize_t darwin_pwrite(int fd, const void* buf, size_t n, off_t off);
+namespace {
+constexpr int kDarwinEInProgress = 36, kDarwinEAgain = 35, kDarwinEInval = 22, kDarwinECanceled = 89;
+struct AioState {
+    bool done = false;
+    bool started = false;
+    int err = 0;
+    ssize_t ret = 0;
+};
+struct AioQueue {
+    std::mutex mtx;
+    std::condition_variable work_cv, done_cv;
+    std::unordered_map<const void*, AioState> state;
+    std::deque<std::pair<const void*, bool>> queue;  // the request and whether it writes
+    int threads = 0;
+};
+AioQueue& aio() {
+    static AioQueue* q = new AioQueue;  // never destroyed: workers may still run at exit
+    return *q;
+}
+void aio_worker() {
+    pthread_setname_np(pthread_self(), "mlr-aio");
+    AioQueue& q = aio();
+    for (;;) {
+        std::pair<const void*, bool> job;
+        {
+            std::unique_lock lock(q.mtx);
+            q.work_cv.wait(lock, [&] { return !q.queue.empty(); });
+            job = q.queue.front();
+            q.queue.pop_front();
+            auto it = q.state.find(job.first);
+            if (it == q.state.end() || it->second.done) continue;  // cancelled meanwhile
+            it->second.started = true;
+        }
+        const auto* cb = static_cast<const uint8_t*>(job.first);
+        int fd;
+        int64_t off;
+        void* buf;
+        uint64_t n;
+        std::memcpy(&fd, cb, 4);
+        std::memcpy(&off, cb + 8, 8);
+        std::memcpy(&buf, cb + 16, 8);
+        std::memcpy(&n, cb + 24, 8);
+        const ssize_t r = job.second ? darwin_pwrite(fd, buf, n, off) : darwin_pread(fd, buf, n, off);
+        const int err = r < 0 ? *darwin_errno_ptr() : 0;
+        {
+            std::lock_guard lock(q.mtx);
+            auto it = q.state.find(job.first);
+            if (it != q.state.end()) {
+                it->second.done = true;
+                it->second.ret = r;
+                it->second.err = err;
+            }
+        }
+        q.done_cv.notify_all();
+    }
+}
+int aio_queue_request(void* cb, bool write) {
+    if (!cb) {
+        set_err(kDarwinEInval);
+        return -1;
+    }
+    int notify = 0;
+    std::memcpy(&notify, static_cast<const uint8_t*>(cb) + 40, 4);
+    if (notify != 0) {
+        static std::atomic<bool> s_logged{false};
+        if (!s_logged.exchange(true)) {
+            MLR_LOGW(kTag, "aio_%s: completion notice %d (SIGEV_SIGNAL 1 / SIGEV_THREAD 3) is not sent; the game has to poll "
+                     "with aio_error / aio_suspend", write ? "write" : "read", notify);
+        }
+    }
+    AioQueue& q = aio();
+    {
+        std::lock_guard lock(q.mtx);
+        q.state[cb] = AioState{};
+        q.queue.emplace_back(cb, write);
+        if (q.threads < 4) {
+            // Up to four readers, started as the requests come.
+            ++q.threads;
+            std::thread(&aio_worker).detach();
+            if (q.threads == 1) MLR_LOGI(kTag, "aio: reads queued by the game run on up to 4 threads 'mlr-aio'");
+        }
+    }
+    q.work_cv.notify_one();
+    return 0;
+}
+int aio_error_impl(const void* cb) {
+    AioQueue& q = aio();
+    std::lock_guard lock(q.mtx);
+    auto it = q.state.find(cb);
+    if (it == q.state.end()) {
+        set_err(kDarwinEInval);
+        return -1;
+    }
+    return it->second.done ? it->second.err : kDarwinEInProgress;
+}
+ssize_t aio_return_impl(void* cb) {
+    AioQueue& q = aio();
+    std::lock_guard lock(q.mtx);
+    auto it = q.state.find(cb);
+    if (it == q.state.end() || !it->second.done) {
+        set_err(kDarwinEInval);
+        return -1;
+    }
+    const AioState s = it->second;
+    q.state.erase(it);
+    if (s.ret < 0) set_err(s.err);
+    return s.ret;
+}
+// aio_suspend(list, n, timeout): returns when one of the listed requests is done (or not known: nothing to wait for).
+int aio_suspend_impl(const void* const* list, int n, const timespec* timeout) {
+    AioQueue& q = aio();
+    auto any_done = [&] {
+        for (int i = 0; i < n; ++i) {
+            if (!list[i]) continue;
+            auto it = q.state.find(list[i]);
+            if (it == q.state.end() || it->second.done) return true;
+        }
+        return false;
+    };
+    std::unique_lock lock(q.mtx);
+    if (!list || n <= 0) return 0;
+    if (!timeout) {
+        q.done_cv.wait(lock, any_done);
+        return 0;
+    }
+    const auto limit = std::chrono::seconds(timeout->tv_sec) + std::chrono::nanoseconds(timeout->tv_nsec);
+    if (q.done_cv.wait_for(lock, limit, any_done)) return 0;
+    set_err(kDarwinEAgain);
+    return -1;
+}
+// aio_cancel(fd, cb): requests not started yet are cancelled (ECANCELED); one being read is left to finish.
+int aio_cancel_impl(int fd, void* cb) {
+    AioQueue& q = aio();
+    int cancelled = 0, running = 0;
+    {
+        std::lock_guard lock(q.mtx);
+        for (auto& [req, st] : q.state) {
+            if (st.done) continue;
+            int req_fd;
+            std::memcpy(&req_fd, req, 4);
+            if (cb ? req != cb : req_fd != fd) continue;
+            if (st.started) {
+                ++running;
+            } else {
+                st.done = true;
+                st.ret = -1;
+                st.err = kDarwinECanceled;
+                ++cancelled;
+            }
+        }
+    }
+    q.done_cv.notify_all();
+    return running ? 0x4 /*AIO_NOTCANCELED*/ : cancelled ? 0x2 /*AIO_CANCELED*/ : 0x1 /*AIO_ALLDONE*/;
+}
+
+// processor_cpu_load_info for each core: user, system, idle, nice ticks (100 per second). /proc/stat when it can be
+// read (Android keeps it from apps since 8.0); otherwise every core idle since boot, which tells the game "no load".
+int host_processor_info_impl(uint32_t, int flavor, uint32_t* out_count, uint32_t** out_info, uint32_t* out_info_count) {
+    constexpr int kProcessorCpuLoadInfo = 2;
+    if (flavor != kProcessorCpuLoadInfo || !out_count || !out_info || !out_info_count) return kKernInvalidArgument;
+    const int ncpu = static_cast<int>(sysconf(_SC_NPROCESSORS_CONF)) > 0 ? static_cast<int>(sysconf(_SC_NPROCESSORS_CONF)) : 1;
+    const size_t bytes = static_cast<size_t>(ncpu) * 4 * sizeof(uint32_t);
+    void* mem = ::mmap(nullptr, (bytes + 4095) & ~size_t{4095}, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mem == MAP_FAILED) return kKernFailure;
+    auto* info = static_cast<uint32_t*>(mem);
+    bool from_proc = false;
+    if (FILE* f = std::fopen("/proc/stat", "re")) {
+        char line[256];
+        while (std::fgets(line, sizeof(line), f)) {
+            int cpu = -1;
+            unsigned long long user = 0, nice = 0, sys_t = 0, idle = 0;
+            if (std::sscanf(line, "cpu%d %llu %llu %llu %llu", &cpu, &user, &nice, &sys_t, &idle) == 5 && cpu >= 0 &&
+                cpu < ncpu) {
+                info[cpu * 4 + 0] = static_cast<uint32_t>(user);
+                info[cpu * 4 + 1] = static_cast<uint32_t>(sys_t);
+                info[cpu * 4 + 2] = static_cast<uint32_t>(idle);
+                info[cpu * 4 + 3] = static_cast<uint32_t>(nice);
+                from_proc = true;
+            }
+        }
+        std::fclose(f);
+    }
+    if (!from_proc) {
+        timespec up{};
+        clock_gettime(CLOCK_BOOTTIME, &up);
+        const auto ticks = static_cast<uint32_t>(up.tv_sec * 100 + up.tv_nsec / 10000000);
+        for (int c = 0; c < ncpu; ++c) info[c * 4 + 2] = ticks;
+    }
+    static std::atomic<bool> s_logged{false};
+    if (!s_logged.exchange(true)) {
+        MLR_LOGI(kTag, "host_processor_info(PROCESSOR_CPU_LOAD_INFO): %d cores, %s", ncpu,
+                 from_proc ? "from /proc/stat" : "/proc/stat closed to apps: every core told idle");
+    }
+    *out_count = static_cast<uint32_t>(ncpu);
+    *out_info = info;  // the caller frees it with vm_deallocate
+    *out_info_count = static_cast<uint32_t>(ncpu * 4);
+    return kKernSuccess;
+}
+
+// connectx(socket, endpoints, associd, flags, iov, iovcnt, len, connid): a connect to the endpoints' destination; no
+// data is sent with it (*len = 0, the caller sends it afterwards). sa_endpoints_t: srcif@0, srcaddr@8, srcaddrlen@16,
+// dstaddr@24, dstaddrlen@32.
+int connectx_impl(int fd, const void* eps, uint32_t, uint32_t, const void*, uint32_t, size_t* len, uint32_t* connid) {
+    if (len) *len = 0;
+    if (connid) *connid = 0;
+    if (!eps) {
+        set_err(kDarwinEInval);
+        return -1;
+    }
+    const auto* e = static_cast<const uint8_t*>(eps);
+    const void* dst;
+    uint32_t dst_len;
+    std::memcpy(&dst, e + 24, 8);
+    std::memcpy(&dst_len, e + 32, 4);
+    return connect_impl(fd, dst, static_cast<socklen_t>(dst_len));
+}
+}  // namespace
+
 void register_libsystem_ext(loader::SymbolResolver& resolver) {
     g_resolver = &resolver;
     g_game_main = pthread_self();
@@ -2615,6 +3154,156 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
     reg(sys, "_thread_abort", +[](uint32_t t) -> int { return mach_thread_abort(t, false); });
     reg(sys, "_thread_abort_safely", +[](uint32_t t) -> int { return mach_thread_abort(t, true); });
     reg(sys, "_thread_info", &mach_thread_info);
+    reg(sys, "_pthread_create_suspended_np", &pthread_create_suspended);
+    // Asynchronous reads (see aio_queue_request).
+    reg(sys, "_aio_read", +[](void* cb) -> int { return aio_queue_request(cb, false); });
+    reg(sys, "_aio_write", +[](void* cb) -> int { return aio_queue_request(cb, true); });
+    reg(sys, "_aio_error", &aio_error_impl);
+    reg(sys, "_aio_return", &aio_return_impl);
+    reg(sys, "_aio_suspend", &aio_suspend_impl);
+    reg(sys, "_aio_cancel", &aio_cancel_impl);
+    reg(sys, "_host_processor_info", &host_processor_info_impl);
+    reg(sys, "_connectx", &connectx_impl);
+    // libSystem calls of WebKit's WTF / JavaScriptCore (Ultralight, in Assassin's Creed Shadows 2026-12-18).
+    reg(sys, "_memmem", +[](const void* h, size_t hl, const void* n, size_t nl) -> void* {
+        return memmem(h, hl, n, nl);
+    });
+    reg(sys, "_memset_pattern8", +[](void* dst, const void* pattern, size_t len) {
+        auto* d = static_cast<uint8_t*>(dst);
+        const auto* p = static_cast<const uint8_t*>(pattern);
+        for (size_t i = 0; i < len; ++i) d[i] = p[i & 7];
+    });
+    // mincore: Darwin's vector holds one char per page like Linux's (MINCORE_INCORE = 1 is the same bit).
+    reg(sys, "_mincore", +[](void* addr, size_t len, char* vec) -> int {
+        const int r = mincore(addr, len, reinterpret_cast<unsigned char*>(vec));
+        if (r != 0) set_err(linux_errno_to_darwin(errno));
+        return r;
+    });
+    reg(sys, "_thread_switch", +[](uint32_t, int, uint32_t) -> int {
+        sched_yield();
+        return kKernSuccess;
+    });
+    reg(sys, "_mach_approximate_time", +[]() -> uint64_t {
+        timespec ts{};
+        clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+        // mach_absolute_time's units here are nanoseconds (mach_timebase_info 1/1).
+        return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+    });
+    reg(sys, "_mach_error_string", +[](int kr) -> const char* {
+        switch (kr) {
+            case 0: return "(os/kern) successful";
+            case 1: return "(os/kern) invalid address";
+            case 2: return "(os/kern) protection failure";
+            case 3: return "(os/kern) no space available";
+            case 4: return "(os/kern) invalid argument";
+            case 5: return "(os/kern) failure";
+            case 15: return "(os/kern) invalid name";
+            case 46: return "(os/kern) not supported";
+            default: return "(os/kern) unknown error code";
+        }
+    });
+    // Called from the event handler of a MACH_RECV source, which never fires here (darwin_dispatch.cpp).
+    reg(sys, "_mach_msg_server_once", +[](void*, uint32_t, uint32_t, int) -> int {
+        return 0x10004003;  // MACH_RCV_TIMED_OUT
+    });
+    // getsegmentdata(mh, segname, &size): the segment's address in memory (its vmaddr moved by the image's slide).
+    reg(sys, "_getsegmentdata", +[](const uint8_t* mh, const char* seg, unsigned long* size) -> uint8_t* {
+        if (size) *size = 0;
+        if (!mh || !seg) return nullptr;
+        uint32_t magic = 0, ncmds = 0;
+        std::memcpy(&magic, mh, 4);
+        std::memcpy(&ncmds, mh + 16, 4);
+        if (magic != 0xfeedfacfu) return nullptr;
+        // The slide: where the header is, less the vmaddr of the segment that maps the file's start (__TEXT).
+        const uint8_t* p = mh + 32;
+        intptr_t slide = 0;
+        bool have_slide = false;
+        for (uint32_t i = 0; i < ncmds && !have_slide; ++i) {
+            uint32_t cmd = 0, csize = 0;
+            std::memcpy(&cmd, p, 4);
+            std::memcpy(&csize, p + 4, 4);
+            uint64_t vmaddr = 0, fileoff = 0, filesize = 0;
+            if (cmd == 0x19) {
+                std::memcpy(&vmaddr, p + 24, 8);
+                std::memcpy(&fileoff, p + 40, 8);
+                std::memcpy(&filesize, p + 48, 8);
+                if (fileoff == 0 && filesize != 0) {
+                    slide = reinterpret_cast<intptr_t>(mh) - static_cast<intptr_t>(vmaddr);
+                    have_slide = true;
+                }
+            }
+            if (csize == 0) break;
+            p += csize;
+        }
+        if (!have_slide) return nullptr;
+        p = mh + 32;
+        for (uint32_t i = 0; i < ncmds; ++i) {
+            uint32_t cmd = 0, csize = 0;
+            std::memcpy(&cmd, p, 4);
+            std::memcpy(&csize, p + 4, 4);
+            if (cmd == 0x19 && std::strncmp(reinterpret_cast<const char*>(p + 8), seg, 16) == 0) {
+                uint64_t vmaddr = 0, vmsize = 0;
+                std::memcpy(&vmaddr, p + 24, 8);
+                std::memcpy(&vmsize, p + 32, 8);
+                if (size) *size = static_cast<unsigned long>(vmsize);
+                return reinterpret_cast<uint8_t*>(static_cast<intptr_t>(vmaddr) + slide);
+            }
+            if (csize == 0) break;
+            p += csize;
+        }
+        return nullptr;
+    });
+    // What a crash reporter in the game asks of the process (Assassin's Creed Shadows, 2026-12-18). Unresolved, each
+    // returned 0 = KERN_SUCCESS with its outputs left unset. Refused instead: the reporter has nothing to inspect.
+    reg(sys, "_pid_for_task", +[](uint32_t, int* pid) -> int {
+        if (pid) *pid = getpid();
+        return kKernSuccess;
+    });
+    reg(sys, "_mach_vm_region_recurse", +[](uint32_t, uint64_t*, uint64_t*, uint32_t*, void*, uint32_t*) -> int {
+        return 1;  // KERN_INVALID_ADDRESS: no region past the one asked
+    });
+    reg(sys, "_mach_vm_read", +[](uint32_t, uint64_t, uint64_t, uint64_t* data, uint32_t* count) -> int {
+        if (data) *data = 0;
+        if (count) *count = 0;
+        return kKernFailure;
+    });
+    reg(sys, "_exc_server", +[](const void*, void*) -> int { return 0; });  // no Mach exception message ever comes
+    reg(sys, "_sysctlnametomib", +[](const char*, int*, size_t*) -> int {
+        set_err(2);  // ENOENT: callers fall back to sysctlbyname
+        return -1;
+    });
+    // Vouchers (QoS / importance tracking that follows work between processes): none here.
+    reg(sys, "_voucher_adopt", +[](void*) -> void* { return nullptr; });
+    reg(sys, "_os_release", +[](void* obj) {
+        if (obj) {
+            static std::atomic<bool> s_logged{false};
+            if (!s_logged.exchange(true)) {
+                MLR_LOGI(kTag, "os_release(%p) from %s: left alone (no OS object of the runtime is released this way)", obj,
+                         caller_text(__builtin_return_address(0)).c_str());
+            }
+        }
+    });
+    reg(sys, "_os_unfair_recursive_lock_lock_with_options", +[](void* l, uint32_t) {
+        rl_lock(static_cast<RecursiveLock*>(l));
+    });
+    reg(sys, "_os_unfair_recursive_lock_trylock", +[](void* l) -> bool {
+        return l && rl_try(static_cast<RecursiveLock*>(l), static_cast<uint32_t>(gettid()));
+    });
+    reg(sys, "_os_unfair_recursive_lock_unlock", +[](void* l) { rl_unlock(static_cast<RecursiveLock*>(l)); });
+    reg(sys, "_os_unfair_recursive_lock_owned", +[](void* l) -> bool {
+        return l && (static_cast<RecursiveLock*>(l)->word.load(std::memory_order_relaxed) & ~kRlWaiters) ==
+                        static_cast<uint32_t>(gettid());
+    });
+    // objc's variant: unlocks only when held once (true), otherwise leaves it as it is (false).
+    reg(sys, "_os_unfair_recursive_lock_tryunlock4objc", +[](void* l) -> bool {
+        auto* rl = static_cast<RecursiveLock*>(l);
+        if (!rl || (rl->word.load(std::memory_order_relaxed) & ~kRlWaiters) != static_cast<uint32_t>(gettid()) ||
+            rl->count != 0) {
+            return false;
+        }
+        rl_unlock(rl);
+        return true;
+    });
     // Exception ports: set and accepted; a fault arrives here as a signal (the runtime's handlers), never as a Mach
     // exception message, so the port never receives one -- as on a Mac where no exception happens.
     reg(sys, "_task_set_exception_ports", +[](uint32_t, uint32_t mask, uint32_t port, int behavior, int flavor) -> int {
@@ -2703,6 +3392,54 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
         return 0;
     });
     reg(sys, "_fsctl", &fsctl_impl);
+    // What the Mono runtime of FNA games imports beyond the rest (Terraria, 0.4.91 log: each an "UNRESOLVED import",
+    // whose stub answers 0; isxdigit was called at once, as Mono reads an assembly's public key token).
+    reg(sys, "_getfsstat", &getfsstat_impl);
+    reg(sys, "_mkstemps", &mkstemps_impl);
+    reg(sys, "_getpeereid", &getpeereid_impl);
+    reg(sys, "_sendfile", &sendfile_impl);
+    reg(sys, "_shm_open", &shm_open_impl);
+    reg(sys, "_shm_unlink", &shm_unlink_impl);
+    reg(sys, "_lchflags", +[](const char*, uint32_t) -> int { return 0; });  // file flags: as _chflags, accepted
+    reg(sys, "_seteuid", +[](uid_t u) -> int {
+        if (u == ::geteuid()) return 0;
+        set_err(1);  // EPERM
+        return -1;
+    });
+    reg(sys, "___stpcpy_chk", +[](char* d, const char* s, size_t) -> char* { return ::stpcpy(d, s); });
+    reg(sys, "___stpncpy_chk", +[](char* d, const char* s, size_t n, size_t) -> char* { return ::stpncpy(d, s, n); });
+    reg(sys, "_isascii", +[](int c) -> int { return (c & ~0x7f) == 0; });
+    reg(sys, "_isdigit", +[](int c) -> int { return c >= '0' && c <= '9'; });
+    reg(sys, "_isxdigit", +[](int c) -> int {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+    });
+    reg(sys, "_isalpha", +[](int c) -> int { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); });
+    reg(sys, "_isalnum", +[](int c) -> int {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    });
+    reg(sys, "_isupper", +[](int c) -> int { return c >= 'A' && c <= 'Z'; });
+    reg(sys, "_islower", +[](int c) -> int { return c >= 'a' && c <= 'z'; });
+    reg(sys, "_isprint", +[](int c) -> int { return c >= 0x20 && c < 0x7f; });
+    reg(sys, "_isgraph", +[](int c) -> int { return c > 0x20 && c < 0x7f; });
+    reg(sys, "_iscntrl", +[](int c) -> int { return (c >= 0 && c < 0x20) || c == 0x7f; });
+    reg(sys, "_ispunct", +[](int c) -> int {
+        return c > 0x20 && c < 0x7f && !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'));
+    });
+    reg(sys, "_tolower", +[](int c) -> int { return c >= 'A' && c <= 'Z' ? c + 32 : c; });
+    reg(sys, "_toupper", +[](int c) -> int { return c >= 'a' && c <= 'z' ? c - 32 : c; });
+    {
+        const char* const gss = "/System/Library/Frameworks/GSS.framework/Versions/A/GSS";
+        for (const char* n : {"_gss_accept_sec_context", "_gss_acquire_cred", "_gss_acquire_cred_with_password",
+                              "_gss_display_name", "_gss_display_status", "_gss_import_name", "_gss_indicate_mechs",
+                              "_gss_init_sec_context", "_gss_inquire_context", "_gss_unwrap", "_gss_wrap"}) {
+            reg(gss, n, &gss_unavailable);
+        }
+        for (const char* n : {"_gss_delete_sec_context", "_gss_release_buffer", "_gss_release_cred",
+                              "_gss_release_name", "_gss_release_oid_set"}) {
+            reg(gss, n, &gss_released);
+        }
+        reg(gss, "_gss_oid_equal", +[](const void* a, const void* b) -> int { return a == b; });
+    }
     reg(sys, "_clonefile", &clonefile_impl);
     reg(sys, "_copyfile", &copyfile_impl);
     reg(sys, "_fcopyfile", &fcopyfile_impl);

@@ -591,6 +591,7 @@ void enc_write_compacted(AccelEncoder* e, objc::SEL, AccelStruct* a, MlrMTLBuffe
                   static_cast<unsigned long long>(a->gpu_id), built ? "" : " NEVER BUILT");
     if (!built) warn_accel_once("a compacted-size query of a structure no build was encoded for", txt);
     uint64_t wb, we;
+    heapmem::back_blit_dst(buf->vk_buf, offset, wide ? 8 : 4);
     xfer_range(buf->vk_buf, offset, wide ? 8 : 4, wb, we);
     RecGuard rg(e->cmd_buf);
     flush_compute_writes_locked(e->cmd_buf);

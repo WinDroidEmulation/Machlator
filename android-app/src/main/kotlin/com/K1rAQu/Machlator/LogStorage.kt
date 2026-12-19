@@ -36,6 +36,24 @@ object LogStorage {
     const val KEY_TU_DEBUG_EXTRA = "tu_debug_extra"   // free-form extra TU_DEBUG flags
     const val KEY_TU_AUTOTUNE = "tu_autotune_algo"    // TU_AUTOTUNE_ALGO value, "" = driver default
     const val KEY_IR3_DEBUG = "ir3_shader_debug"      // IR3_SHADER_DEBUG value, "" = unset
+    const val KEY_ENV_VARS = "env_vars"               // debug tab: the game's own environment variables, "NAME=value" lines
+
+    /**
+     * The debug tab's environment variables as "NAME=value": one a line, blank lines and lines starting with "#" left
+     * out, an "export " in front allowed. A line whose name is not a shell variable name (letters, digits, "_", not a
+     * digit first) is left out.
+     */
+    fun parseEnvVars(text: String): List<String> = text.lineSequence()
+        .map { it.trim().removePrefix("export ").trim() }
+        .filter { it.isNotEmpty() && !it.startsWith("#") }
+        .mapNotNull { line ->
+            val eq = line.indexOf('=')
+            val name = if (eq > 0) line.substring(0, eq).trim() else return@mapNotNull null
+            if (!ENV_NAME.matches(name)) null else name + "=" + line.substring(eq + 1).trim().removeSurrounding("\"")
+        }
+        .toList()
+
+    private val ENV_NAME = Regex("[A-Za-z_][A-Za-z0-9_]*")
 
     const val DEFAULT_GAME_ROOT = "/sdcard/cyport-android/game"
 

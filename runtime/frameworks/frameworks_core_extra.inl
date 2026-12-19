@@ -2173,15 +2173,33 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         return strdup(host_path(p).c_str());
     });
     M(fm, "attributesOfFileSystemForPath:error:", +[](void*, SEL, void* p, void** err) -> void* {
-        const std::string target = darwin::remap_darwin_path(host_path(p).c_str());
+        std::string target = darwin::remap_darwin_path(host_path(p).c_str());
         struct statvfs sv{};
         if (::statvfs(target.c_str(), &sv) != 0) {
             set_file_error_out(err, errno, false, "statvfs failed for " + target);
             return nullptr;
         }
+        // On immutable / ostree / bootc / containerised Linux hosts (e.g. SteamOS, Armada, Bazzite), "/" is a small
+        // read-only composefs / overlayfs reporting 0 blocks available while user saves live under $HOME. macOS games
+        // commonly query attributesOfFileSystemForPath:@"/" expecting the single APFS boot volume's free space.
+        if (target == "/" && sv.f_bavail == 0) {
+            if (const char* h = std::getenv("HOME"); h && *h) {
+                struct statvfs hsv{};
+                if (::statvfs(h, &hsv) == 0 && hsv.f_bavail > 0) {
+                    target = h;
+                    sv = hsv;
+                }
+            }
+        }
         const uint64_t fr = sv.f_frsize ? static_cast<uint64_t>(sv.f_frsize) : static_cast<uint64_t>(sv.f_bsize);
         const uint64_t total = static_cast<uint64_t>(sv.f_blocks) * fr;
         const uint64_t avail = static_cast<uint64_t>(sv.f_bavail) * fr;
+        static std::atomic<int> s_logged{0};
+        if (s_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+            MLR_LOGI(kTag, "-[NSFileManager attributesOfFileSystemForPath:'%s' -> '%s']: total=%llu MiB, free=%llu MiB",
+                     host_path(p).c_str(), target.c_str(),
+                     static_cast<unsigned long long>(total >> 20), static_cast<unsigned long long>(avail >> 20));
+        }
         auto* d = new_dict();
         d->kv["NSFileSystemSize"] = new_number(static_cast<int64_t>(total), static_cast<double>(total), false);
         d->kv["NSFileSystemFreeSize"] = new_number(static_cast<int64_t>(avail), static_cast<double>(avail), false);
@@ -2300,6 +2318,11 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         if (!self) return nullptr;
         const auto at = self->utf8.find("://");
         return make_nsstring(at == std::string::npos ? std::string("file") : self->utf8.substr(0, at));
+    });
+    M(url, "resourceSpecifier", +[](CFStringObj* self, SEL) -> void* {
+        if (!self) return nullptr;
+        const auto at = self->utf8.find(':');
+        return make_nsstring(at == std::string::npos ? ("//" + self->utf8) : self->utf8.substr(at + 1));
     });
     M(url, "isFileURL", +[](CFStringObj* self, SEL) -> bool { return self && self->utf8.find("://") == std::string::npos; });
 
@@ -3302,6 +3325,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             void* url = nullptr;
             void* method = nullptr;
             void* body = nullptr;
+            void* body_stream = nullptr;
             double timeout = 60.0;
             uint64_t cache_policy = 0;
             std::unordered_map<std::string, void*> headers;
@@ -3413,8 +3437,15 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             }
         });
         M(rq, "setHTTPBodyStream:", +[](void* self, SEL, void* s) {
-            if (!s) return;
-            MLR_LOGW(kTag, "NSMutableURLRequest %p: a body stream is not sent (only HTTPBody is)", self);
+            std::lock_guard l(s_mtx);
+            auto& r = req_of(self);
+            r.body_stream = kept(r, s);
+            if (s) r.body = nullptr;
+        });
+        M(rq, "HTTPBodyStream", +[](void* self, SEL) -> void* {
+            std::lock_guard l(s_mtx);
+            auto it = s_reqs.find(self);
+            return it == s_reqs.end() ? nullptr : it->second.body_stream;
         });
         for (const char* sel : {"setHTTPShouldHandleCookies:", "setHTTPShouldUsePipelining:", "setAllowsCellularAccess:"}) {
             M(rq, sel, +[](void*, SEL, bool) {});
@@ -3453,7 +3484,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             if (copy && it != s_reqs.end()) {
                 UrlReq r = it->second;
                 r.owned.clear();
-                for (void* o : {r.url, r.method, r.body}) kept(r, o);
+                for (void* o : {r.url, r.method, r.body, r.body_stream}) kept(r, o);
                 for (auto& kv : r.headers) kept(r, kv.second);
                 req_of(copy) = std::move(r);
             }

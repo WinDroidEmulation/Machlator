@@ -44,6 +44,9 @@ abstract class ImageFs {
      */
     abstract fun unpackTo(item: Item, sink: (ByteArray, Int, Int) -> Unit)
 
+    /** For the log: how a file is stored on the volume, beyond its size (empty when the reader has nothing to add). */
+    open fun describe(item: Item): String = ""
+
     /** The contents of a small compressed file in memory (tests, the bundle's signature list). */
     fun unpack(item: Item): ByteArray {
         if (item.size > MAX_IN_MEMORY) throw DmgFormatException("'${item.path}': ${item.size / (1024 * 1024)} MiB is too large to hold in memory")
@@ -181,6 +184,15 @@ private class ApfsFs(private val vol: ApfsVolume) : ImageFs() {
     override fun pieces(item: Item): List<Triple<Long, Long, Long>> {
         val n = item.ref as ApfsVolume.Node
         return vol.pieces(n.streamId, n.size)
+    }
+
+    override fun describe(item: Item): String {
+        val n = item.ref as? ApfsVolume.Node ?: return ""
+        val (count, bytes) = vol.extentsOf(n.streamId)
+        return "inode ${n.id}, stream ${n.streamId}, size ${n.size}, internal flags 0x${java.lang.Long.toHexString(n.internalFlags)}, " +
+            "BSD flags 0x${Integer.toHexString(n.bsdFlags)}, fields [${n.xfieldList}], $count extents holding $bytes bytes, " +
+            "${vol.names(n)} names" + (if (n.decmpfs != null) ", decmpfs type ${n.compressionType}" else "") +
+            (if (n.resourceSize > 0) ", resource fork ${n.resourceSize} bytes" else "")
     }
 
     override fun unpackTo(item: Item, sink: (ByteArray, Int, Int) -> Unit) {

@@ -192,13 +192,20 @@ it as `machlator-linux-arm64.tar.gz`; extract it into Steam's `compatibilitytool
   covered.
 - `MACHLATOR_CLOUD_SAVES=sync %command%` syncs a game's saves two-way with its Steam Cloud, the same saves the Windows
   build uses on a PC (Steam's Linux client cannot do this for a Mac game run through a compatibility tool). At start and
-  exit, with Steam online, each file the game's rules place on a Mac goes the way it changed. A file changed on both
-  sides, or that differs at the first sync, takes the cloud's copy at the next start and keeps this device's in
-  `windows-cloud-conflicts` in `compatdata/<appid>/machlator`; `MACHLATOR_SYNC_RESOLVE=local` keeps this device's copy
-  instead. Deletions are not synced. At the first sync, the Windows saves Steam set aside on this device count as made
-  here. The mode stays on until `cloud.autocloud` is deleted from that folder; meanwhile files outside the rules stay on
-  this device and the home's own copy in the cloud is not used (it comes back when the mode is turned off). Whether the
-  Mac and Windows builds read each other's saves depends on the game: try it first with a save you can lose.
+  exit, with Steam online, each file the game's rules place on a Mac goes the way it changed. A game ended with Steam's
+  Exit Game has no time to upload: its saves go up at its next start on this device, unless the system provides a helper
+  (below). A file changed on both sides, or that differs at the first sync, takes the cloud's copy at the next start and
+  keeps this device's in `windows-cloud-conflicts` in `compatdata/<appid>/machlator`; `MACHLATOR_SYNC_RESOLVE=local`
+  keeps this device's copy instead. Deletions are not synced. At the first sync, the Windows saves Steam set aside on
+  this device count as made here. The mode stays on until `cloud.autocloud` is deleted from that folder; meanwhile files
+  outside the rules stay on this device and the home's own copy in the cloud is not used (it comes back when the mode is
+  turned off). Whether the Mac and Windows builds read each other's saves depends on the game: try it first with a save
+  you can lose.
+- `MACHLATOR_CLOUD_HELPER=<program>`, set by the system rather than in launch options, lets a two-way sync finish after
+  Steam's Exit Game: the game hands it a command line (`--cloud-sync-exit`) to start, unchanged, outside the game's
+  processes, for example with `systemd-run --user --collect --expand-environment=no -- "$@"`. That command waits for the
+  game to end, then syncs, logging to `logs/cloud-helper.txt` in the game's `machlator` folder. The helper's contract is
+  in the comment above `start_helper` in `linux/host/host_autocloud.cpp`.
 - `MACHLATOR_GAME_MEMORY_MB=<MiB> %command%` in a game's launch options is the APK's "Memory for the game": what the
   game is told it has (Cyberpunk 2077's profile sizes its texture and ray tracing budgets from it).
 - Cyberpunk 2077 from Steam (2.51) reaches its menus and character creation on an Adreno 830 with 8 GB; entering the

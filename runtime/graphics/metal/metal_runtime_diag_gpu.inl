@@ -39,7 +39,16 @@ std::atomic<bool> g_uncached_buffers{false};
 std::mutex g_trace_mtx;
 std::unordered_map<const void*, std::string> g_cb_trace;  // legacy_record_paths only (otherwise MlrMTLCommandBuffer::trace)
 std::atomic<bool> g_cb_trace_used{false};  // g_cb_trace got an entry in this run (queue_command_buffer drops stale ones)
-std::array<std::string, 8> g_recent_submits;
+// The shaders of the newest submissions by submission number (MlrMTLCommandBuffer::submit_seq). 64: the game goes on
+// submitting while the GPU hangs (0.4.87 log 232819: #20723 was stuck, the 8 kept then began at #20742).
+// g_finished_ok_seq: the newest one whose fence really signalled (g_completed_seq also passes those that failed, and
+// after a lost device every wait fails at once).
+std::atomic<uint64_t> g_finished_ok_seq{0};
+struct RecentSubmit {
+    uint64_t seq = 0;
+    std::string text;
+};
+std::array<RecentSubmit, 64> g_recent_submits;  // guarded by g_trace_mtx
 uint64_t g_recent_submit_seq = 0;
 
 void trace_append(std::string& t, std::string_view item) {
@@ -308,8 +317,9 @@ void trace_submit(MlrMTLCommandBuffer* cb, uint64_t frame) {
     std::string t = it != g_cb_trace.end() ? std::move(it->second) : std::string();
     if (it != g_cb_trace.end()) g_cb_trace.erase(it);
     if (!own.empty()) t = t.empty() ? std::move(own) : t + " " + own;  // a mode switch while it was recorded
-    g_recent_submits[g_recent_submit_seq % g_recent_submits.size()] =
-        "#" + std::to_string(g_recent_submit_seq) + " frame=" + std::to_string(frame) + ": " + (t.empty() ? "(no shaders)" : t);
+    g_recent_submits[g_recent_submit_seq % g_recent_submits.size()] = {
+        cb->submit_seq,
+        "#" + std::to_string(cb->submit_seq) + " frame=" + std::to_string(frame) + ": " + (t.empty() ? "(no shaders)" : t)};
     SubmittedBreadcrumbs& sb = g_submit_bc[g_recent_submit_seq % g_submit_bc.size()];
     sb.submit_no = g_recent_submit_seq;
     sb.frame = frame;
@@ -1458,14 +1468,41 @@ void dump_breadcrumbs(bool from_hang_watchdog = false) {
     }
 }
 
-void dump_recent_submits() {
+void log_submit_text(const std::string& s) {
+    for (size_t off = 0; off < s.size(); off += 1800) {
+        MLR_LOGE("MLR_MTL", "  %s%s", off ? "... " : "", s.substr(off, 1800).c_str());
+    }
+}
+
+// The oldest submissions the GPU has not finished (at most `count`): the queue runs in order, so a hang or fault is in
+// the first of them that has shaders. Needs no breadcrumbs.
+void dump_unfinished_submits(size_t count) {
+    const uint64_t done = g_finished_ok_seq.load(std::memory_order_acquire);
     std::lock_guard lock(g_trace_mtx);
-    const size_t n = std::min<uint64_t>(g_recent_submit_seq, g_recent_submits.size());
-    MLR_LOGE("MLR_MTL", "Last %zu submitted command buffers before the failure (oldest first):", n);
-    for (uint64_t i = g_recent_submit_seq - n; i < g_recent_submit_seq; ++i) {
-        const std::string& s = g_recent_submits[i % g_recent_submits.size()];
-        for (size_t off = 0; off < s.size(); off += 1800) {
-            MLR_LOGE("MLR_MTL", "  %s%s", off ? "... " : "", s.substr(off, 1800).c_str());
+    const uint64_t n = std::min<uint64_t>(g_recent_submit_seq, g_recent_submits.size());
+    size_t shown = 0;
+    for (uint64_t i = g_recent_submit_seq - n; i < g_recent_submit_seq && shown < count; ++i) {
+        const RecentSubmit& r = g_recent_submits[i % g_recent_submits.size()];
+        if (r.seq <= done) continue;
+        if (shown++ == 0) {
+            MLR_LOGE("MLR_MTL", "Finished up to command buffer #%llu; the oldest unfinished ones (the GPU is in the first "
+                     "with shaders%s):", static_cast<unsigned long long>(done),
+                     r.seq > done + 1 ? "; older unfinished ones are no longer known" : "");
         }
+        log_submit_text(r.text);
+    }
+    if (shown == 0) MLR_LOGE("MLR_MTL", "No unfinished command buffer known (finished up to #%llu)",
+                             static_cast<unsigned long long>(done));
+}
+
+void dump_recent_submits() {
+    dump_unfinished_submits(6);
+    if (g_vk) g_vk->log_recent_binds(g_finished_ok_seq.load(std::memory_order_acquire));
+    std::lock_guard lock(g_trace_mtx);
+    const uint64_t n = std::min<uint64_t>(g_recent_submit_seq, 4);
+    MLR_LOGE("MLR_MTL", "Last %llu submitted command buffers before the failure (oldest first):",
+             static_cast<unsigned long long>(n));
+    for (uint64_t i = g_recent_submit_seq - n; i < g_recent_submit_seq; ++i) {
+        log_submit_text(g_recent_submits[i % g_recent_submits.size()].text);
     }
 }

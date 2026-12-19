@@ -500,6 +500,46 @@ void AirLowering::lower_cmp(const AirInst& inst) {
 
 void AirLowering::lower_select(const AirInst& inst) {
     if (inst.args.size() < 3) return;
+    // `select i1 %c, ptr %local, ptr null` (either way round, or undef for null): a bounds-checked read of a constant
+    // table, `%in_range ? &table[i] : null` ahead of the load (found in Ubisoft's Anvil shaders, Assassin's Creed
+    // Shadows 2026-12-18: 1158 of its 1240 fallback lines, e.g. ExpandWaterClassification_cs over
+    // @air_offsets.0.hca). A load or store through null is undefined, so the result is the local pointer itself; each
+    // run-time index of its path becomes 0 when null is picked, so even that path stays inside the local.
+    auto null_ptr_const = [&](uint32_t vid) {
+        if (vid >= mod.values.size()) return false;
+        const AirValue& v = mod.values[vid];
+        return v.kind == AirValue::Const && (v.is_null || v.is_undef);
+    };
+    for (int k = 0; k < 2; ++k) {
+        const uint32_t lv = inst.args[k];
+        if (!null_ptr_const(inst.args[1 - k]) || !local_ptrs.count(lv) || !local_paths.count(lv)) continue;
+        const uint32_t cond = get_val(inst.args[2]);
+        if (spv.result_type_of(cond) != t_bool) break;  // a vector condition: the general path below reports it
+        LocalPtrRef lp = local_ptrs[lv];
+        LocalPtrPath p = local_paths[lv];
+        bool changed = false;
+        for (size_t j = 0; j < p.idxs.size() && j < p.idx_types.size(); ++j) {
+            // Constant indices (struct fields among them, which must stay constants) are in range already.
+            if (spv.result_type_of(p.idxs[j]) == 0 || p.idx_types[j] == 0) continue;
+            const uint32_t zero = spv.const_null(p.idx_types[j]);
+            const uint32_t s = spv.alloc_id();
+            spv.emit_op(169 /* OpSelect */, {p.idx_types[j], s, cond, k == 0 ? p.idxs[j] : zero, k == 0 ? zero : p.idxs[j]});
+            p.idxs[j] = s;
+            changed = true;
+        }
+        if (changed) {
+            const uint32_t ac = spv.alloc_id();
+            std::vector<uint32_t> ops{spv.type_pointer(lp.storage, lp.elem_spv_type), ac, p.root};
+            ops.insert(ops.end(), p.idxs.begin(), p.idxs.end());
+            spv.emit_op(65 /* OpAccessChain */, ops);
+            lp.spv_ptr = ac;
+        }
+        local_ptrs[inst.val_idx] = lp;
+        local_paths[inst.val_idx] = std::move(p);
+        mod.values[inst.val_idx].spv_id = lp.spv_ptr;
+        mod.values[inst.val_idx].spv_type = mod.values[lv].spv_type;
+        return;
+    }
     if (local_ptrs.count(inst.args[0]) || local_ptrs.count(inst.args[1])) {
         // select of two local pointers -> selected root + selected indices.
         MultiLocalPtr m;

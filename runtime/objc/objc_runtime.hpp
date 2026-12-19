@@ -106,6 +106,12 @@ ObjcClass* register_class(
 void register_method(ObjcClass* cls, const char* sel_name, IMP imp);
 void register_class_method(ObjcClass* cls, const char* sel_name, IMP imp);
 
+// True when `cls` is a class object the runtime created itself (register_class, the NSObject roots,
+// objc_allocateClassPair). normalize_class() hands back a pointer it does not know unchanged (a raw class object of a
+// guest image, a stale value); the class-chain walks ask this before they read `cls->methods`, so foreign memory is
+// never read as a class. No Man's Sky 4.70 died exactly there (mac-experiment/recon/02-fault-2026-12-17.md).
+bool is_host_class(const void* cls);
+
 ObjcClass* lookup_class(const char* name);
 // Classes of the game's images whose own instance methods include `sel` (not inherited), in name order.
 std::vector<ObjcClass*> game_classes_implementing(const char* sel);
@@ -119,6 +125,10 @@ void retain_object(ObjcObject* obj);
 // under the same lock before the memory goes), then try_retain_object there.
 bool try_retain_object(ObjcObject* obj);
 void release_object(ObjcObject* obj);
+// What objc_release does with the object (objc_runtime.cpp rt_objc_release): an NSAutoreleasePool is drained, as
+// -release does, before its object goes; anything else is release_object. For CFRelease of an Objective-C object,
+// which on macOS sends it -release.
+void release_as_objc_release(ObjcObject* obj);
 // A __weak variable of the host's own (objc_storeWeak / objc_loadWeakRetained): `slot` starts as nullptr, stays at one
 // address while it holds an object, and is set back to nullptr before its memory goes.
 void* weak_store(void** slot, void* value);
