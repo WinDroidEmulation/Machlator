@@ -361,7 +361,7 @@ void AirLowering::struct_exec(const cfg::PlanItem& it) {
                 }
                 return c.lbls[0];
             };
-            std::vector<uint32_t> ops{sel, c.lbls[0]};
+            Words ops{sel, c.lbls[0]};
             for (const auto& [cv, tgt] : sw.switch_cases) {
                 if (sel_bits > 32) {
                     ops.push_back(static_cast<uint32_t>(cv));
@@ -584,7 +584,7 @@ void AirLowering::lower_phi(const AirInst& inst) {
         };
         if (m.cand_count() > 1) {
             m.sel = spv.alloc_id();
-            std::vector<uint32_t> ops{t_u32, m.sel};
+            Words ops{t_u32, m.sel};
             for (size_t i = 0; i < vals.size(); ++i) {
                 ops.push_back(spv.const_u32(cand[i]));
                 ops.push_back(edge_lbl(inst.phi_incoming[i].second));
@@ -601,7 +601,7 @@ void AirLowering::lower_phi(const AirInst& inst) {
                     continue;
                 }
                 const uint32_t ph = spv.alloc_id();
-                std::vector<uint32_t> ops{m.idx_types[j], ph};
+                Words ops{m.idx_types[j], ph};
                 for (size_t i = 0; i < vals.size(); ++i) {
                     ops.push_back(local_paths[vals[i]].idxs[j]);
                     ops.push_back(edge_lbl(inst.phi_incoming[i].second));

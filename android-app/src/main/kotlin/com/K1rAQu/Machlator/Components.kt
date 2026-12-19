@@ -132,6 +132,198 @@ object Components {
             .show()
     }
 
+    /** The sets of QNN libraries for FSR 4 Lite on the NPU ([NpuPacks]): downloaded here or installed from a file. */
+    fun npuArch(): String? = NpuFiles.archOf(SocNames.model)
+    fun npuPacks(ctx: Context): List<NpuPacks.Pack> = NpuPacks.list(ctx.filesDir)
+    fun npuPack(ctx: Context): NpuPacks.Pack? = NpuPacks.active(ctx.filesDir, npuArch())
+
+    /** The phone may have an NPU the files are for: any Qualcomm chip, whether or not its model is known here. */
+    fun npuPossible(): Boolean = npuArch() != null || SocNames.vendor == "Qualcomm"
+
+    /** Said of a set that is not made for this chip's NPU; null when it is, or when the chip is not known. */
+    fun npuWarning(arch: String): String? {
+        val chip = npuArch()
+        return if (chip == null || chip == arch) null
+        else tr("For Hexagon V$arch, and this phone has V$chip: it will most likely not start, and the GPU will do the work",
+            "Для Hexagon V$arch, а в этом телефоне V$chip: скорее всего не запустится, и работать будет видеоядро",
+            "Для Hexagon V$arch, а в цьому телефоні V$chip: найімовірніше не запуститься, і працюватиме відеоядро")
+    }
+
+    /** Which of the installed sets to use. */
+    fun chooseNpuPack(activity: Activity, then: () -> Unit) {
+        val packs = npuPacks(activity)
+        val current = npuPack(activity)?.id
+        AlertDialog.Builder(activity)
+            .setTitle(tr("NPU files", "Файлы для NPU", "Файли для NPU"))
+            .setSingleChoiceItems(packs.map { npuLabel(it) }.toTypedArray(), packs.indexOfFirst { it.id == current }) { dialog, which ->
+                NpuPacks.choose(activity.filesDir, packs[which].id)
+                dialog.dismiss()
+                then()
+            }
+            .setNegativeButton(tr("Cancel", "Отмена", "Скасувати"), null)
+            .show()
+    }
+
+    private fun npuLabel(p: NpuPacks.Pack) =
+        p.title + (if (p.downloaded) "" else tr(" · from a file", " · из файла", " · з файлу"))
+
+    /** The Hexagon version to download the files for, when the phone's own is not known here or another is to be tried. */
+    fun chooseNpuArch(activity: Activity, then: () -> Unit) {
+        val chip = npuArch()
+        val archs = NpuFiles.archs
+        val items = archs.map {
+            "Hexagon V$it · " + sizeText(NpuFiles.downloadBytes(it)) +
+                (if (it == chip) tr(" · this phone", " · этот телефон", " · цей телефон") else "")
+        }
+        AlertDialog.Builder(activity)
+            .setTitle(tr("Version of the NPU", "Версия NPU", "Версія NPU"))
+            .setItems(items.toTypedArray()) { _, which -> downloadNpu(activity, archs[which], then) }
+            .setNegativeButton(tr("Cancel", "Отмена", "Скасувати"), null)
+            .show()
+    }
+
+    /** Installs a set from a picked archive and makes it the one in use; [then] runs on the UI thread after either outcome. */
+    fun installNpuPack(activity: Activity, uri: Uri, then: () -> Unit) {
+        val name = displayName(activity, uri)
+        val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+        val dialog = AlertDialog.Builder(activity)
+            .setTitle(tr("Installing the NPU files", "Установка файлов для NPU", "Встановлення файлів для NPU"))
+            .setMessage(name).setCancelable(false)
+            .setNegativeButton(tr("Cancel", "Отмена", "Скасувати")) { _, _ -> cancelled.set(true) }
+            .show()
+        Thread({
+            var shown = -1
+            val result = runCatching {
+                val total = activity.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
+                    if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else 0L
+                } ?: 0L
+                val input = activity.contentResolver.openInputStream(uri)
+                    ?: error(tr("the file cannot be opened", "файл не открывается", "файл не відкривається"))
+                val pack = input.use {
+                    NpuPacks.install(activity.filesDir, name, it, total, npuArch(), { cancelled.get() || activity.isDestroyed }) { share ->
+                        val percent = (share * 100).toInt()
+                        if (percent != shown) {
+                            shown = percent
+                            activity.runOnUiThread { if (dialog.isShowing) dialog.setMessage("$name\n\n$percent %") }
+                        }
+                    }
+                }
+                NpuPacks.choose(activity.filesDir, pack.id)
+                pack
+            }
+            result.onFailure { android.util.Log.w("MLR_NPU", "QNN files from a file: $it") }
+            activity.runOnUiThread {
+                if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
+                if (dialog.isShowing) dialog.dismiss()
+                result.onSuccess { p ->
+                    val warning = npuWarning(p.arch)
+                    if (warning == null) Toast.makeText(activity, tr("Installed: ${p.title}", "Установлен: ${p.title}", "Встановлено: ${p.title}"), Toast.LENGTH_LONG).show()
+                    else AlertDialog.Builder(activity).setTitle(p.title).setMessage(warning).setPositiveButton("OK", null).show()
+                }.onFailure { e ->
+                    if ((e as? NpuPacks.Refused)?.why != NpuPacks.Why.CANCELLED) AlertDialog.Builder(activity)
+                        .setTitle(tr("Could not install", "Не удалось установить", "Не вдалося встановити"))
+                        .setMessage("$name\n\n${npuReason(e)}")
+                        .setPositiveButton("OK", null)
+                        .show()
+                }
+                then()
+            }
+        }, "mlr-npu-pack").start()
+    }
+
+    private fun npuReason(e: Throwable): String {
+        val r = e as? NpuPacks.Refused ?: return e.message ?: e.javaClass.simpleName
+        return when (r.why) {
+            NpuPacks.Why.NOT_ARCHIVE -> tr("This is not an archive the app can read: .tzst, .tar, .tar.gz, .tar.xz, .zip or .aar is needed.",
+                "Это не архив, который приложение умеет читать: нужен .tzst, .tar, .tar.gz, .tar.xz, .zip или .aar.",
+                "Це не архів, який застосунок уміє читати: потрібен .tzst, .tar, .tar.gz, .tar.xz, .zip або .aar.")
+            NpuPacks.Why.MISSING -> tr("The archive has no ${r.what}.", "В архиве нет ${r.what}.", "В архіві немає ${r.what}.")
+            NpuPacks.Why.WRONG_FILE -> tr("${r.what} is not for an Android phone.", "${r.what} не для телефона на Android.",
+                "${r.what} не для телефона на Android.")
+            NpuPacks.Why.DAMAGED -> tr("The archive is damaged. ${r.what}", "Архив повреждён. ${r.what}", "Архів пошкоджено. ${r.what}").trim()
+            NpuPacks.Why.TOO_BIG -> tr("${r.what} is too big.", "${r.what}: слишком большой файл.", "${r.what}: завеликий файл.")
+            NpuPacks.Why.CANCELLED -> tr("Cancelled", "Отменено", "Скасовано")
+        }
+    }
+
+    /** Says what will be downloaded, from where and under which licence, and does it on a yes; [then] on the UI thread. */
+    fun downloadNpu(activity: Activity, arch: String, then: () -> Unit) {
+        val down = sizeText(NpuFiles.downloadBytes(arch))
+        val disk = sizeText(NpuFiles.diskBytes(arch))
+        AlertDialog.Builder(activity)
+            .setTitle(tr("Download the NPU files?", "Скачать файлы для NPU?", "Завантажити файли для NPU?") + " · V$arch")
+            .setMessage(tr("Qualcomm's QNN runtime ${NpuFiles.VERSION}: $down to download, $disk in the app's storage.\n\n" +
+                "It is Qualcomm's own software, not part of this app. It comes from Maven Central (repo1.maven.org), where " +
+                "Qualcomm publishes it, under the ${NpuFiles.LICENSE_NAME}. By downloading it you accept that licence; its " +
+                "text is on the page of the package and is saved with the files.",
+                "QNN runtime ${NpuFiles.VERSION} от Qualcomm: скачать $down, в памяти приложения займёт $disk.\n\n" +
+                    "Это программа Qualcomm, в приложение она не входит. Скачивается с Maven Central (repo1.maven.org), где её " +
+                    "публикует сама Qualcomm, на условиях ${NpuFiles.LICENSE_NAME}. Скачивая, вы принимаете эту лицензию; её " +
+                    "текст есть на странице пакета и сохранится вместе с файлами.",
+                "QNN runtime ${NpuFiles.VERSION} від Qualcomm: завантажити $down, у пам'яті застосунку займе $disk.\n\n" +
+                    "Це програма Qualcomm, до застосунку вона не входить. Завантажується з Maven Central (repo1.maven.org), де " +
+                    "її публікує сама Qualcomm, на умовах ${NpuFiles.LICENSE_NAME}. Завантажуючи, ви приймаєте цю ліцензію; її " +
+                    "текст є на сторінці пакета і збережеться разом із файлами."))
+            .setPositiveButton(tr("Accept and download", "Принять и скачать", "Прийняти й завантажити")) { _, _ -> fetchNpu(activity, arch, then) }
+            .setNeutralButton(tr("Page of the package", "Страница пакета", "Сторінка пакета")) { _, _ ->
+                runCatching { activity.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse(NpuFiles.PAGE))) }
+            }
+            .setNegativeButton(tr("Cancel", "Отмена", "Скасувати"), null)
+            .show()
+    }
+
+    private fun fetchNpu(activity: Activity, arch: String, then: () -> Unit) {
+        val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+        val title = tr("Downloading the NPU files", "Скачиваю файлы для NPU", "Завантажую файли для NPU")
+        val dialog = AlertDialog.Builder(activity).setTitle(title).setMessage("0 %").setCancelable(false)
+            .setNegativeButton(tr("Cancel", "Отмена", "Скасувати")) { _, _ -> cancelled.set(true) }
+            .show()
+        val dir = NpuPacks.downloadDir(activity.filesDir, arch)
+        Thread({
+            var shown = -1
+            val result = runCatching {
+                NpuFiles.install(dir, arch, NpuFiles.Http(), { cancelled.get() || activity.isDestroyed },
+                    { NpuPacks.describe(it, NpuFiles.VERSION, arch, "") }) { share ->
+                    val percent = (share * 100).toInt()
+                    if (percent != shown) {
+                        shown = percent
+                        activity.runOnUiThread { if (dialog.isShowing) dialog.setMessage("$percent %") }
+                    }
+                }
+            }
+            result.onSuccess { NpuPacks.choose(activity.filesDir, dir.name) }
+            result.onFailure { android.util.Log.w("MLR_NPU", "QNN runtime: $it") }
+            activity.runOnUiThread {
+                if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
+                if (dialog.isShowing) dialog.dismiss()
+                result.onSuccess {
+                    Toast.makeText(activity, tr("The NPU files are installed", "Файлы для NPU установлены", "Файли для NPU встановлено"), Toast.LENGTH_LONG).show()
+                }.onFailure { e ->
+                    if (!cancelled.get()) AlertDialog.Builder(activity)
+                        .setTitle(tr("Could not download", "Не удалось скачать", "Не вдалося завантажити"))
+                        .setMessage(e.message ?: e.javaClass.simpleName)
+                        .setPositiveButton("OK", null)
+                        .show()
+                }
+                then()
+            }
+        }, "mlr-npu-files").start()
+    }
+
+    fun confirmDeleteNpu(activity: Activity, pack: NpuPacks.Pack, then: () -> Unit) {
+        AlertDialog.Builder(activity)
+            .setTitle(tr("Delete the NPU files?", "Удалить файлы для NPU?", "Видалити файли для NPU?"))
+            .setMessage(npuLabel(pack) + "\n\n" + tr("Without files for this phone's NPU FSR 4 Lite runs on the GPU.",
+                "Без файлов для NPU этого телефона FSR 4 Lite работает на видеоядре.",
+                "Без файлів для NPU цього телефона FSR 4 Lite працює на відеоядрі."))
+            .setPositiveButton(tr("Delete", "Удалить", "Видалити")) { _, _ ->
+                NpuPacks.delete(activity.filesDir, pack.id)
+                then()
+            }
+            .setNegativeButton(tr("Cancel", "Отмена", "Скасувати"), null)
+            .show()
+    }
+
     /**
      * The FSR 4 network package (.mlrnn: weights in the format of runtime/graphics/nn/nn_vk.hpp) the player installed,
      * copied into the app's data. No weights ship with the app.

@@ -1043,7 +1043,7 @@ uint32_t AirLowering::shape_stage_input(uint32_t raw, const VertexInputVar& vin,
         spv.emit_op(81 /* OpCompositeExtract */, {c32, shaped, v4, 0});
     } else if (cnt < 4) {
         shaped = spv.alloc_id();
-        std::vector<uint32_t> ops{spv.type_vector(c32, cnt), shaped, v4, v4};
+        Words ops{spv.type_vector(c32, cnt), shaped, v4, v4};
         for (uint32_t k = 0; k < cnt; ++k) ops.push_back(k);
         spv.emit_op(79 /* OpVectorShuffle */, ops);
     }
@@ -1172,7 +1172,7 @@ bool AirLowering::call_patch_control_point(const AirInst& inst, const std::strin
         return true;
     }
     const uint32_t idx = get_val(inst.args[0]);
-    std::vector<uint32_t> ops{map_type(rt), spv.alloc_id()};
+    Words ops{map_type(rt), spv.alloc_id()};
     const uint32_t res = ops[1];
     for (size_t f = 0; f < st->elems.size(); ++f) {
         const VertexInputVar& vin = tess_cp_inputs[f];
@@ -1382,7 +1382,7 @@ uint32_t AirLowering::load_fetch_input(const FetchInputVar& fi, uint32_t air_t, 
     };
     const AirType* at = air_t < mod.types.size() ? &mod.types[air_t] : nullptr;
     if (at && at->kind == AirType::Vector && !at->elems.empty()) {
-        std::vector<uint32_t> ops{spv_t, spv.alloc_id()};
+        Words ops{spv_t, spv.alloc_id()};
         for (uint32_t k = 0; k < std::clamp<uint32_t>(at->count, 2, 4); ++k) ops.push_back(lane(k, at->elems[0]));
         spv.emit_op(80 /* OpCompositeConstruct */, ops);
         return ops[1];
@@ -1475,7 +1475,7 @@ void AirLowering::bind_parameters() {
             };
             const AirType* at = v.type_id < mod.types.size() ? &mod.types[v.type_id] : nullptr;
             if (at && at->kind == AirType::Vector && !at->elems.empty()) {
-                std::vector<uint32_t> op{spv_t, spv.alloc_id()};
+                Words op{spv_t, spv.alloc_id()};
                 for (uint32_t k = 0; k < std::clamp<uint32_t>(at->count, 2, 4); ++k) op.push_back(lane_to_air(k, at->elems[0]));
                 spv.emit_op(80 /* OpCompositeConstruct */, op);
                 v.spv_id = op[1];
@@ -1514,7 +1514,7 @@ void AirLowering::bind_parameters() {
                     uint32_t fv = (cnt == 4) ? raw : spv.alloc_id();
                     if (cnt < 4) {
                         uint32_t fvt = spv.type_vector(t_f32, cnt);
-                        std::vector<uint32_t> op{fvt, fv};
+                        Words op{fvt, fv};
                         op.insert(op.end(), cs.begin(), cs.end());
                         spv.emit_op(80 /* OpCompositeConstruct */, op);
                     }

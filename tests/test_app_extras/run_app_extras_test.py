@@ -5,6 +5,7 @@ compiled the way ibtool lays it out: binary property lists). What the test never
 
 from __future__ import annotations
 
+import datetime
 import plistlib
 import shutil
 import subprocess
@@ -105,10 +106,21 @@ def make_app() -> Path:
     return app
 
 
+LIST = {"text": 'a <b> & "c" \u00e9\U0001f600', "minus": -5, "big": 9007199254740993, "real": 0.1, "yes": True, "no": False,
+        "bytes": bytes(range(256)), "date": datetime.datetime(2025, 6, 15, 15, 6, 40), "list": list(range(19)) + ["last"],
+        "nested": {"empty": {}, "none": [], "wide": 70000, "long": "x" * 300}}
+
+
 def main() -> int:
     tc = toolchain.find()
     WORK.mkdir(parents=True, exist_ok=True)
     app = make_app()
+    lists = WORK / "lists"
+    lists.mkdir(exist_ok=True)
+    (lists / "lists.plist").write_bytes(plistlib.dumps(LIST))
+    (lists / "lists.bin").write_bytes(plistlib.dumps(LIST, fmt=plistlib.FMT_BINARY))
+    for name in ("out.plist", "out.bin"):
+        (lists / name).unlink(missing_ok=True)
     exe = WORK / "app_extras_test"
     rt = ROOT / "runtime"
     subprocess.run([str(c) for c in (
@@ -117,10 +129,19 @@ def main() -> int:
         rt / "objc" / "objc_runtime.cpp", TEST_DIR / "frameworks_core_pc.cpp", rt / "frameworks" / "frameworks_ext.cpp",
         rt / "frameworks" / "host_net_util.cpp", rt / "loader" / "symbol_resolver.cpp", rt / "loader" / "macho_parser.cpp",
         rt / "loader" / "macho_mapper.cpp", "-o", exe)], check=True)
-    script = (f"d=$(mktemp -d) && cp '{wsl_path(exe)}' $d/ && cp -r '{wsl_path(app)}' $d/Game.app && "
+    script = (f"d=$(mktemp -d) && cp '{wsl_path(exe)}' $d/ && cp -r '{wsl_path(app)}' $d/Game.app && cp '{wsl_path(lists)}'/* $d/ && "
               f"chmod +x $d/app_extras_test && {'APP_EXTRAS_LOG=1 ' if '--log' in sys.argv else ''}"
-              f"$d/app_extras_test $d/Game.app; r=$?; rm -rf $d; exit $r")
+              f"$d/app_extras_test $d/Game.app; r=$?; cp $d/out.* '{wsl_path(lists)}'/; rm -rf $d; exit $r")
     rc = subprocess.run(["wsl", "-e", "bash", "-c", script]).returncode
+    for name in ("out.plist", "out.bin"):  # what the runtime wrote, read by another program
+        try:
+            same = plistlib.loads((lists / name).read_bytes()) == LIST
+        except Exception as e:  # noqa: BLE001
+            same, rc = False, rc or 1
+            print(f"{name}: {e!r}")
+        if not same:
+            print(f"FAILED: {name} is not the list that was read")
+            rc = rc or 1
     print("Application extras test:", "PASS" if rc == 0 else f"FAIL (exit code {rc})")
     return rc
 

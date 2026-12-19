@@ -460,6 +460,84 @@ int main() {
         never.look(40);
         never.look(7);  // a lost count may make it smaller
         check(never.heat == 20, "a count that went back adds nothing");
+        UseHeat frame, seldom;
+        for (uint64_t n = 1; n <= 12; ++n) frame.look(n * 5), seldom.look(n / 2);
+        check(frame.every_frame() && !seldom.every_frame(), "one draw a frame at 20 fps is every frame, two a second are not");
+    }
+    {
+        // Builds set aside: nobody has asked for them.
+        static std::atomic<bool> s_spare{false};
+        const Pool::Hooks hooks{&compile, &published, &discard, &start_threads, [] { return s_spare.load(); }};
+        auto nap = [] { std::this_thread::sleep_for(std::chrono::milliseconds(40)); };
+        std::vector<std::thread> threads;
+        g_threads = &threads;
+        g_thread_count = 2;
+        g_published = g_discarded = g_order_n = 0;
+        Pool pool{hooks};
+        pool.set_ahead_of_need(3);
+        Zeroed s[10];
+        auto aside = [&](int i) { return pool.submit(*s[i].s, Build{nullptr, i + 1}, nullptr, true, BuildRank::kAside); };
+        bool taken = true;
+        for (int i = 0; i < 7; ++i) taken = aside(i) && taken;
+        nap();
+        check(taken && pool.stats.aside == 7 && pool.stats.aside_now == 7 && g_order_n == 0, "set aside: not built");
+        check(!pool.busy() && pool.unfinished() == 0 && pool.stats.submitted == 0 && pool.stats.queued == 0, "and the pool is idle all the same");
+        check(pool.missing(*s[0].s, BuildRank::kWanted), "a draw asks for one");
+        check(pool.wait_for(*s[0].s, 10'000'000'000) && s[0].s->value == 1, "then a thread builds it");
+        check(pool.wait(*s[1].s) == 2 && pool.stats.aside_wanted == 2 && pool.stats.submitted == 2, "a thread that waits for one gets it");
+        pool.cancel(*s[2].s);
+        check(!s[2].s->pending() && pool.stats.aside_gone == 1 && pool.stats.aside_now == 4, "one released unbuilt is counted");
+        while (pool.busy()) std::this_thread::yield();
+        nap();
+        g_order_n = 0;
+        s_spare = true;
+        check(pool.submit(*s[7].s, Build{nullptr, 8}, nullptr, true), "a wanted build wakes the pool");
+        for (int i = 0; i < 2000 && pool.stats.aside_built != 3; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        nap();
+        check(pool.stats.aside_built == 3 && pool.stats.aside_now == 1 && g_order[0] == 8 && g_order[1] == 7 && g_order[2] == 6 &&
+                  g_order[3] == 5, "with time to spare: after it the newest three, and no more");
+        s_spare = false;
+        check(aside(8) && pool.stop(std::chrono::milliseconds(10000)) == 2 && !s[3].s->pending() && !s[8].s->pending(),
+              "stop drops those left");
+        check(!aside(9) && pool.wait(*s[9].s) == 10, "afterwards the caller builds");
+        for (auto& t : threads) t.join();
+    }
+    {
+        // Set aside and taken back by several threads, with time to spare.
+        static const Pool::Hooks hooks{&compile, &published, &discard, &start_threads, [] { return true; }};
+        std::vector<std::thread> threads;
+        g_threads = &threads;
+        g_thread_count = 3;
+        Pool pool{hooks};
+        pool.set_ahead_of_need(64);
+        std::atomic<int> wrong{0};
+        std::vector<std::thread> game;
+        for (int t = 0; t < 4; ++t) {
+            game.emplace_back([&pool, &wrong, t] {
+                unsigned x = 99u + static_cast<unsigned>(t);
+                for (int i = 1; i <= 3000; ++i) {
+                    x = x * 1103515245u + 12345u;
+                    Zeroed a;
+                    pool.submit(*a.s, Build{std::make_shared<int>(i), i}, &g_owner_hits, true,
+                                (x >> 8) % 4 ? BuildRank::kAside : BuildRank::kCreated);
+                    if ((x >> 16) % 3 == 0 && pool.wait(*a.s) != i) ++wrong;
+                    if ((x >> 16) % 3 == 1 && !pool.missing(*a.s, BuildRank::kWanted) && a.s->value != i) ++wrong;
+                    if ((x >> 22) % 64 == 0) pool.hurry((x >> 28) % 2);
+                    pool.cancel(*a.s);
+                }
+            });
+        }
+        for (auto& t : game) t.join();
+        pool.stop(std::chrono::milliseconds(10000));
+        for (auto& t : threads) t.join();
+        check(wrong == 0 && pool.stats.aside_now == 0 && pool.stats.running == 0 && pool.stats.queued == 0, "four threads: nothing lost");
+    }
+    {
+        check(!AsideRule::set_aside(50, 12000, 10, 0), "little is recorded: all are built");
+        check(!AsideRule::set_aside(600, 200, 0, 0), "a few new ones: built");
+        check(AsideRule::set_aside(600, 400, 20, 0), "hundreds that nothing draws with: set aside");
+        check(!AsideRule::set_aside(600, 1000, 300, 0), "a game that draws with much of what it makes: built");
+        check(!AsideRule::set_aside(600, 12000, 20, 64), "a game that releases them, to fill the driver's cache: built");
     }
     {
         // What is drawn most goes first, and only so many threads work for what nothing has drawn with yet.

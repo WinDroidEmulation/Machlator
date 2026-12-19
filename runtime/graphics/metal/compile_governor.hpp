@@ -39,16 +39,18 @@ uint32_t pool_threads();
 // the destructor rests as long as the current heat level asks (once 10 ms of work have come together, so not after
 // every job that a cache answered at once) and then frees the slot. `beside_game`: the game is running and waits for
 // none of it, so on a hot phone the rest also grows with the work done (kRestPerWork); that part is without the slot.
+// `drawn_now`: of those, one whose result the GPU works with in every frame from then on. It cools the phone itself, so
+// at level 4 it rests as at level 3.
 class Slot {
 public:
-    explicit Slot(bool beside_game = false);
+    explicit Slot(bool beside_game = false, bool drawn_now = false);
     ~Slot();
     Slot(const Slot&) = delete;
     Slot& operator=(const Slot&) = delete;
 
 private:
     int64_t t0_ = 0;
-    const bool beside_game_;
+    const bool beside_game_, drawn_now_;
 };
 
 // "level 2 (CPU 84 C, headroom 0.71): 2 of 7 slots, rest 40 ms, waited 12.3 s in all" for the log.

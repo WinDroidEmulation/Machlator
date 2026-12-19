@@ -2285,8 +2285,8 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     objc::register_method(g_cls_cmd_buf, "blitCommandEncoder", reinterpret_cast<objc::IMP>(&ExtraMetalTypes::cb_blit_encoder));
     objc::register_method(g_cls_cmd_buf, "blitCommandEncoderWithDescriptor:", reinterpret_cast<objc::IMP>(&ExtraMetalTypes::cb_blit_encoder));
     objc::register_method(g_cls_cmd_buf, "computeCommandEncoder", reinterpret_cast<objc::IMP>(&cb_compute_encoder));
-    objc::register_method(g_cls_cmd_buf, "computeCommandEncoderWithDescriptor:", reinterpret_cast<objc::IMP>(&cb_compute_encoder));
-    objc::register_method(g_cls_cmd_buf, "computeCommandEncoderWithDispatchType:", reinterpret_cast<objc::IMP>(&cb_compute_encoder));
+    objc::register_method(g_cls_cmd_buf, "computeCommandEncoderWithDescriptor:", reinterpret_cast<objc::IMP>(&cb_compute_encoder_desc));
+    objc::register_method(g_cls_cmd_buf, "computeCommandEncoderWithDispatchType:", reinterpret_cast<objc::IMP>(&cb_compute_encoder_type));
     objc::register_method(g_cls_cmd_buf, "presentDrawable:",
         reinterpret_cast<objc::IMP>(+[](MlrMTLCommandBuffer* cb, objc::SEL s, MlrCAMetalDrawable* drw) {
             g_stat_present_plain.fetch_add(1, std::memory_order_relaxed);
@@ -3952,8 +3952,13 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             }
         }));
     objc::register_method(g_cls_compute_enc, "setThreadgroupMemoryLength:atIndex:", reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder*, objc::SEL, uint64_t, uint64_t) {}));
-    objc::register_method(g_cls_compute_enc, "memoryBarrierWithScope:", reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder*, objc::SEL, uint64_t) {}));
-    objc::register_method(g_cls_compute_enc, "memoryBarrierWithResources:count:", reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder*, objc::SEL, const void*, uint64_t) {}));
+    // Recorded by the next dispatch; a serial encoder's dispatches have a barrier each anyway.
+    objc::register_method(g_cls_compute_enc, "memoryBarrierWithScope:", reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, uint64_t) {
+        if (enc) enc->barrier_due = true;
+    }));
+    objc::register_method(g_cls_compute_enc, "memoryBarrierWithResources:count:", reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, const void*, uint64_t) {
+        if (enc) enc->barrier_due = true;
+    }));
     objc::register_method(g_cls_compute_enc, "dispatchThreadgroups:threadsPerThreadgroup:", reinterpret_cast<objc::IMP>(&cenc_dispatch));
     // setStageInRegion: -- the vertices (x) and instances (y) a kernel with [[stage_in]] is run for. Unity sends it
     // before every hull-kernel dispatch (UnityPlayer 6000.3.19 + 0x11d706c: origin (0, base instance, 0), size
@@ -4222,13 +4227,9 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     reg_mtl("_OBJC_CLASS_$_MTLStencilDescriptor", ExtraMetalTypes::cls_stencil_desc());
     // MTLCommandBufferDescriptor (-[MTLCommandQueue commandBufferWithDescriptor:]) and MTLComputePassDescriptor
     // (-[MTLCommandBuffer computeCommandEncoderWithDescriptor:]). Of what they carry only retainedReferences is used
-    // (commandBufferWithDescriptor: above): error options and log
-    // state add detail to errors the GPU does not report, and a serial compute encoder also satisfies a concurrent
-    // dispatch type. Counter sample buffers of a compute pass are not sampled (sampleBufferAttachments holds nothing).
+    // (commandBufferWithDescriptor: above) and the dispatch type (make_compute_encoder): error options and log state add
+    // detail to errors the GPU does not report. Counter sample buffers of a compute pass are not sampled (sampleBufferAttachments holds nothing).
     {
-        struct ComputePassDesc : objc::ObjcObject {
-            uint64_t dispatch_type;  // MTLDispatchTypeSerial 0, Concurrent 1
-        };
         static objc::ObjcClass* s_cbd = objc::register_class("MTLCommandBufferDescriptor", nsobj, sizeof(CmdBufDesc));
         static objc::ObjcClass* s_cpd = objc::register_class("MTLComputePassDescriptor", nsobj, sizeof(ComputePassDesc));
         objc::register_method(s_cbd, "init", reinterpret_cast<objc::IMP>(+[](CmdBufDesc* d, objc::SEL) -> void* {

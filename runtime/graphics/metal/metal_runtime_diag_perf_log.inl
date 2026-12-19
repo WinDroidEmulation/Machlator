@@ -557,9 +557,17 @@ void log_cpu_threads_window(double secs, uint64_t frames) {
     // game render pass (begin_render_pass deps[0] / deps[1]). Turnip applies them as a barrier at vkCmdBeginRenderPass
     // and at vkCmdEndRenderPass (tu_subpass_barrier), and with their access masks that is a clean + invalidate of
     // every cache and a wait for idle. Barriers with no command between them share one flush (tu_emit_cache_flush).
+    static uint64_t s_cc[3] = {};
+    double cc[3];
+    for (uint32_t i = 0; i < 3; ++i) {
+        const uint64_t v = hot_sum(kHotCcBarriersSkipped + i);
+        cc[i] = static_cast<double>(v - s_cc[i]) / f;
+        s_cc[i] = v;
+    }
     MLR_LOGI(kTag, "Barriers %.1fs per frame: %.1f counted:%s | blit copies without a barrier (disjoint ranges) %.1f | "
+             "compute encoders: %.1f serial, %.1f concurrent, dispatches of those without a barrier %.1f | "
              "plus render pass begin + end dependencies %.1f (not in the count)",
-             secs, bar_total, line.c_str(), static_cast<double>(skip - s_skip) / f, 2.0 * d[0]);
+             secs, bar_total, line.c_str(), static_cast<double>(skip - s_skip) / f, cc[1], cc[2], cc[0], 2.0 * d[0]);
     if (sync_test::g_sites.load(std::memory_order_relaxed) != 0 || sync_test::g_serial.load(std::memory_order_relaxed)) {
         static uint64_t s_full = 0;
         const uint64_t full = sync_test::g_full_barriers.load(std::memory_order_relaxed);
@@ -966,7 +974,7 @@ void log_window(double secs, uint64_t frames) {
 // pipelines, and which was something else. Called for every frame, under the present statistics' lock.
 void note_frame_gap(int64_t now, int64_t prev_present, uint64_t frame) {
     struct Snap {
-        uint64_t stood, cs_ns, cs, create_ns, translate_ns, translated, skipped, built;
+        uint64_t stood, cs_ns, cs, create_ns, translate_ns, translated, skipped, built, sims;
     };
     static Snap prev{};
     constexpr auto r = std::memory_order_relaxed;
@@ -974,10 +982,12 @@ void note_frame_gap(int64_t now, int64_t prev_present, uint64_t frame) {
     const auto& s = g_pso_pool.stats;
     const Snap cur{s.stood_ns.load(r),          g_cs_dispatch_compile_ns.load(r), g_cs_dispatch_compiles.load(r),
                    g_pso_create_wait_ns.load(r), g_shader_translate_ns.load(r),    shader_translation_total(),
-                   g_gfx_skipped_draws.load(r),  s.by_pool.load(r) + s.by_caller.load(r)};
+                   g_gfx_skipped_draws.load(r),  s.by_pool.load(r) + s.by_caller.load(r),
+                   g_cs_left_out_dispatches.load(r)};
     const Snap d{cur.stood - prev.stood,               cur.cs_ns - prev.cs_ns,           cur.cs - prev.cs,
                  cur.create_ns - prev.create_ns,       cur.translate_ns - prev.translate_ns,
-                 cur.translated - prev.translated,     cur.skipped - prev.skipped,       cur.built - prev.built};
+                 cur.translated - prev.translated,     cur.skipped - prev.skipped,       cur.built - prev.built,
+                 cur.sims - prev.sims};
     prev = cur;
     if (prev_present == 0 || now - prev_present < 100'000'000) return;
     static uint64_t s_n = 0;
@@ -985,11 +995,13 @@ void note_frame_gap(int64_t now, int64_t prev_present, uint64_t frame) {
     auto ms = [](uint64_t ns) { return static_cast<double>(ns) * 1e-6; };
     MLR_LOGW(kTag, "Late frame #%llu: %.0f ms after the one before (frame %llu). In that time: draws stood %.0f ms for render "
              "pipelines, %llu compute pipelines built at their dispatch in %.0f ms, creating calls waited %.0f ms, %llu shaders "
-             "translated in %.0f ms (several threads together) | %llu render pipelines built, %llu draws left out",
+             "translated in %.0f ms (several threads together) | %llu render pipelines built, %llu draws and %llu particle "
+             "simulations left out",
              static_cast<unsigned long long>(s_n), ms(static_cast<uint64_t>(now - prev_present)),
              static_cast<unsigned long long>(frame), ms(d.stood), static_cast<unsigned long long>(d.cs), ms(d.cs_ns),
              ms(d.create_ns), static_cast<unsigned long long>(d.translated), ms(d.translate_ns),
-             static_cast<unsigned long long>(d.built), static_cast<unsigned long long>(d.skipped));
+             static_cast<unsigned long long>(d.built), static_cast<unsigned long long>(d.skipped),
+             static_cast<unsigned long long>(d.sims));
 }
 
 // Every ~10 s of presenting: where the frame time goes (called after a present, outside g_vk_cmd_mtx, serialised by
@@ -1291,6 +1303,15 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
                      static_cast<unsigned long long>(ms.pool_blocks >> 20),
                      static_cast<unsigned long long>(ms.pool_used >> 20),
                      static_cast<unsigned long long>(ms.device_total() >> 20), mem_avail / 1024);
+#if defined(__ANDROID__)
+            if (vk::DriverHeapStats dh{}; vk::custom_driver_heap_stats(&dh)) {
+                MLR_LOGI(kTag, "Driver heap (MACHLATOR_DRIVER_HEAP=0 turns it off): %llu MiB in use, %llu MiB at most, %llu MiB of "
+                         "addresses, %llu threads", static_cast<unsigned long long>(dh.live_bytes >> 20),
+                         static_cast<unsigned long long>(dh.peak_bytes >> 20),
+                         static_cast<unsigned long long>(dh.reach_bytes >> 20),
+                         static_cast<unsigned long long>(dh.thread_heaps));
+            }
+#endif
         }
         static uint64_t s_prev_tlv = 0;
         static uint64_t s_prev_big_n = 0, s_prev_big_bytes = 0;

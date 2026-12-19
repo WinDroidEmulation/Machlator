@@ -193,7 +193,7 @@ void AirLowering::lower_shufflevector(const AirInst& inst) {
     }
     uint32_t rt = map_type(inst.explicit_type);
     uint32_t res = spv.alloc_id();
-    std::vector<uint32_t> ops_sh{rt, res, get_val(inst.args[0]), get_val(inst.args[1])};
+    Words ops_sh{rt, res, get_val(inst.args[0]), get_val(inst.args[1])};
     ops_sh.insert(ops_sh.end(), comps.begin(), comps.end());
     spv.emit_op(79 /* OpVectorShuffle */, ops_sh);
     mod.values[inst.val_idx].spv_id = res;
@@ -427,7 +427,7 @@ void AirLowering::lower_cmp(const AirInst& inst) {
     }
     auto cmp_op = [&](uint16_t opcode, std::initializer_list<uint32_t> operands) {
         const uint32_t r = spv.alloc_id();
-        std::vector<uint32_t> w{rt, r};
+        Words w{rt, r};
         w.insert(w.end(), operands.begin(), operands.end());
         spv.emit_op(opcode, w);
         return r;
@@ -529,7 +529,7 @@ void AirLowering::lower_select(const AirInst& inst) {
         }
         if (changed) {
             const uint32_t ac = spv.alloc_id();
-            std::vector<uint32_t> ops{spv.type_pointer(lp.storage, lp.elem_spv_type), ac, p.root};
+            Words ops{spv.type_pointer(lp.storage, lp.elem_spv_type), ac, p.root};
             ops.insert(ops.end(), p.idxs.begin(), p.idxs.end());
             spv.emit_op(65 /* OpAccessChain */, ops);
             lp.spv_ptr = ac;
@@ -604,6 +604,9 @@ void AirLowering::lower_select(const AirInst& inst) {
     spv.emit_op(169 /* OpSelect */, {rt, res, cond, tv, fv});
     mod.values[inst.val_idx].spv_id = res;
     mod.values[inst.val_idx].spv_type = rt;
+    if (rt == t_u64 && (mod.values[inst.args[0]].is_physical_ptr || mod.values[inst.args[1]].is_physical_ptr)) {
+        select_guard(inst, cond);
+    }
 }
 
 void AirLowering::lower_extractelement(const AirInst& inst) {
@@ -642,7 +645,7 @@ void AirLowering::lower_extractvalue(const AirInst& inst) {
     uint32_t agg = get_val(inst.args[0]);
     uint32_t rt = map_type(inst.explicit_type);
     uint32_t res = spv.alloc_id();
-    std::vector<uint32_t> w{rt, res, agg};
+    Words w{rt, res, agg};
     w.insert(w.end(), inst.indices.begin(), inst.indices.end());
     spv.emit_op(81 /* OpCompositeExtract */, w);
     mod.values[inst.val_idx].spv_id = res;
@@ -670,7 +673,7 @@ void AirLowering::lower_insertvalue(const AirInst& inst) {
     uint32_t val = get_val(val_vi);
     uint32_t rt = map_type(mod.values[agg_vi].type_id);
     uint32_t res = spv.alloc_id();
-    std::vector<uint32_t> w{rt, res, val, agg};
+    Words w{rt, res, val, agg};
     w.insert(w.end(), inst.indices.begin(), inst.indices.end());
     spv.emit_op(82 /* OpCompositeInsert */, w);
     mod.values[inst.val_idx].spv_id = res;

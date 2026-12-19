@@ -61,6 +61,8 @@ venv/
 *.bin
 *.metallib
 *.spv
+# ... but not the shaders and weights of FSR 4 Lite, which are sources here
+!/runtime/third_party/fsr4lite/data/*
 
 # Linux build (linux/build.sh)
 linux/out/

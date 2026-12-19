@@ -21,6 +21,7 @@
 #include "game/game_profile.hpp"
 #include "game/game_runner.hpp"
 #include "graphics/framegen/lsfg_host.hpp"
+#include "graphics/fsr4lite/fsr4lite_host.hpp"
 #include "graphics/metal/compile_governor.hpp"
 #include "graphics/metal/metal_api.hpp"
 #include "graphics/metal/metal_runtime_particles.hpp"
@@ -898,7 +899,7 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeShutdown(JNIEnv* /*env*/, jclass /*
 
 
 // What runs the game's MetalFX temporal upscaler: 1 = SGSR 2, 2 = FSR 3.1 (also for any other value), 3 = FSR 4
-// (FSR 3.1 + the INT8 network). Before or while the game runs.
+// (FSR 3.1 + the INT8 network), 5 = FSR 4 Lite, 6 = FSR 4 Lite on the NPU. Before or while the game runs.
 extern "C" JNIEXPORT void JNICALL
 Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetMtlfxUpscaler(JNIEnv* /*env*/, jclass /*clazz*/, jint impl) {
     machlator::gfx::metal::set_mtlfx_upscaler(static_cast<uint32_t>(impl));
@@ -938,6 +939,25 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetFsr4(JNIEnv* env, jclass /*clazz
     machlator::gfx::nn::set_config(p, benchmark == JNI_TRUE);
 }
 
+// The folder with the files FSR 4 Lite needs for the NPU (Components in the launcher) and the Hexagon version they are for,
+// "" = none. Before the game starts.
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetNpuFiles(JNIEnv* env, jclass /*clazz*/, jstring dir, jstring arch) {
+    machlator::gfx::fsr4lite::set_npu_files(jstring_to_std(env, dir), jstring_to_std(env, arch));
+}
+
+// FSR 4 Lite: out[0] = 0 not chosen, 1 runs on the GPU, 2 on the NPU, 3 being built (FSR 3.1 meanwhile), 4 cannot run
+// (FSR 3.1 instead); out[1] / out[2] = its GPU / NPU time in microseconds, 0 = not measured yet. Returns why it cannot
+// run, or what the NPU does.
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeGetFsr4Lite(JNIEnv* env, jclass /*clazz*/, jintArray out) {
+    machlator::gfx::metal::Fsr4LiteState st;
+    machlator::gfx::metal::get_fsr4_lite_state(st);
+    const jint vals[3] = {static_cast<jint>(st.state), static_cast<jint>(st.gpu_us), static_cast<jint>(st.npu_us)};
+    if (out && env->GetArrayLength(out) >= 3) env->SetIntArrayRegion(out, 0, 3, vals);
+    return env->NewStringUTF(st.text.c_str());
+}
+
 // Why FSR 4 fell back to FSR 3.1 the last time ("" while it runs or was not asked for).
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_K1rAQu_Machlator_MachlatorJni_nativeGetFsr4Reason(JNIEnv* env, jclass /*clazz*/) {
@@ -946,7 +966,7 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeGetFsr4Reason(JNIEnv* env, jclass /
 }
 
 // out[0] = 1 when the game used the MetalFX temporal upscaler within the last 2 s, out[1] = implementation that ran
-// (0 basic passes, 1 SGSR 2, 2 FSR 3.1, 3 FSR 4), out[2..5] = its frame width, height -> output width, height. With room for 9:
+// (0 basic passes, else as nativeSetMtlfxUpscaler), out[2..5] = its frame width, height -> output width, height. With room for 9:
 // out[6] = FSR 4 state (0 not running, 1 the network runs, 2 fell back to FSR 3.1: nativeGetFsr4Reason), out[7] = the
 // network's GPU time in microseconds (recent average, 0 = not measured yet), out[8] = conv path (0 not chosen yet /
 // calibrating, 1 dot = OpSDot, 2 plain); + 16 when the weights are the benchmark's random ones.
@@ -1028,6 +1048,19 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetStoreArgs(JNIEnv* env, jclass /*
         if (s) env->DeleteLocalRef(s);
     }
     machlator::game::set_store_args(std::move(out));
+}
+
+// The player's own arguments from the game's launch options (game::set_player_args); before nativeRunGame.
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetPlayerArgs(JNIEnv* env, jclass /*clazz*/, jobjectArray args) {
+    std::vector<std::string> out;
+    const jsize n = args ? env->GetArrayLength(args) : 0;
+    for (jsize i = 0; i < n; ++i) {
+        auto s = static_cast<jstring>(env->GetObjectArrayElement(args, i));
+        out.push_back(jstring_to_std(env, s));
+        if (s) env->DeleteLocalRef(s);
+    }
+    machlator::game::set_player_args(std::move(out));
 }
 
 // The bundle's launch script as the launcher read it (game::set_launch_script): arguments, "KEY=VALUE" variables and the

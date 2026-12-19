@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "metal_shaders.hpp"
+#include "small_vec.hpp"
 
 namespace machlator::gfx::metal::air {
 
@@ -99,8 +100,8 @@ struct AirInst {
     // promote_const_buffer_allocas moves from a local copy onto the constant buffer: a local array's index was clamped
     // (clamped_index; DXIL->AIR reads element -1 ahead of a select), and an unclamped one would read before the buffer.
     bool clamp_array_indices = false;
-    std::vector<uint32_t> args;
-    std::vector<uint32_t> indices;  // extractval/insertval
+    SmallVec<uint32_t, 4> args;
+    SmallVec<uint32_t, 2> indices;  // extractval/insertval
     std::vector<std::pair<int64_t, uint32_t>> phi_incoming;  // (signed val/rel, bb)
     std::vector<std::pair<uint64_t, uint32_t>> switch_cases;
 };
@@ -199,6 +200,7 @@ struct AirModule {
 
     uint32_t num_bbs = 0;
     std::vector<AirInst> insts;
+    std::vector<AirInst> spare_insts;  // empty memory for a pass that puts the instructions in another order
     // insts[0 .. entry_uniform_prefix) are the uniform constant-load chain members hoist_uniform_constant_loads put at
     // the top of the entry block (pure, read-only, the same value in every invocation).
     uint32_t entry_uniform_prefix = 0;

@@ -24,6 +24,7 @@
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/times.h>
 #include <sys/uio.h>
 #include <sys/utsname.h>
 #include <termios.h>
@@ -1720,11 +1721,19 @@ void fill_passwd(DarwinPasswd* p, uint32_t uid, const char* name, const char* ho
 // The one user of this process: the app's uid, named "player" (NSUserName), home = HOME.
 DarwinPasswd* getpwuid_impl(uint32_t uid) {
     if (uid != getuid() && uid != geteuid()) return nullptr;  // macOS: no entry, errno untouched
-    static DarwinPasswd s_pw;
-    static std::string s_home;
-    s_home = env_dir("HOME", "/data/local/tmp");
-    if (s_home.size() > 1) s_home.pop_back();
-    fill_passwd(&s_pw, uid, "player", s_home.c_str());
+    // Made once and then only read. Up to 0.4.98 every call assigned the static string again: a thread that still read
+    // the answer before it had freed memory, and two callers at once freed the string twice or cut its end off in
+    // memory that was no longer theirs. An entry has the same contents every time, as on a Mac.
+    static const std::string s_home = [] {
+        std::string h = env_dir("HOME", "/data/local/tmp");
+        if (h.size() > 1) h.pop_back();
+        return h;
+    }();
+    static DarwinPasswd s_pw = [] {
+        DarwinPasswd p{};
+        fill_passwd(&p, getuid(), "player", s_home.c_str());
+        return p;
+    }();
     return &s_pw;
 }
 int getpwuid_r_impl(uint32_t uid, DarwinPasswd* pw, char* buf, size_t buflen, DarwinPasswd** result) {
@@ -3370,6 +3379,11 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
     reg(sys, "_sys_icache_invalidate", +[](void* start, size_t len) {
         __builtin___clear_cache(static_cast<char*>(start), static_cast<char*>(start) + len);
     });
+    // ___clear_cache(begin, end): compiler-rt/libSystem builtin that clang lowers __builtin___clear_cache to.
+    // Takes (begin, end) rather than (start, len); without it any guest JIT using the clang builtin runs stale icache.
+    reg(sys, "___clear_cache", +[](void* begin, void* end) {
+        if (begin && end > begin) __builtin___clear_cache(static_cast<char*>(begin), static_cast<char*>(end));
+    });
 
     // Files
     reg(sys, "_dup", +[](int fd) -> int {
@@ -3382,6 +3396,19 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
     // fchown: an app may not give a file away; macOS refuses a change of owner the same way (EPERM), and the same
     // owner is accepted.
     reg(sys, "_fchown", +[](int fd, uid_t u, gid_t g) -> int { return ::fchown(fd, u, g) == 0 ? 0 : fail_host(); });
+    reg(sys, "_chown", +[](const char* path, uid_t u, gid_t g) -> int { return ::chown(path, u, g) == 0 ? 0 : fail_host(); });
+    reg(sys, "_fchdir", +[](int fd) -> int { return ::fchdir(fd) == 0 ? 0 : fail_host(); });
+    // struct tms is four 64-bit counts on both systems, in ticks of 1/100 s.
+    reg(sys, "_times", +[](struct tms* t) -> clock_t {
+        const clock_t r = ::times(t);
+        if (r == static_cast<clock_t>(-1)) sync_darwin_errno_from_host();
+        return r;
+    });
+    // The log of sign-ins and the list of all processes: empty here.
+    reg(sys, "_setutxent", +[]() {});
+    reg(sys, "_endutxent", +[]() {});
+    reg(sys, "_getutxent", +[]() -> void* { return nullptr; });
+    reg(sys, "_proc_listpids", +[](uint32_t, uint32_t, void*, int) -> int { return 0; });
     reg(sys, "_utimes", &utimes_impl);
     reg(sys, "_futimes", &futimes_impl);
     reg(sys, "_futimens", &futimens_impl);

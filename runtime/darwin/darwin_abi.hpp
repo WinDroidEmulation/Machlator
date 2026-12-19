@@ -248,6 +248,9 @@ struct DarwinPthreadOnce {
 // handed to the guest's own handler for that signal (kept aside by darwin_sigaction), in Darwin's siginfo / ucontext
 // layouts. true = the guest handled it and the context was updated: return from the signal. Async-signal-safe.
 bool guest_fault_dispatch(int linux_sig, void* siginfo, void* ucontext);
+// The same for faults whose pc is in [start, end): code of a guest library that takes its own faults as answers (the
+// Java VM). Not for a library whose handler only reports crashes. Up to 4 ranges; before that code runs.
+void add_guest_fault_range(uintptr_t start, uintptr_t end);
 
 int linux_errno_to_darwin(int linux_err);
 int darwin_errno_to_linux(int darwin_err);

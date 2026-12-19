@@ -2090,6 +2090,11 @@ void register_audio_shims(loader::SymbolResolver& resolver) {
     reg_at("_AUGraphSetNodeInputCallback", &au_graph_set_input_cb);
     reg_at("_AUGraphStart", &au_graph_start);
     reg_at("_AUGraphStop", &au_graph_stop);
+    reg_at("_AUGraphIsRunning", +[](AUGraphInstance* g, uint8_t* out) -> int32_t {
+        if (!g || !out) return -50;
+        *out = g->running.load() ? 1 : 0;
+        return 0;
+    });
     reg_at("_AudioUnitSetProperty", &audio_unit_set_property);
     reg_at("_AudioUnitGetProperty", &audio_unit_get_property);
     reg_at("_AudioUnitInitialize", +[](void*) -> int32_t { return 0; });
@@ -2105,6 +2110,15 @@ void register_audio_shims(loader::SymbolResolver& resolver) {
         return 0;
     });
     reg_at("_AudioComponentInstanceDispose", &dispose_au_graph);
+    // The one component AudioComponentFindNext gives. Its version, 0xMMMMmmbb, is a plain 1.7.0.
+    reg_at("_AudioComponentInstanceGetComponent", +[](void* unit) -> void* {
+        return unit ? reinterpret_cast<void*>(1) : nullptr;
+    });
+    reg_at("_AudioComponentGetVersion", +[](void* component, uint32_t* version) -> int32_t {
+        if (!component || !version) return -50;
+        *version = 0x00010700u;
+        return 0;
+    });
     reg_at("_AudioQueueNewOutput", &aq_new_output);
     // Recording: no input device here (kAudioQueueErr_InvalidDevice).
     reg_at("_AudioQueueNewInput", +[](const void*, void*, void*, void*, void*, uint32_t, void** out) -> int32_t {

@@ -31,10 +31,10 @@ static void check(bool ok, const char* what) {
 static double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
 // How long the destructor of a slot takes after `work_ms` of work.
-static double rest_after(int work_ms, bool beside_game) {
+static double rest_after(int work_ms, bool beside_game, bool drawn_now = false) {
     Clock::time_point t;
     {
-        gov::Slot slot(beside_game);
+        gov::Slot slot(beside_game, drawn_now);
         std::this_thread::sleep_for(std::chrono::milliseconds(work_ms));
         t = Clock::now();
     }
@@ -56,6 +56,21 @@ int main() {
     check(r >= 580, "level 3, beside the game: four times the work");
     r = rest_after(2, true);
     check(r < 60, "less than 10 ms of work: no rest");
+
+    // Level 4: what the GPU works with in every frame rests as at level 3, everything else longer.
+    gov::set_cpu_temp(104.f);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    check(gov::look() == 4, "104 C is level 4");
+    r = rest_after(100, true, true);
+    check(r >= 380 && r < 900, "level 4, drawn in every frame: four times the work");
+    r = rest_after(40, true);
+    check(r >= 950, "level 4, anything else: the long rest");
+    gov::set_cpu_temp(91.5f);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    (void)gov::look();
+    gov::set_cpu_temp(97.f);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    check(gov::look() == 3, "back to level 3");
 
     // At level 3 there is one slot. It comes back after the fixed rest, not after the long one.
     std::atomic<bool> working{false};

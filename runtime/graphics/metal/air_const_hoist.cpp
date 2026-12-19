@@ -136,7 +136,7 @@ void promote_const_buffer_allocas(AirModule& mod, const std::string& fn_name) {
         if (depth > 96 || vid >= nv || def[vid] < 0) return vid;
         const AirInst& ins = mod.insts[static_cast<size_t>(def[vid])];
         if (ins.rec_code == 26 /* EXTRACTVAL */ && !ins.args.empty()) {
-            std::vector<uint32_t> np = ins.indices;
+            std::vector<uint32_t> np(ins.indices.begin(), ins.indices.end());
             np.insert(np.end(), path.begin(), path.end());
             return self(self, ins.args[0], std::move(np), depth + 1);
         }
@@ -641,13 +641,16 @@ void hoist_uniform_constant_loads(AirModule& mod, const std::string& fn_name) {
         if (!in_c[i]) order.push_back(static_cast<uint32_t>(i));
     }
     if (order.size() != ni) return;  // defensive: never drop or duplicate an instruction
-    std::vector<AirInst> insts;
+    std::vector<AirInst> insts = std::move(mod.spare_insts);
+    insts.clear();
     insts.reserve(ni);
     for (uint32_t ii : order) {
         insts.push_back(std::move(mod.insts[ii]));
         if (in_c[ii]) insts.back().bb_idx = 0;
     }
-    mod.insts = std::move(insts);
+    mod.insts.swap(insts);
+    insts.clear();
+    mod.spare_insts = std::move(insts);
     mod.entry_uniform_prefix = static_cast<uint32_t>(n_c);  // `order` starts with exactly the n_c chain members
     MLR_LOGD("AIR2SPV", "%s: hoisted %u uniform constant loads (%u words) into the entry block; %zu chain members in %d "
              "load levels moved to its top", fn_name.c_str(), n_loads, n_words, n_c, max_level);

@@ -20,6 +20,14 @@ std::string custom_driver_status();
 // True once the hook has loaded the custom HAL for the loader copy.
 bool custom_driver_hal_loaded();
 
+// The driver's own heap (driver_heap.hpp, on unless MACHLATOR_DRIVER_HEAP=0); false when the driver uses the system's.
+struct DriverHeapStats {
+    uint64_t live_bytes, peak_bytes;  // pages in use
+    uint64_t reach_bytes;             // address space used so far
+    uint64_t thread_heaps;
+};
+bool custom_driver_heap_stats(DriverHeapStats* out);
+
 // After a DEVICE_LOST on a custom driver (Turnip has no VK_EXT_device_fault): logs the page faults the kernel kept for
 // the driver's contexts and returns their addresses. Empty result with a log line when there is nothing to report.
 std::vector<uint64_t> log_kgsl_faults();

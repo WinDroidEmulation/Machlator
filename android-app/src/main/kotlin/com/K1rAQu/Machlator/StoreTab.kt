@@ -842,8 +842,13 @@ class StoreTab(
             setLineSpacing(0f, 1.15f)
             setPadding(0, dp(6), 0, 0)
         })
-        val arm = exe?.info?.hasArm64 == true && wrapper == null
+        // A wrapper with its own translator for arm64 (newer eON ports): nothing speaks against trying it.
+        val tryWrapper = exe?.info?.hasArm64 == true && wrapper?.translatesForArm == true
+        val arm = exe?.info?.hasArm64 == true && (wrapper == null || tryWrapper)
         when {
+            tryWrapper -> line(tr("A Windows game in an eON wrapper that has its own arm64 translator. It may run; no such game has been tested yet.",
+                "Windows-игра в обёртке eON, у которой есть свой переводчик под arm64. Может запуститься, но такие игры ещё не проверялись.",
+                "Windows-гра в обгортці eON, яка має власний перекладач під arm64. Може запуститися, але такі ігри ще не перевірялися."), Ui.WARN)
             // A second check beside the executable's: an arm64 executable may be the wrapper itself.
             wrapper != null -> line(tr("A Windows game in an ${wrapper.kind} wrapper (or Cider / Wine): Machlator will not run it. " +
                 "Found: ${wrapper.evidence.joinToString("; ")}",

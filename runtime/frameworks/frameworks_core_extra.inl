@@ -207,6 +207,8 @@ bool cf_equal(const void* a, const void* b) {
 std::string ns_describe(const void* obj);
 // frameworks_app_extra.inl
 void register_app_extras(loader::SymbolResolver& resolver);
+// frameworks_plist.inl
+void register_property_lists(loader::SymbolResolver& resolver);
 // frameworks_foundation_more.inl
 void register_foundation_more(loader::SymbolResolver& resolver);
 // frameworks_controls.inl
@@ -4917,6 +4919,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
 void register_foundation_extras(loader::SymbolResolver& resolver) {
     register_foundation_extras_impl(resolver);
     register_app_extras(resolver);
+    register_property_lists(resolver);
     register_foundation_more(resolver);
     register_controls(resolver);
     auto reg_cf = [&](const char* name, auto ptr) {

@@ -81,7 +81,9 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         const val EXTRA_TU_DEBUG = "tu_debug"
         const val EXTRA_TU_AUTOTUNE = "tu_autotune_algo"
         const val EXTRA_IR3_DEBUG = "ir3_shader_debug"
-        /** The debug tab's environment variables, "NAME=value" each (LogStorage.parseEnvVars); none outside debug mode. */
+        /** The player's arguments for the game (its launch options), one each. */
+        const val EXTRA_PLAYER_ARGS = "player_args"
+        /** "NAME=value" each: the launch options' and Java options', then the debug tab's (those only in debug mode). */
         const val EXTRA_ENV_VARS = "env_vars"
         const val EXTRA_GPU_TURBO = "gpu_turbo"
         const val EXTRA_PERF_DIAG = "perf_diagnostics"
@@ -1018,13 +1020,23 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         hud.pipe2.visibility = android.view.View.VISIBLE
     }
 
+    private val liteState = IntArray(3)  // nativeGetFsr4Lite
+
     /**
-     * Full-HUD FSR 4 row, every 0.5 s, while FSR 4 is the chosen MetalFX upscaler: "FSR4 <path> <µs> мкс" while the
-     * network runs (path dot = OpSDot, plain = unpacked products; "calibrating" while both are measured), or why FSR 3.1
+     * Full-HUD FSR 4 row, every 0.5 s. With FSR 4 Lite chosen: MtlfxUpscaler.liteLine. With FSR 4: "FSR4 <path> <µs> мкс"
+     * while the network runs (path dot = OpSDot, plain = unpacked products; "calibrating" while both are measured), or why FSR 3.1
      * runs alone.
      */
     private fun updateFsr4Row(full: Boolean) {
         val fsr4Text = hud.fsr4
+        if (full && MtlfxUpscaler.isLite(live.upscalerInUse())) {
+            val text = MachlatorJni.nativeGetFsr4Lite(liteState)
+            fsr4Text.text = "FSR4 Lite: " + MtlfxUpscaler.liteLine(liteState[0], liteState[1], liteState[2], text,
+                live.upscalerInUse() == MtlfxUpscaler.FSR4_LITE_NPU)
+            fsr4Text.setTextColor(if (liteState[0] == MtlfxUpscaler.LITE_FAILED) Ui.WARN else Ui.MUTED)
+            fsr4Text.visibility = android.view.View.VISIBLE
+            return
+        }
         if (!full || live.upscalerInUse() != MtlfxUpscaler.FSR4) {
             fsr4Text.visibility = android.view.View.GONE
             return
@@ -1714,6 +1726,9 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         MachlatorJni.nativeSetMtlfxUpscaler(live.upscalerInUse())
         // The spatial upscaler (a game that runs no MetalFX upscaler): the surface already has the screen's size for it.
         MachlatorJni.nativeSetPresentUpscaler(spatialUpscalerInUse(), live.spatialSharpness)
+        // FSR 4 Lite's way to the NPU: the set of Qualcomm's files in use, if the player installed any (Components).
+        val npu = Components.npuPack(this)
+        MachlatorJni.nativeSetNpuFiles(npu?.dir?.path ?: "", npu?.arch ?: "")
         // FSR 4's network: the installed package (read and checked by the runtime now: MLR_FSR4 lines) and the speed test.
         MachlatorJni.nativeSetFsr4(Components.fsr4Package(this).takeIf { it.isFile }?.absolutePath ?: "", live.fsr4BenchmarkInUse())
         MachlatorJni.nativeSetAdpf(if (psoWarmupOnly) LiveSettings.ADPF_OFF else live.adpf)
@@ -1763,7 +1778,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             GameLibrary.current?.takeIf { it.launchArgs.isNotEmpty() || it.launchEnv.isNotEmpty() || it.launchCwd.isNotEmpty() }?.let {
                 if (!psoWarmupOnly) MachlatorJni.nativeSetLaunchScript(it.launchArgs.toTypedArray(), it.launchEnv.toTypedArray(), it.launchCwd)
             }
-            // The player's own variables from the debug tab: set after the launch script's, before the graphics driver
+            if (!psoWarmupOnly) MachlatorJni.nativeSetPlayerArgs(intent.getStringArrayExtra(EXTRA_PLAYER_ARGS) ?: emptyArray())
+            // The player's own variables (launch options, debug tab): set after the launch script's, before the graphics driver
             // loads; the PSO warm-up gets them too (shader switches such as MACHLATOR_SHADER_AUDIT apply to its compiles).
             MachlatorJni.nativeSetUserEnv(intent.getStringArrayExtra(EXTRA_ENV_VARS) ?: emptyArray())
             // Started by another app of the game as it quit: the arguments it gave (a store's sign-in may replace them).

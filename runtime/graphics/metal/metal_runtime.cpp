@@ -62,6 +62,7 @@
 #include "../../frameworks/frameworks_core.hpp"
 #include "../../frameworks/vsync_pacer.hpp"
 #include "../framegen/lsfg_host.hpp"
+#include "../fsr4lite/fsr4lite_host.hpp"
 #include "../mvk/late_pipelines.hpp"
 #include "../mvk/mvk_direct.hpp"
 #include "../mvk/pipeline_book.hpp"
@@ -71,6 +72,9 @@
 #include "../vulkan/gpu_allocator.hpp"
 #include "../vulkan/gpu_turbo.hpp"
 #include "../vulkan/mali_counters.hpp"
+#if defined(__ANDROID__)
+#include "../vulkan/vk_driver_loader.hpp"
+#endif
 
 #include <condition_variable>
 #include <deque>
@@ -212,8 +216,8 @@ vk::VkContext* g_vk = nullptr;
 }  // namespace
 
 PFN_vkVoidFunction vk_direct_function(std::string_view name) { return vk_direct::function(name); }
-bool vk_direct_dmabuf(VkSwapchainKHR sc, uint32_t index, vk::VkContext::DmaBuf& out) {
-    return vk_direct::dmabuf_of(sc, index, out);
+bool vk_direct_shared_image(VkSwapchainKHR sc, uint32_t index, vk::VkContext::SharedImage& out) {
+    return vk_direct::shared_image_of(sc, index, out);
 }
 void note_direct_pipelines(uint32_t n, int64_t ns) {
     g_pipelines_created.fetch_add(n, std::memory_order_relaxed);

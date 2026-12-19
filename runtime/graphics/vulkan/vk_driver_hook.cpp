@@ -14,14 +14,17 @@
 #include <dlfcn.h>
 #include <elf.h>
 #include <errno.h>
+#include <malloc.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include "driver_heap.hpp"
 #include "vk_driver_hook_abi.hpp"
 #include "vk_unique_dlopen.hpp"
 
@@ -107,69 +110,187 @@ int driver_ioctl(int fd, int request, void* arg) {
     return r;
 }
 
-// Points the driver's GOT slot of `ioctl` at driver_ioctl. `anchor`: any address inside the driver.
-void redirect_driver_ioctl(const void* anchor) {
+// The driver's loaded image, as far as its imports are concerned.
+struct DriverImage {
+    uintptr_t bias = 0;
+    const Elf64_Phdr* relro = nullptr;
+    const Elf64_Sym* symtab = nullptr;
+    const char* strtab = nullptr;
+    const Elf64_Rela* rel[2] = {};  // JMPREL, RELA
+    size_t rel_count[2] = {};
+    bool packed = false;            // relocations in Android's packed form, which is not read here
+    const Elf64_Dyn* dynamic = nullptr;
+};
+
+// `anchor`: any address inside the driver.
+bool find_driver_image(const void* anchor, DriverImage* out) {
     Dl_info info{};
-    if (!anchor || !dladdr(anchor, &info) || !info.dli_fbase) {
-        note(ANDROID_LOG_WARN, "KGSL fault report: driver image not found");
-        return;
-    }
+    if (!anchor || !dladdr(anchor, &info) || !info.dli_fbase) return false;
     const auto base = reinterpret_cast<uintptr_t>(info.dli_fbase);
     const auto* eh = reinterpret_cast<const Elf64_Ehdr*>(base);
-    if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 || eh->e_ident[EI_CLASS] != ELFCLASS64) return;
+    if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 || eh->e_ident[EI_CLASS] != ELFCLASS64) return false;
     const auto* ph = reinterpret_cast<const Elf64_Phdr*>(base + eh->e_phoff);
-    uintptr_t bias = base;
+    DriverImage im;
+    im.bias = base;
     const Elf64_Phdr* dynamic = nullptr;
-    const Elf64_Phdr* relro = nullptr;
     bool first_load = true;
     for (int i = 0; i < eh->e_phnum; ++i) {
         if (ph[i].p_type == PT_LOAD && first_load) {
-            bias = base - (ph[i].p_vaddr & ~uintptr_t{0xFFF});
+            im.bias = base - (ph[i].p_vaddr & ~uintptr_t{0xFFF});
             first_load = false;
         }
         if (ph[i].p_type == PT_DYNAMIC) dynamic = &ph[i];
-        if (ph[i].p_type == PT_GNU_RELRO) relro = &ph[i];
+        if (ph[i].p_type == PT_GNU_RELRO) im.relro = &ph[i];
     }
-    if (!dynamic) return;
-    const Elf64_Sym* symtab = nullptr;
-    const char* strtab = nullptr;
-    const Elf64_Rela* rel[2] = {};
-    size_t rel_bytes[2] = {};
-    for (const auto* d = reinterpret_cast<const Elf64_Dyn*>(bias + dynamic->p_vaddr); d->d_tag != DT_NULL; ++d) {
-        if (d->d_tag == DT_SYMTAB) symtab = reinterpret_cast<const Elf64_Sym*>(bias + d->d_un.d_ptr);
-        if (d->d_tag == DT_STRTAB) strtab = reinterpret_cast<const char*>(bias + d->d_un.d_ptr);
-        if (d->d_tag == DT_JMPREL) rel[0] = reinterpret_cast<const Elf64_Rela*>(bias + d->d_un.d_ptr);
-        if (d->d_tag == DT_PLTRELSZ) rel_bytes[0] = d->d_un.d_val;
-        if (d->d_tag == DT_RELA) rel[1] = reinterpret_cast<const Elf64_Rela*>(bias + d->d_un.d_ptr);
-        if (d->d_tag == DT_RELASZ) rel_bytes[1] = d->d_un.d_val;
+    if (!dynamic) return false;
+    im.dynamic = reinterpret_cast<const Elf64_Dyn*>(im.bias + dynamic->p_vaddr);
+    for (const auto* d = im.dynamic; d->d_tag != DT_NULL; ++d) {
+        if (d->d_tag == DT_SYMTAB) im.symtab = reinterpret_cast<const Elf64_Sym*>(im.bias + d->d_un.d_ptr);
+        if (d->d_tag == DT_STRTAB) im.strtab = reinterpret_cast<const char*>(im.bias + d->d_un.d_ptr);
+        if (d->d_tag == DT_JMPREL) im.rel[0] = reinterpret_cast<const Elf64_Rela*>(im.bias + d->d_un.d_ptr);
+        if (d->d_tag == DT_PLTRELSZ) im.rel_count[0] = d->d_un.d_val / sizeof(Elf64_Rela);
+        if (d->d_tag == DT_RELA) im.rel[1] = reinterpret_cast<const Elf64_Rela*>(im.bias + d->d_un.d_ptr);
+        if (d->d_tag == DT_RELASZ) im.rel_count[1] = d->d_un.d_val / sizeof(Elf64_Rela);
+        if (d->d_tag == 0x60000011 /* DT_ANDROID_RELA */ || d->d_tag == 0x6000000F /* DT_ANDROID_REL */) im.packed = true;
     }
-    if (!symtab || !strtab) return;
-    const uintptr_t page = static_cast<uintptr_t>(getpagesize());
-    int patched = 0;
+    if (!im.symtab || !im.strtab) return false;
+    *out = im;
+    return true;
+}
+
+// Calls fn(slot, type, addend) for every relocated word of the driver that holds the address of the import `name`.
+template <typename F>
+void each_import_slot(const DriverImage& im, const char* name, F fn) {
     for (int t = 0; t < 2; ++t) {
-        if (!rel[t]) continue;
-        for (size_t i = 0; i < rel_bytes[t] / sizeof(Elf64_Rela); ++i) {
-            const Elf64_Rela& r = rel[t][i];
+        if (!im.rel[t]) continue;
+        for (size_t i = 0; i < im.rel_count[t]; ++i) {
+            const Elf64_Rela& r = im.rel[t][i];
             const uint32_t type = static_cast<uint32_t>(ELF64_R_TYPE(r.r_info));
-            if (type != R_AARCH64_JUMP_SLOT && type != R_AARCH64_GLOB_DAT) continue;
-            if (strcmp(strtab + symtab[ELF64_R_SYM(r.r_info)].st_name, "ioctl") != 0) continue;
-            auto* slot = reinterpret_cast<void**>(bias + r.r_offset);
-            const uintptr_t at = reinterpret_cast<uintptr_t>(slot);
-            const uintptr_t pg = at & ~(page - 1);
-            void* cur = *slot;
-            if (!cur || cur == reinterpret_cast<void*>(&driver_ioctl)) continue;
-            if (mprotect(reinterpret_cast<void*>(pg), page, PROT_READ | PROT_WRITE) != 0) continue;
-            g_real_ioctl = reinterpret_cast<IoctlFn>(cur);
-            __atomic_store_n(slot, reinterpret_cast<void*>(&driver_ioctl), __ATOMIC_RELEASE);
-            // Back to read-only where the linker had made it so (the RELRO segment).
-            if (relro && at >= bias + relro->p_vaddr && at < bias + relro->p_vaddr + relro->p_memsz) {
-                mprotect(reinterpret_cast<void*>(pg), page, PROT_READ);
-            }
-            ++patched;
+            if (type != R_AARCH64_JUMP_SLOT && type != R_AARCH64_GLOB_DAT && type != R_AARCH64_ABS64) continue;
+            const Elf64_Sym& s = im.symtab[ELF64_R_SYM(r.r_info)];
+            if (s.st_shndx != SHN_UNDEF || strcmp(im.strtab + s.st_name, name) != 0) continue;
+            fn(reinterpret_cast<void**>(im.bias + r.r_offset), type, r.r_addend);
         }
     }
+}
+
+bool write_slot(const DriverImage& im, void** slot, void* value) {
+    const uintptr_t page = static_cast<uintptr_t>(getpagesize());
+    const uintptr_t at = reinterpret_cast<uintptr_t>(slot);
+    const uintptr_t pg = at & ~(page - 1);
+    if (mprotect(reinterpret_cast<void*>(pg), page, PROT_READ | PROT_WRITE) != 0) return false;
+    __atomic_store_n(slot, value, __ATOMIC_RELEASE);
+    // Back to read-only where the linker had made it so (the RELRO segment).
+    if (im.relro && at >= im.bias + im.relro->p_vaddr && at < im.bias + im.relro->p_vaddr + im.relro->p_memsz) {
+        mprotect(reinterpret_cast<void*>(pg), page, PROT_READ);
+    }
+    return true;
+}
+
+// Points the driver's GOT slot of `ioctl` at driver_ioctl.
+void redirect_driver_ioctl(const DriverImage& im) {
+    int patched = 0;
+    each_import_slot(im, "ioctl", [&](void** slot, uint32_t type, int64_t) {
+        void* cur = *slot;
+        if (type == R_AARCH64_ABS64 || !cur || cur == reinterpret_cast<void*>(&driver_ioctl)) return;
+        g_real_ioctl = reinterpret_cast<IoctlFn>(cur);
+        if (write_slot(im, slot, reinterpret_cast<void*>(&driver_ioctl))) ++patched;
+    });
     note(patched ? ANDROID_LOG_INFO : ANDROID_LOG_WARN, "KGSL fault report: %s",
          patched ? "on (contexts are created with fault info)" : "off (the driver's ioctl import was not found)");
+}
+
+// ---- The driver's own heap (driver_heap.hpp; off with MACHLATOR_DRIVER_HEAP=0) -----------------------------------
+// Only for a driver that is one library over the system's C and platform libraries (Turnip): Qualcomm's consists of
+// several that free each other's blocks, and only this one's imports are redirected.
+
+ssize_t driver_getdelim(char** line, size_t* cap, int delim, FILE* f) {
+    if (line && driver_heap::ours(*line)) {  // libc would give it to its own realloc
+        driver_heap::heap_free(*line);
+        *line = nullptr;
+        if (cap) *cap = 0;
+    }
+    return getdelim(line, cap, delim, f);
+}
+ssize_t driver_getline(char** line, size_t* cap, FILE* f) { return driver_getdelim(line, cap, '\n', f); }
+
+bool system_library(const char* name) {
+    static const char* const kKnown[] = {"libc.so", "libm.so", "libdl.so", "liblog.so", "libz.so", "libc++.so",
+                                         "libandroid.so", "libnativewindow.so", "libcutils.so", "libhardware.so",
+                                         "libsync.so", "libutils.so", "libbase.so", "libvndksupport.so",
+                                         "ld-android.so", "libstdc++.so"};
+    for (const char* k : kKnown) {
+        if (strcmp(name, k) == 0) return true;
+    }
+    return false;
+}
+
+void redirect_driver_heap(const DriverImage& im) {
+    if (im.packed) {
+        note(ANDROID_LOG_WARN, "driver heap: off, the driver's relocations are packed");
+        return;
+    }
+    for (const auto* d = im.dynamic; d->d_tag != DT_NULL; ++d) {
+        if (d->d_tag == DT_NEEDED && !system_library(im.strtab + d->d_un.d_val)) {
+            note(ANDROID_LOG_INFO, "driver heap: off, only for Turnip (this driver needs %s)", im.strtab + d->d_un.d_val);
+            return;
+        }
+    }
+    // Both ends of a block's life must come here, so every import is either known below or has no block to pass on.
+    struct Import {
+        const char* name;
+        void* to;
+    };
+    const Import kImports[] = {
+        {"malloc", reinterpret_cast<void*>(&driver_heap::heap_malloc)},
+        {"calloc", reinterpret_cast<void*>(&driver_heap::heap_calloc)},
+        {"realloc", reinterpret_cast<void*>(&driver_heap::heap_realloc)},
+        {"free", reinterpret_cast<void*>(&driver_heap::heap_free)},
+        {"malloc_usable_size", reinterpret_cast<void*>(&driver_heap::heap_usable_size)},
+        {"getline", reinterpret_cast<void*>(&driver_getline)},
+        {"getdelim", reinterpret_cast<void*>(&driver_getdelim)},
+    };
+    int slots = 0, freeing = 0;
+    bool odd = false;
+    const char* const kNotExpected[] = {"reallocarray", "__getdelim"};
+    for (const char* other : kNotExpected) {
+        each_import_slot(im, other, [&](void**, uint32_t, int64_t) { odd = true; });
+    }
+    for (const Import& i : kImports) {
+        each_import_slot(im, i.name, [&](void** slot, uint32_t, int64_t addend) {
+            ++slots;
+            if (strcmp(i.name, "free") == 0) ++freeing;
+            if (addend != 0 || !*slot) odd = true;
+        });
+    }
+    if (odd || freeing == 0) {
+        note(ANDROID_LOG_WARN, "driver heap: off, the driver's imports are not the expected ones (%d slots, %d of free)", slots, freeing);
+        return;
+    }
+    driver_heap::RealHeap real;
+    real.malloc_fn = &malloc;
+    real.free_fn = &free;
+    real.realloc_fn = &realloc;
+    real.usable_fn = &malloc_usable_size;
+    if (!driver_heap::start(real)) {
+        note(ANDROID_LOG_WARN, "driver heap: off, no address space for it");
+        return;
+    }
+    // The freeing side first: should a later slot fail, a block still finds its way back.
+    int done = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        for (const Import& i : kImports) {
+            const bool makes = strcmp(i.name, "malloc") == 0 || strcmp(i.name, "calloc") == 0;
+            if (makes != (pass == 1)) continue;
+            if (freeing < 0) continue;  // a slot of free() was not written: no block may come from the new heap
+            each_import_slot(im, i.name, [&](void** slot, uint32_t, int64_t) {
+                if (write_slot(im, slot, i.to)) ++done;
+                else if (pass == 0) freeing = -1;
+            });
+        }
+    }
+    note(freeing < 0 ? ANDROID_LOG_WARN : ANDROID_LOG_INFO, "driver heap: %s (%d of %d import slots)",
+         freeing < 0 ? "off, an import could not be redirected" : "on", done, slots);
 }
 
 void* load_custom_driver(const char* requested, int flags, android_namespace_t* parent) {
@@ -200,7 +321,13 @@ void* load_custom_driver(const char* requested, int flags, android_namespace_t* 
     }
     note(ANDROID_LOG_INFO, "custom HAL for '%s': %s", requested, err);
     g_hal_loaded = 1;
-    redirect_driver_ioctl(dlsym(h, "HMI"));  // HMI: the HAL module record every Android Vulkan driver exports
+    DriverImage im;
+    if (!find_driver_image(dlsym(h, "HMI"), &im)) {  // HMI: the HAL module record every Android Vulkan driver exports
+        note(ANDROID_LOG_WARN, "driver image not found: no KGSL fault report, no heap of its own");
+        return h;
+    }
+    redirect_driver_ioctl(im);
+    if (g_params.driver_heap) redirect_driver_heap(im);
     return h;
 }
 
@@ -267,6 +394,13 @@ __attribute__((visibility("default"))) int mlr_vkhook_kgsl_contexts(VkHookKgslCo
         out[i].fd = g_kgsl_ctx[i].fd;
     }
     return n;
+}
+
+__attribute__((visibility("default"))) int mlr_vkhook_heap_stats(VkHookHeapStats* out) {
+    if (!driver_heap::g_base || !out) return 0;
+    const driver_heap::Stats s = driver_heap::stats();
+    *out = {s.pages_live * driver_heap::kUnit, s.pages_peak * driver_heap::kUnit, s.units_cut * driver_heap::kUnit, s.heaps};
+    return 1;
 }
 
 // libvndksupport: void* android_load_sphal_library(const char* name, int flag)

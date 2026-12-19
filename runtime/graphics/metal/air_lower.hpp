@@ -246,18 +246,29 @@ class AirLowering {
 public:
     AirLowering(const MetallibFunction& fn, std::vector<uint32_t>& out_spirv, std::string& out_error,
                 const std::vector<const MetallibFunction*>* linked, std::vector<uint32_t>* linked_uses)
-        : fn(fn), out_spirv(out_spirv), out_error(out_error), linked(linked), linked_uses(linked_uses) {}
+        : fn(fn), out_spirv(out_spirv), out_error(out_error), linked(linked), linked_uses(linked_uses) {
+        take_memory();
+    }
     // A module built without bitcode (the MSL source compiler, msl_to_air.hpp): begin() copies it instead of
     // decoding fn.bitcode; fn supplies the name and the stage.
     AirLowering(const MetallibFunction& fn, const AirModule& prebuilt, std::vector<uint32_t>& out_spirv,
                 std::string& out_error)
         : fn(fn), out_spirv(out_spirv), out_error(out_error), linked(nullptr), linked_uses(nullptr),
-          prebuilt(&prebuilt) {}
+          prebuilt(&prebuilt) {
+        take_memory();
+    }
+    ~AirLowering() { give_memory(); }
+    AirLowering(const AirLowering&) = delete;
+    AirLowering& operator=(const AirLowering&) = delete;
 
     // Lowers the function: true with the module in out_spirv, false with the reason in out_error.
     bool run();
 
 private:
+    // The memory of the module's and the builder's long lists goes from one translation to the next (air_lower.cpp).
+    void take_memory();
+    void give_memory();
+
     // One entry of the built-in function table (kBuiltins, air_lower_builtins.cpp): `lower` returns false when
     // the call is not its function (callee name or another condition), otherwise it lowers the call.
     struct Builtin {
@@ -766,6 +777,10 @@ private:
     // shifts/divisions/remainders. add/mul/shl/or/xor of non-negative values count as non-negative: an overflow
     // into the sign bit would be a >= 2 GiB offset, outside any buffer. Anything loaded, sub, float->int: unknown.
     std::vector<uint8_t> nonneg_val{};  // built on first use
+    std::vector<uint8_t> ptr_read_val{};  // ptr_read_through, built on first use
+    // psb_ptr_of: {pointer type, address} -> pointer, for the block being written (spv.blocks_begun()).
+    std::unordered_map<uint64_t, uint32_t> block_ptrs{};
+    uint32_t block_ptrs_of = ~0u;
 
     // --- State set up by local_pointer_lowering() (or used from there on).
     uint32_t cur_bb{};
@@ -855,6 +870,11 @@ private:
     bool is_nonneg(uint32_t vid);
     const AirInst* def_of(uint32_t vid);
     bool is_constant_ptr(uint32_t vid);
+    bool ptr_read_through(uint32_t vid);
+    uint32_t low_zero_bits(uint32_t vid, int depth = 0);
+    bool has_guard_here(uint32_t vid) const;
+    bool select_guard(const AirInst& inst, uint32_t cond);
+    uint32_t psb_ptr_of(uint32_t ptr_t, uint32_t addr_u64);
     uint32_t index_u32(uint32_t id, uint32_t t);
     uint32_t clamped_index(uint32_t arg_vi, uint32_t cnt);
     uint32_t scaled_wg_u32_index(uint32_t arg_vi, uint32_t word_cnt);
@@ -920,10 +940,18 @@ private:
     // --- air_lower_textures.cpp: Textures and samplers.
     void emit_slot64(uint32_t dst, uint32_t handle, uint64_t base);
     uint32_t emit_slot32(uint32_t handle, uint64_t base);
+    uint32_t emit_handle_slot(uint32_t handle, uint64_t base);
+    void nonuniform(uint32_t id, uint32_t slot_a, uint32_t slot_b = 0);
+    bool uniform_value(uint32_t vid, int depth);
+    std::vector<uint8_t> uniform_memo;  // per AIR value: 0 not asked yet, 1 the same in every invocation, 2 not proven
+    std::vector<int32_t> uniform_def;   // the instruction that defines it, or -1
+    std::unordered_set<uint32_t> uniform_slots;  // SPIR-V ids of emit_handle_slot made from such handles
+    bool tb_slot_varies = false;  // a texture buffer whose handle is not: the shared functions decorate their slot
     bool is_rw_tex_read_2d(const AirInst& ins, const std::string& n);
     bool is_rw_tex_read_3d(const AirInst& ins, const std::string& n);
     Tex2DView tex2d_view_for(const std::string& callee);
     SampleLod sample_lod(const AirInst& in, const std::string& callee, uint32_t level_flag_arg, uint32_t value_arg, uint32_t grad_arg, uint32_t offset_arg, uint32_t min_lod_arg);
+    uint32_t int_texel(uint32_t type, uint32_t bits, uint32_t c_v4f);
     void pack_v4_result(const AirInst& inst, uint32_t c_v4f);
     bool call_sample_texture_3d_cube(const AirInst& inst, const std::string& cname);
     bool call_sample_compare_depth(const AirInst& inst, const std::string& cname);

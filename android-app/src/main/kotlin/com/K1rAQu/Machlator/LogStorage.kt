@@ -36,6 +36,11 @@ object LogStorage {
     const val KEY_TU_DEBUG_EXTRA = "tu_debug_extra"   // free-form extra TU_DEBUG flags
     const val KEY_TU_AUTOTUNE = "tu_autotune_algo"    // TU_AUTOTUNE_ALGO value, "" = driver default
     const val KEY_IR3_DEBUG = "ir3_shader_debug"      // IR3_SHADER_DEBUG value, "" = unset
+    const val KEY_LAUNCH_OPTIONS = "launch_options"   // the player's arguments for the game, as typed (LaunchScript.launchOptions)
+    const val KEY_JAVA_OPTIONS = "java_options"       // a Java game: options for its virtual machine (_JAVA_OPTIONS)
+    const val KEY_TEXTURE_MAX = "texture_max_side"    // texture quality: the longest side of a texture, 0 = full; absent = not chosen
+    const val KEY_SPARSE_HEAPS = "sparse_heaps"       // a game with a memory profile: heaps backed where used; absent = not chosen
+    const val KEY_VARS_MOVED = "env_vars_moved"       // once: RuntimeVars.moveOut
     const val KEY_ENV_VARS = "env_vars"               // debug tab: the game's own environment variables, "NAME=value" lines
 
     /**

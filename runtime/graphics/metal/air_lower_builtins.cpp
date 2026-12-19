@@ -1032,7 +1032,7 @@ bool AirLowering::call_convert_int(const AirInst& inst, const std::string& cname
         }
         if (vec) {
             const uint32_t ov = spv.alloc_id(), zv = spv.alloc_id();
-            std::vector<uint32_t> oo{rt, ov}, zz{rt, zv};
+            Words oo{rt, ov}, zz{rt, zv};
             for (uint32_t i = 0; i < std::max(2u, t->count); ++i) {
                 oo.push_back(one);
                 zz.push_back(zero);
@@ -1216,7 +1216,7 @@ bool AirLowering::call_llvm_memset(const AirInst& inst, const std::string& cname
                         spv.emit_op(12 /* OpExtInst */,
                                     {t_u32, idx, glsl_ext, 38 /* UMin */, sum, spv.const_u32(p.last_count - 1)});
                     }
-                    std::vector<uint32_t> ops{pty, spv.alloc_id(), p.root};
+                    Words ops{pty, spv.alloc_id(), p.root};
                     ops.insert(ops.end(), p.idxs.begin(), p.idxs.end() - 1);
                     ops.push_back(idx);
                     const uint32_t ac = ops[1];
@@ -1283,7 +1283,7 @@ bool AirLowering::call_llvm_memset(const AirInst& inst, const std::string& cname
             if (ok && !leaves.empty()) {
                 for (const Leaf& lf : leaves) {
                     const uint32_t et = map_type(lf.air_t);
-                    std::vector<uint32_t> ops{spv.type_pointer(lp.storage, et), spv.alloc_id(), lp.spv_ptr};
+                    Words ops{spv.type_pointer(lp.storage, et), spv.alloc_id(), lp.spv_ptr};
                     for (uint32_t ix : lf.path) ops.push_back(spv.const_u32(ix));
                     const uint32_t ac = ops[1];
                     const uint32_t fv = fill_const(lf.air_t, 0);
@@ -1387,7 +1387,7 @@ bool AirLowering::call_llvm_memset(const AirInst& inst, const std::string& cname
                             spv.emit_op(62 /* OpStore */, {root.spv_ptr, fv});
                             continue;
                         }
-                        std::vector<uint32_t> ops{spv.type_pointer(root.storage, et), spv.alloc_id(), root.spv_ptr};
+                        Words ops{spv.type_pointer(root.storage, et), spv.alloc_id(), root.spv_ptr};
                         for (uint32_t ix : lf.path) ops.push_back(spv.const_u32(ix));
                         const uint32_t ac = ops[1];
                         spv.emit_op(65 /* OpAccessChain */, ops);
@@ -1475,7 +1475,7 @@ bool AirLowering::call_llvm_memcpy(const AirInst& inst, const std::string& cname
             uint32_t sp = src.spv_ptr;
             if (!l.path.empty()) {
                 sp = spv.alloc_id();
-                std::vector<uint32_t> ops{spv.type_pointer(src.storage, et), sp, src.spv_ptr};
+                Words ops{spv.type_pointer(src.storage, et), sp, src.spv_ptr};
                 for (uint32_t i : l.path) ops.push_back(spv.const_u32(i));
                 spv.emit_op(65 /* OpAccessChain */, ops);
             }
@@ -1610,7 +1610,7 @@ bool AirLowering::call_llvm_memcpy(const AirInst& inst, const std::string& cname
             uint32_t dp = dst.spv_ptr;
             if (!l.path.empty()) {
                 dp = spv.alloc_id();
-                std::vector<uint32_t> ops{spv.type_pointer(dst.storage, et), dp, dst.spv_ptr};
+                Words ops{spv.type_pointer(dst.storage, et), dp, dst.spv_ptr};
                 for (uint32_t i : l.path) ops.push_back(spv.const_u32(i));
                 spv.emit_op(65 /* OpAccessChain */, ops);
             }
@@ -1708,7 +1708,7 @@ bool AirLowering::call_llvm_memcpy(const AirInst& inst, const std::string& cname
     auto chain = [&](const LocalPtrRef& lp, const Leaf& l, uint32_t et) {
         if (l.path.empty()) return lp.spv_ptr;
         uint32_t p = spv.alloc_id();
-        std::vector<uint32_t> ops{spv.type_pointer(lp.storage, et), p, lp.spv_ptr};
+        Words ops{spv.type_pointer(lp.storage, et), p, lp.spv_ptr};
         for (uint32_t i : l.path) ops.push_back(spv.const_u32(i));
         spv.emit_op(65 /* OpAccessChain */, ops);
         return p;
@@ -1811,7 +1811,7 @@ bool AirLowering::call_generic_math(const AirInst& inst, const std::string& cnam
         return true;
     };
     auto ext = [&](uint32_t op, std::initializer_list<uint32_t> args) {
-        std::vector<uint32_t> ops{rt, spv.alloc_id(), glsl_ext, op};
+        Words ops{rt, spv.alloc_id(), glsl_ext, op};
         const uint32_t res = ops[1];
         ops.insert(ops.end(), args.begin(), args.end());
         spv.emit_op(12 /* OpExtInst */, ops);
@@ -1889,7 +1889,7 @@ bool AirLowering::call_generic_math(const AirInst& inst, const std::string& cnam
         bool_t = spv.type_vector(t_bool, std::max(2u, mod.types[inst.explicit_type].count));
     }
     auto op3 = [&](uint16_t op, uint32_t type, std::initializer_list<uint32_t> args) {
-        std::vector<uint32_t> ops{type, spv.alloc_id()};
+        Words ops{type, spv.alloc_id()};
         const uint32_t res = ops[1];
         ops.insert(ops.end(), args.begin(), args.end());
         spv.emit_op(op, ops);
@@ -2989,7 +2989,7 @@ bool AirLowering::call_render_command(const AirInst& inst, const std::string& cn
     }
     auto op = [&](uint32_t opcode, uint32_t type, std::initializer_list<uint32_t> args) {
         uint32_t id = spv.alloc_id();
-        std::vector<uint32_t> w{type, id};
+        Words w{type, id};
         w.insert(w.end(), args.begin(), args.end());
         spv.emit_op(opcode, w);
         return id;

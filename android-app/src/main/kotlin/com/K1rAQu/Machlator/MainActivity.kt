@@ -132,6 +132,8 @@ class MainActivity : Activity() {
 
     // Persistent state (SharedPreferences: only the launcher writes these)
     private var renderHeight = GameActivity.DEFAULT_RENDER_HEIGHT
+    private var textureChoice: Int? = null      // RuntimeVars.TEXTURE_SIDES; null = not chosen by the player
+    private var sparseChoice: Boolean? = null   // only for a game with a memory profile; null = not chosen
     private var alarmSec = 0
     private var driverId = DriverStore.SYSTEM_ID
     private val tuFlags = mutableSetOf<String>()
@@ -217,6 +219,8 @@ class MainActivity : Activity() {
     private lateinit var tuDebugValue: TextView
     private lateinit var tuDebugExtra: EditText
     private lateinit var envVarsField: EditText
+    private lateinit var launchOptionsField: EditText
+    private lateinit var javaOptionsField: EditText
     private lateinit var turboSelect: (Int) -> Unit
     private lateinit var lsfgStatusText: TextView
     private lateinit var debugBody: LinearLayout
@@ -512,6 +516,17 @@ class MainActivity : Activity() {
                 .apply()
         }
         live.debugMode = debugMode
+        textureChoice = if (p.contains(LogStorage.KEY_TEXTURE_MAX))
+            p.getInt(LogStorage.KEY_TEXTURE_MAX, 0).takeIf { it in RuntimeVars.TEXTURE_SIDES } else null
+        sparseChoice = if (p.contains(LogStorage.KEY_SPARSE_HEAPS)) p.getBoolean(LogStorage.KEY_SPARSE_HEAPS, false) else null
+        if (!p.getBoolean(LogStorage.KEY_VARS_MOVED, false)) {
+            // Up to 0.5.6 debug variables, which counted only in debug mode. A game with a memory profile starts with that.
+            val profile = GameProfiles.hasMemoryProfile(game.bundleId)
+            val moved = RuntimeVars.moveOut(p.getString(LogStorage.KEY_ENV_VARS, "") ?: "", profile)
+            if (debugMode && !profile && moved.textureSide > 0) textureChoice = moved.textureSide
+            p.edit().putBoolean(LogStorage.KEY_VARS_MOVED, true).putString(LogStorage.KEY_ENV_VARS, moved.text)
+                .apply { textureChoice?.let { putInt(LogStorage.KEY_TEXTURE_MAX, it) } }.apply()
+        }
     }
 
     private fun savePrefs() {
@@ -523,6 +538,10 @@ class MainActivity : Activity() {
             .putBoolean(LogStorage.KEY_DEBUG_LOG, debugLog)
             .putBoolean(LogStorage.KEY_SHADER_DEBUG, shaderDebug)
             .putInt(LogStorage.KEY_RENDER_HEIGHT, renderHeight)
+            .apply {
+                textureChoice?.let { putInt(LogStorage.KEY_TEXTURE_MAX, it) }
+                sparseChoice?.let { putBoolean(LogStorage.KEY_SPARSE_HEAPS, it) }
+            }
             .putString(LogStorage.KEY_VK_DRIVER, driverId)
             .putBoolean(LogStorage.KEY_PERF_DIAG, perfDiag)
             .putBoolean(LogStorage.KEY_GPU_BREADCRUMBS, gpuBreadcrumbs)
@@ -538,6 +557,8 @@ class MainActivity : Activity() {
             .putString(LogStorage.KEY_TU_AUTOTUNE, tuAutotune)
             .putString(LogStorage.KEY_IR3_DEBUG, ir3Debug)
             .putString(LogStorage.KEY_ENV_VARS, envVarsText())
+            .putString(LogStorage.KEY_LAUNCH_OPTIONS, launchOptionsText())
+            .putString(LogStorage.KEY_JAVA_OPTIONS, javaOptionsText())
             .apply()
         val trimmedMac = macAddress.trim()
         if (isMacAddress(trimmedMac)) {
@@ -560,6 +581,22 @@ class MainActivity : Activity() {
         if (::envVarsField.isInitialized) envVarsField.text.toString().trim()
         else prefs().getString(LogStorage.KEY_ENV_VARS, "") ?: ""
 
+    /** The game's launch options and its Java options: the System tab's fields once they exist, the stored text until then. */
+    private fun launchOptionsText(): String =
+        if (::launchOptionsField.isInitialized) launchOptionsField.text.toString().trim()
+        else prefs().getString(LogStorage.KEY_LAUNCH_OPTIONS, "") ?: ""
+    private fun javaOptionsText(): String =
+        if (::javaOptionsField.isInitialized) javaOptionsField.text.toString().trim()
+        else prefs().getString(LogStorage.KEY_JAVA_OPTIONS, "") ?: ""
+
+    /** A game in Java: its bundle carries a Java of its own (Contents/PlugIns/<jre>/Contents/Home) or a folder of jars. */
+    private fun isJavaGame(): Boolean {
+        if (!::game.isInitialized) return false
+        val contents = File(game.appDir, "Contents")
+        return File(contents, "Java").isDirectory ||
+            File(contents, "PlugIns").listFiles()?.any { File(it, "Contents/Home").isDirectory } == true
+    }
+
     /** The game's folder: the library entry's (another folder = add the game again in the library). */
     private fun gameRootPath(): String = game.dataRoot.trim()
 
@@ -580,7 +617,15 @@ class MainActivity : Activity() {
             RuntimeSwitch("MACHLATOR_AIR_STATIC_INIT_TRACE", "1", tr(
                 "Logs the shaders' static initializers the translator evaluates.",
                 "Пишет в лог статические инициализаторы шейдеров, которые вычисляет переводчик.",
-                "Пише в лог статичні ініціалізатори шейдерів, які обчислює перекладач."))),
+                "Пише в лог статичні ініціалізатори шейдерів, які обчислює перекладач.")),
+            RuntimeSwitch("MACHLATOR_BUILD_ALL_PIPELINES", "1", tr(
+                "Builds every pipeline the game makes at once, as before. Without this, those it never drew with in earlier runs wait until it draws with them. To compare loading time and new things that appear late.",
+                "Собирает сразу все пайплайны, которые создаёт игра, как раньше. Без этого те, которыми она в прошлых запусках не рисовала, ждут, пока понадобятся. Чтобы сравнить время загрузки и то, не появляются ли новые объекты с опозданием.",
+                "Збирає одразу всі пайплайни, які створює гра, як раніше. Без цього ті, якими вона в минулих запусках не малювала, чекають, доки знадобляться. Щоб порівняти час завантаження й те, чи не з'являються нові об'єкти із запізненням.")),
+            RuntimeSwitch("MACHLATOR_SERIAL_COMPUTE", "1", tr(
+                "The game's compute work runs strictly one after another, as before, also where the game allows it side by side. If the picture flickers or has noise, turn it on to compare.",
+                "Вычислительные задачи игры идут строго одна за другой, как раньше, даже там, где игра разрешает выполнять их одновременно. Если картинка мерцает или в ней шум, включите для сравнения.",
+                "Обчислювальні завдання гри йдуть суворо одне за одним, як раніше, навіть там, де гра дозволяє виконувати їх одночасно. Якщо картинка мерехтить або в ній шум, увімкніть для порівняння."))),
         tr("Picture checks", "Проверка картинки", "Перевірка картинки") to listOf(
             RuntimeSwitch("MACHLATOR_BINDLESS_FALLBACK", "magenta", tr(
                 "Textures the game samples but never gave show magenta instead of black.",
@@ -599,22 +644,24 @@ class MainActivity : Activity() {
                 "Смешивание выключено: отрисовка с альфой 0 всё равно видна.",
                 "Змішування вимкнено: малювання з альфою 0 однаково видно."))),
         tr("Memory", "Память", "Пам'ять") to listOf(
+            RuntimeSwitch(RuntimeVars.DRIVER_HEAP, "0", tr(
+                "Turns off our fast allocator for Turnip's small memory blocks, which is on by default and builds shaders and pipelines faster. Tick it if the game crashes, to compare. No effect on Qualcomm's driver: it always uses Android's own.",
+                "Выключает наш быстрый распределитель мелких блоков памяти для Turnip: по умолчанию он включён и ускоряет сборку шейдеров и пайплайнов. Отметьте для сравнения, если игра вылетает. На драйвер Qualcomm не влияет: он всегда берёт память у системы.",
+                "Вимикає наш швидкий розподілювач дрібних блоків пам'яті для Turnip: типово він увімкнений і пришвидшує збирання шейдерів і пайплайнів. Позначте для порівняння, якщо гра вилітає. На драйвер Qualcomm не впливає: він завжди бере пам'ять у системи.")),
             RuntimeSwitch("MACHLATOR_HEAP_SCAN", "1", tr(
                 "Every ~30 s logs how much of the game's placement heaps holds data (which parts could stay without memory). Costs a short pause each time.",
                 "Примерно раз в 30 с пишет в лог, какая часть куч размещения игры заполнена данными (какие части могли бы обойтись без памяти). Каждый раз даёт короткую паузу.",
                 "Приблизно раз на 30 с пише в лог, яка частина куп розміщення гри заповнена даними (які частини могли б обійтися без пам'яті). Щоразу дає коротку паузу.")),
-            RuntimeSwitch("MACHLATOR_TEXTURE_MAX", "256", tr(
-                "Textures without their largest detail levels: no more than 256 texels a side (write 512 or 1024 for less loss). For games whose textures do not fit the phone's memory: surfaces close by are blurrier.",
-                "Текстуры без самых крупных уровней детализации: не больше 256 точек по стороне (можно вписать 512 или 1024 — потеря меньше). Для игр, чьи текстуры не помещаются в память телефона: поверхности вблизи более размытые.",
-                "Текстури без найбільших рівнів деталізації: не більше 256 точок по стороні (можна вписати 512 або 1024 — втрата менша). Для ігор, чиї текстури не вміщуються в пам'ять телефону: поверхні зблизька більш розмиті.")),
-            RuntimeSwitch("MACHLATOR_SPARSE_HEAPS", "1", tr(
+            RuntimeSwitch(RuntimeVars.SPARSE_HEAPS, "1", tr(
                 "Experimental: the game's placement heaps get memory only where it puts its buffers and textures or first writes (textures laid over each other share it, as on a Mac), not their whole size at once (sparse binding; Turnip). Meant for games that reserve far more than they use (Assassin's Creed Shadows); what only the GPU writes elsewhere in a heap is lost.",
                 "Экспериментально: кучи размещения игры получают память только там, где игра кладёт свои буферы и текстуры или впервые пишет (наложенные друг на друга текстуры делят её, как на Mac), а не сразу на весь размер (sparse; Turnip). Для игр, которые резервируют гораздо больше, чем используют (Assassin's Creed Shadows); то, что пишет в другие места кучи только видеокарта, теряется.",
                 "Експериментально: купи розміщення гри отримують пам'ять лише там, де гра кладе свої буфери й текстури або вперше пише (накладені одна на одну текстури ділять її, як на Mac), а не одразу на весь розмір (sparse; Turnip). Для ігор, які резервують набагато більше, ніж використовують (Assassin's Creed Shadows); те, що пише в інші місця купи лише відеокарта, втрачається.")),
             RuntimeSwitch("MACHLATOR_SPARSE_SYNC", "1", tr(
                 "Only with MACHLATOR_SPARSE_HEAPS: every change of the game's memory waits until the graphics chip has finished its work. Slower; a test for games that end with a hung graphics chip.",
                 "Только вместе с MACHLATOR_SPARSE_HEAPS: каждое изменение памяти игры ждёт, пока видеокарта закончит свою работу. Медленнее; проверка для игр, которые вылетают из-за зависания видеокарты.",
-                "Лише разом з MACHLATOR_SPARSE_HEAPS: кожна зміна пам'яті гри чекає, поки відеокарта закінчить свою роботу. Повільніше; перевірка для ігор, які вилітають через зависання відеокарти."))),
+                "Лише разом з MACHLATOR_SPARSE_HEAPS: кожна зміна пам'яті гри чекає, поки відеокарта закінчить свою роботу. Повільніше; перевірка для ігор, які вилітають через зависання відеокарти.")))
+            // This game has a switch of its own for it (memoryProfilePanel).
+            .filter { it.name != RuntimeVars.SPARSE_HEAPS || !GameProfiles.hasMemoryProfile(game.bundleId) },
         tr("Processor", "Процессор", "Процесор") to listOf(
             RuntimeSwitch("MACHLATOR_CLOCK_SPIN", "1", tr(
                 "A game thread that waits for the next frame by reading the clock over and over keeps a core busy, as before; without this it sleeps in short steps. To compare load and smoothness.",
@@ -629,22 +676,17 @@ class MainActivity : Activity() {
             RuntimeSwitch("MACHLATOR_TRACE_SIGNALS", "1", tr(
                 "Logs every fault the game's own handlers take (for games whose crash handler hangs).",
                 "Пишет в лог каждый сбой, который ловят обработчики самой игры (для игр, у которых зависает свой обработчик падений).",
-                "Пише в лог кожен збій, який ловлять обробники самої гри (для ігор, у яких зависає власний обробник падінь)."))),
+                "Пише в лог кожен збій, який ловлять обробники самої гри (для ігор, у яких зависає власний обробник падінь).")),
+            RuntimeSwitch("MACHLATOR_HEAP_GUARD", "1", tr(
+                "Watches the small memory blocks of the runtime and the game: when something writes into a block that is not its own, the log names the block and who made it. Slower and takes more memory; for crashes that come at a different place every time.",
+                "Следит за мелкими блоками памяти рантайма и игры: если кто-то пишет в чужой блок, лог называет этот блок и того, кто его создал. Медленнее и занимает больше памяти; для падений, которые каждый раз случаются в новом месте.",
+                "Стежить за дрібними блоками пам'яті рантайму й гри: якщо хтось пише в чужий блок, лог називає цей блок і того, хто його створив. Повільніше й займає більше пам'яті; для падінь, які щоразу трапляються в новому місці."))),
     )
 
-    /** The variables field's lines with [name] set to [value] (or removed when null), other lines as they are. */
-    private fun withEnvVar(text: String, name: String, value: String?): String {
-        val lines = text.lines().filter { line ->
-            val l = line.trim().removePrefix("export ").trim()
-            !(l.startsWith("$name=") || l.startsWith("$name ="))
-        }.filter { it.isNotBlank() }.toMutableList()
-        if (value != null) lines += "$name=$value"
-        return lines.joinToString("\n")
-    }
-
     private fun runtimeSwitchesLabel(): String {
-        val set = LogStorage.parseEnvVars(envVarsText()).map { it.substringBefore('=') }.toSet()
-        val on = runtimeSwitches().flatMap { it.second }.filter { it.name in set }.map { it.name.removePrefix("MACHLATOR_") }
+        val set = LogStorage.parseEnvVars(envVarsText()).associate { it.substringBefore('=') to it.substringAfter('=') }
+        val on = runtimeSwitches().flatMap { it.second }.filter { it.name in set }
+            .map { it.name.removePrefix("MACHLATOR_") + set[it.name].let { v -> if (v == "1") "" else "=$v" } }
         return if (on.isEmpty()) tr("Runtime switches: none", "Переключатели рантайма: нет", "Перемикачі рантайму: немає")
         else tr("Runtime switches: ", "Переключатели рантайма: ", "Перемикачі рантайму: ") + on.joinToString(", ")
     }
@@ -657,7 +699,7 @@ class MainActivity : Activity() {
             list.addView(ui.label(title, Ui.ACCENT, top = if (i == 0) 0 else 14))
             for (s in switches) {
                 list.addView(ui.check("${s.name}=${s.value}", s.hint, set[s.name] == s.value) { on ->
-                    envVarsField.setText(withEnvVar(envVarsField.text.toString(), s.name, if (on) s.value else null))
+                    envVarsField.setText(RuntimeVars.with(envVarsField.text.toString(), s.name, if (on) s.value else null))
                     label.text = runtimeSwitchesLabel()
                     savePrefs()
                 }, ui.full(View(this), 0))
@@ -1072,6 +1114,66 @@ class MainActivity : Activity() {
 
     // ---------------------------------------------------------------- page: graphics
 
+    /** The longest side of a texture the game starts with: the player's choice, else what its memory profile says. */
+    private fun textureMaxSide(): Int =
+        textureChoice ?: if (GameProfiles.savesMemoryByItself(game.bundleId, DEVICE_RAM_MB)) 256 else 0
+
+    private fun sparseHeaps(): Boolean = GameProfiles.hasMemoryProfile(game.bundleId) &&
+        (sparseChoice ?: GameProfiles.savesMemoryByItself(game.bundleId, DEVICE_RAM_MB))
+
+    private fun addTextureQuality(panel: LinearLayout) {
+        // Every game's (owner, 2026-12-19; up to 0.5.6 a debug variable): MACHLATOR_TEXTURE_MAX, taken at the next start.
+        panel.addView(ui.label(tr("Texture quality", "Качество текстур", "Якість текстур"), top = 8))
+        panel.addView(ui.segmented(
+            RuntimeVars.TEXTURE_SIDES.map { if (it == 0) tr("Full", "Полное", "Повна") else "$it" },
+            RuntimeVars.TEXTURE_SIDES.indexOf(textureMaxSide()).coerceAtLeast(0)) { i ->
+            textureChoice = RuntimeVars.TEXTURE_SIDES[i]
+            savePrefs()
+        }.first)
+        panel.addView(ui.body(tr("If the game runs out of memory (it closes by itself or slows down), lower this: textures take less " +
+            "memory, but surfaces close by are blurrier. The number is the longest side of a texture in pixels; Full is as " +
+            "the game made them. Applies when the game starts.",
+            "Если игре не хватает памяти (вылетает или тормозит), снизьте качество: текстуры займут меньше места, но " +
+            "поверхности вблизи будут более размытыми. Число — наибольшая сторона текстуры в пикселях, «Полное» — как " +
+            "задумано в игре. Применяется при запуске игры.",
+            "Якщо грі бракує пам'яті (вилітає або гальмує), знизьте якість: текстури займуть менше місця, але поверхні " +
+            "зблизька будуть більш розмитими. Число — найбільша сторона текстури в пікселях, «Повна» — як задумано в грі. " +
+            "Застосовується під час запуску гри."),
+            Ui.DIM, 11f))
+    }
+
+    /** A game that runs out of memory on phones: what saves some, on by itself with 12 GB or less (owner, 2026-12-19). */
+    private fun memoryProfilePanel(): View {
+        val panel = ui.panel(Ui.ACCENT2)
+        panel.addView(ui.header("", tr("Game profile", "Профиль игры", "Профіль гри"), "RAM"))
+        panel.addView(ui.body(if (GameProfiles.savesMemoryByItself(game.bundleId, DEVICE_RAM_MB))
+            tr("This game needs a lot of memory. On phones with 12 GB of RAM or less, memory saving turns on by itself; both " +
+                "settings can be changed here.",
+                "Этой игре нужно много памяти. На телефонах с 12 ГБ ОЗУ и меньше экономия включается сама; обе настройки " +
+                "можно изменить здесь.",
+                "Цій грі потрібно багато пам'яті. На телефонах із 12 ГБ ОЗП і менше заощадження вмикається саме; обидва " +
+                "налаштування можна змінити тут.")
+            else tr("This game needs a lot of memory. This phone has enough to start without saving; if the game still closes " +
+                "by itself, turn the saving on here.",
+                "Этой игре нужно много памяти. На этом телефоне её должно хватать и без экономии; если игра всё же вылетает, " +
+                "включите экономию здесь.",
+                "Цій грі потрібно багато пам'яті. На цьому телефоні її має вистачати й без заощадження; якщо гра все ж " +
+                "вилітає, увімкніть заощадження тут."), Ui.MUTED, 11.5f))
+        addTextureQuality(panel)
+        panel.addView(ui.toggle(tr("Memory only where it is used", "Память только по мере надобности", "Пам'ять лише за потреби"),
+            tr("The game reserves more video memory than it fills; only the part it uses is taken. Turnip only. If the picture " +
+                "has glitches or the game hangs, turn it off. Applies when the game starts.",
+                "Игра резервирует больше видеопамяти, чем заполняет; занимается только нужная часть. Только Turnip. Если в " +
+                "картинке артефакты или игра зависает, выключите. Применяется при запуске игры.",
+                "Гра резервує більше відеопам'яті, ніж заповнює; займається лише потрібна частина. Лише Turnip. Якщо на " +
+                "картинці артефакти або гра зависає, вимкніть. Застосовується під час запуску гри."),
+            sparseHeaps()) {
+            sparseChoice = it
+            savePrefs()
+        }.first)
+        return panel
+    }
+
     private fun buildGraphicsPage(): View {
         val col = pageColumn()
 
@@ -1151,6 +1253,7 @@ class MainActivity : Activity() {
                 "гри». У кожної групи пресети від «Вимк» до «Ультра», змінюються на льоту, вибір запам'ятовується."),
             Ui.MUTED, 11.5f,
         ))
+        if (!GameProfiles.hasMemoryProfile(game.bundleId)) addTextureQuality(gfx)
         // Unreal Engine 5 games: Nanite off (user, 2026-12-15), taken at the next start through the game's saved Engine.ini.
         if (game.engine == "UE5" || game.engine.startsWith("UE 5")) {
             val (naniteRow, naniteSw) = ui.toggle(LiveSettings.NANITE_OFF_TITLE, LiveSettings.NANITE_OFF_TEXT, live.naniteOff) {
@@ -1184,10 +1287,10 @@ class MainActivity : Activity() {
                     "FSR 3.1 and SGSR 2 comes here once the game runs MetalFX: turn it on in the game's graphics settings " +
                     "if it has it.",
                     "В файлах игры есть апскейлер MetalFX, но игра пока не замечена за его использованием. Выбор между " +
-                        "FSR 3.1 и SGSR 2 появится здесь, когда игра запустит MetalFX: включите его в её настройках " +
+                        "FSR 3.1, SGSR 2 и FSR 4 Lite появится здесь, когда игра запустит MetalFX: включите его в её настройках " +
                         "графики, если он там есть.",
-                    "У файлах гри є апскейлер MetalFX, але гра поки не помічена за його використанням. Вибір між FSR 3.1 і " +
-                        "SGSR 2 з'явиться тут, коли гра запустить MetalFX: увімкніть його в її налаштуваннях графіки, " +
+                    "У файлах гри є апскейлер MetalFX, але гра поки не помічена за його використанням. Вибір між FSR 3.1, " +
+                        "SGSR 2 і FSR 4 Lite з'явиться тут, коли гра запустить MetalFX: увімкніть його в її налаштуваннях графіки, " +
                         "якщо він там є.")
             else tr("The game has no MetalFX upscaler: the choice of its implementation is not needed.",
                 "У игры нет апскейлера MetalFX: выбор его реализации не нужен.",
@@ -1198,33 +1301,71 @@ class MainActivity : Activity() {
         mfxBox.addView(ui.label(tr("MetalFX upscaler (game)", "Апскейлер MetalFX (игры)", "Апскейлер MetalFX (гри)"), top = 8))
         // FSR 4 and its speed test are in the Debug tab (0.2.26); here FSR 4 shows as the FSR 3.1 it builds on, with a note.
         val mfxChoices = MtlfxUpscaler.choices(debugMode = false)
-        fun mfxIndex() = mfxChoices.indexOf(MtlfxUpscaler.inUse(live.mtlfxUpscaler, debugMode = false)).coerceAtLeast(0)
+        fun mfxIndex() = MtlfxUpscaler.indexIn(mfxChoices, MtlfxUpscaler.inUse(live.mtlfxUpscaler, debugMode = false))
         val (mfxSeg, setMfx) = ui.segmented(mfxChoices.map { MtlfxUpscaler.label(it) }, mfxIndex(), Ui.ACCENT2) { i ->
-            live.mtlfxUpscaler = mfxChoices[i]
+            // Tapped again, FSR 4 Lite keeps its switch for the NPU.
+            if (i != mfxIndex()) live.mtlfxUpscaler = mfxChoices[i]
             live.save(this)
             liveSync.forEach { it() }
+        }
+        val npuBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        fun paintNpu() {
+            npuBox.removeAllViews()
+            if (!MtlfxUpscaler.isLite(live.mtlfxUpscaler)) return
+            val pack = Components.npuPack(this)
+            if (pack == null) {
+                npuBox.addView(ui.body(
+                    if (!Components.npuPossible()) tr("FSR 4 Lite runs on the GPU: this phone's chip has no NPU it can use.",
+                        "FSR 4 Lite работает на видеоядре: NPU этого процессора ему не подходит.",
+                        "FSR 4 Lite працює на відеоядрі: NPU цього процесора йому не підходить.")
+                    else tr("FSR 4 Lite runs on the GPU. It can also use the phone's NPU: install its files on the Components tab.",
+                        "FSR 4 Lite работает на видеоядре. Может работать и на NPU телефона: установите файлы на вкладке «Компоненты».",
+                        "FSR 4 Lite працює на відеоядрі. Може працювати й на NPU телефона: встановіть файли на вкладці «Компоненти»."),
+                    Ui.MUTED, 11.5f))
+                return
+            }
+            npuBox.addView(ui.toggle(tr("FSR 4 Lite on the NPU", "FSR 4 Lite на NPU", "FSR 4 Lite на NPU"),
+                tr("Frees the GPU of part of the work; the picture comes one frame later. While the NPU is not ready the GPU " +
+                    "does it.",
+                    "Снимает с видеоядра часть работы; картинка выходит на кадр позже. Пока NPU не готов, работает видеоядро.",
+                    "Знімає з відеоядра частину роботи; картинка виходить на кадр пізніше. Поки NPU не готовий, працює відеоядро."),
+                live.mtlfxUpscaler == MtlfxUpscaler.FSR4_LITE_NPU) { on ->
+                live.mtlfxUpscaler = if (on) MtlfxUpscaler.FSR4_LITE_NPU else MtlfxUpscaler.FSR4_LITE
+                live.save(this)
+            }.first)
+            if (Components.npuPacks(this).size > 1) npuBox.addView(ui.ghost(tr("NPU files: ", "Файлы NPU: ", "Файли NPU: ") + pack.title) {
+                Components.chooseNpuPack(this) { paintNpu() }
+            }, ui.full(npuBox, 8))
+            else npuBox.addView(ui.body(pack.title, Ui.MUTED, 11.5f))
+            Components.npuWarning(pack.arch)?.let { npuBox.addView(ui.body(it, Ui.WARN, 11.5f)) }
         }
         val fsr4Note = ui.body(tr("FSR 4 is on (Debug tab): FSR 3.1 plus the network.",
             "Включён FSR 4 (вкладка «Отладка»): FSR 3.1 плюс сеть.",
             "Увімкнено FSR 4 (вкладка «Налагодження»): FSR 3.1 плюс мережа."), Ui.MUTED, 11f)
         fun paintMfx() {
             setMfx(mfxIndex())
+            paintNpu()
             fsr4Note.visibility = if (live.upscalerInUse() == MtlfxUpscaler.FSR4) View.VISIBLE else View.GONE
         }
         liveSync += { paintMfx() }
         mfxBox.addView(mfxSeg, ui.full(mfxSeg, 8))
         mfxBox.addView(fsr4Note)
+        mfxBox.addView(npuBox)
         paintMfx()
         mfxBox.addView(ui.body(
             tr("When MetalFX is the upscaler chosen in the game's graphics menu. FSR 3.1: AMD FidelityFX Super Resolution " +
                 "3.1, the higher quality and the heavier one, with sharpening. SGSR 2: Snapdragon Game Super Resolution 2 " +
-                "(Qualcomm), built for phone GPUs, lighter, no sharpening. Also switchable in the game.",
+                "(Qualcomm), built for phone GPUs, lighter, no sharpening. FSR 4 Lite: AMD's FSR 4 neural network in its light " +
+                "version, the steadiest picture and the most work of the three; for recent Snapdragon chips. Also switchable " +
+                "in the game.",
                 "Когда в графическом меню игры выбран апскейлер MetalFX. FSR 3.1 — AMD FidelityFX Super Resolution 3.1: " +
                 "качественнее и тяжелее, с резкостью. SGSR 2 — Snapdragon Game Super Resolution 2 (Qualcomm): сделан для " +
-                "GPU телефонов, легче, без резкости. Переключается и в игре.",
+                "GPU телефонов, легче, без резкости. FSR 4 Lite — облегчённая нейросеть AMD FSR 4: самая устойчивая " +
+                "картинка и больше всего работы из трёх; для новых Snapdragon. Переключается и в игре.",
                 "Коли в графічному меню гри вибрано апскейлер MetalFX. FSR 3.1 — AMD FidelityFX Super Resolution 3.1: " +
                 "якісніший і важчий, із різкістю. SGSR 2 — Snapdragon Game Super Resolution 2 (Qualcomm): зроблений для " +
-                "GPU телефонів, легший, без різкості. Перемикається і в грі."),
+                "GPU телефонів, легший, без різкості. FSR 4 Lite — полегшена нейромережа AMD FSR 4: найстійкіша " +
+                "картинка й найбільше роботи з трьох; для нових Snapdragon. Перемикається і в грі."),
             Ui.DIM, 11f,
         ))
         val oldIni = File(dataDir(), "config_overrides/user.ini")
@@ -1247,6 +1388,7 @@ class MainActivity : Activity() {
         }
         addGpuFaultNote(gfx)
         col.addView(gfx, ui.panelLp())
+        if (GameProfiles.hasMemoryProfile(game.bundleId)) col.addView(memoryProfilePanel(), ui.panelLp())
 
         // Low latency and ADPF: launcher settings since 0.1.198 (the markers machlator_no_low_latency / machlator_adpf
         // are gone), also in the in-game panel, applied while the game runs.
@@ -1879,6 +2021,38 @@ class MainActivity : Activity() {
             discord.addView(row)
             col.addView(discord, ui.panelLp())
         }
+
+        val launch = ui.panel(Ui.ACCENT)
+        launch.addView(ui.header("", tr("Launch options", "Параметры запуска", "Параметри запуску"), "ARGS"))
+        fun optionsField(text: String, example: String) = ui.input(text).apply {
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            isSingleLine = false
+            maxLines = 6
+            gravity = Gravity.TOP or Gravity.START
+            hint = example
+            setOnFocusChangeListener { _, focused -> if (!focused) savePrefs() }
+        }
+        launchOptionsField = optionsField(prefs().getString(LogStorage.KEY_LAUNCH_OPTIONS, "") ?: "", "-windowed")
+        launch.addView(launchOptionsField)
+        launch.addView(ui.body(tr("Given to this game when it starts, as Steam's launch options are. Put a value with spaces in " +
+            "quotes. NAME=value before %command% sets an environment variable. Which options there are depends on the game.",
+            "Передаются этой игре при запуске, как параметры запуска в Steam. Значение с пробелами возьмите в кавычки. " +
+                "ИМЯ=значение перед %command% задаёт переменную окружения. Какие параметры есть, зависит от игры.",
+            "Передаються цій грі під час запуску, як параметри запуску в Steam. Значення з пробілами візьміть у лапки. " +
+                "НАЗВА=значення перед %command% задає змінну оточення. Які параметри є, залежить від гри."), Ui.DIM, 11f))
+        if (isJavaGame()) {
+            launch.addView(ui.label(tr("Java options", "Параметры Java", "Параметри Java"), top = 14))
+            javaOptionsField = optionsField(prefs().getString(LogStorage.KEY_JAVA_OPTIONS, "") ?: "", "-Xmx2g")
+            launch.addView(javaOptionsField)
+            launch.addView(ui.body(tr("For the Java inside the game; they win over the game's own. -Xmx2g: at most 2 GB of memory " +
+                "for the game's Java part. A wrong option keeps the game from starting: clear the field then.",
+                "Для Java внутри игры; они важнее параметров самой игры. -Xmx2g — не больше 2 ГБ памяти для Java-части " +
+                    "игры. С ошибочным параметром игра не запустится: тогда очистите поле.",
+                "Для Java всередині гри; вони важливіші за параметри самої гри. -Xmx2g — не більше 2 ГБ пам'яті для " +
+                    "Java-частини гри. З помилковим параметром гра не запуститься: тоді очистіть поле."), Ui.DIM, 11f))
+        }
+        col.addView(launch, ui.panelLp())
 
         val about = ui.panel(Ui.DIM)
         about.addView(ui.header("06", tr("About", "О программе", "Про програму"), "BUILD"))
@@ -2536,7 +2710,7 @@ class MainActivity : Activity() {
         val driver = DriverStore.find(this, driverId)
         playStatusBox.removeAllViews()
         playStatusBox.addView(
-            if (game.profileId.isNotEmpty()) ui.stat(tr("Game profile", "Профиль игры", "Профіль гри"), tr("Yes", "Есть", "Є"), Ui.OK)
+            if (game.profileId.isNotEmpty() || GameProfiles.hasMemoryProfile(game.bundleId)) ui.stat(tr("Game profile", "Профиль игры", "Профіль гри"), tr("Yes", "Есть", "Є"), Ui.OK)
             else ui.stat(tr("Game profile", "Профиль игры", "Профіль гри"), tr("None: experimental", "Нет: экспериментально", "Немає: експериментально"), Ui.WARN))
         playStatusBox.addView(ui.stat(tr("Render", "Рендер", "Рендер"), resolutionLabel(), Ui.TEXT))
         playStatusBox.addView(ui.stat(tr("Driver", "Драйвер", "Драйвер"), driver?.name ?: tr("System", "Системный", "Системний"), if (driver != null) Ui.ACCENT2 else Ui.TEXT))
@@ -2755,18 +2929,72 @@ class MainActivity : Activity() {
         box.addView(appStorePanel())
     }
 
+    private fun macAddressHelpText(): String = tr(
+        "On the Mac the game was downloaded on:\n" +
+            "• System Settings → Network → Wi-Fi (MacBook) or Ethernet (iMac, Mac mini, Mac Studio) → Details… → Hardware → MAC address (not the Private Wi-Fi Address)\n" +
+            "• Or in Terminal:  networksetup -getmacaddress en0\n" +
+            "Kept only on this phone and filled in for other App Store games.",
+        "На том Mac, на который скачали игру:\n" +
+            "• Системные настройки → Сеть → Wi-Fi (MacBook) или Ethernet (iMac, Mac mini, Mac Studio) → Подробнее… → Оборудование → MAC-адрес (не «Частный адрес Wi-Fi»)\n" +
+            "• Или в «Терминале»:  networksetup -getmacaddress en0\n" +
+            "Хранится только на этом телефоне и подставляется для других игр из App Store.",
+        "На тому Mac, на який завантажили гру:\n" +
+            "• Системні параметри → Мережа → Wi-Fi (MacBook) або Ethernet (iMac, Mac mini, Mac Studio) → Докладніше… → Обладнання → MAC-адреса (не «Приватна адреса Wi-Fi»)\n" +
+            "• Або в «Терміналі»:  networksetup -getmacaddress en0\n" +
+            "Зберігається лише на цьому телефоні та підставляється для інших ігор з App Store.")
+
     /**
-     * Settings panel of a Mac App Store game: DRM-free — the receipt check (exit 173) is bypassed by the runtime,
-     * so neither the receipt file nor the Mac's network address is required.
+     * Settings panel of a Mac App Store game: whether its receipt is there, and the network address (en0) of the Mac it
+     * was downloaded on. The game matches the two at start. Without the address the check fails and the game calls
+     * exit(173), which the runtime answers by returning (darwin_crt.cpp): some games go on from there, others stop for
+     * good before their first picture (Resident Evil 2, 2026-12-19), so a start without it is allowed but said to be unsure.
      */
     private fun appStorePanel(): View {
         val panel = ui.panel(Ui.ACCENT)
-        panel.addView(ui.header("", "App Store", "DRM-FREE"))
-        panel.addView(ui.body(tr(
-            "DRM-free: the Mac App Store receipt check is bypassed. The game starts without a receipt and without the Mac's network address.",
-            "DRM-free: проверка чека Mac App Store пропускается. Игра запускается без чека и без сетевого адреса Mac.",
-            "DRM-free: перевірка чека Mac App Store пропускається. Гра запускається без чека і без мережевої адреси Mac."),
-            Ui.OK, 12f))
+        panel.addView(ui.header("", "App Store", tr("RECEIPT", "ЧЕК", "ЧЕК")))
+        // A game run from a PC: its folder is not readable from here, so there is nothing to say about the receipt.
+        if (!game.isNet) panel.addView(if (File(game.appDir, "Contents/_MASReceipt/receipt").isFile) {
+            ui.body(tr("App Store receipt found.", "Чек App Store найден.", "Чек App Store знайдено."), Ui.OK, 12f)
+        } else {
+            ui.body(tr("No App Store receipt (Contents/_MASReceipt/receipt): copy the whole .app from the Mac again, with the _MASReceipt folder.",
+                "Нет чека App Store (Contents/_MASReceipt/receipt): скопируйте .app с Mac заново целиком, вместе с папкой _MASReceipt.",
+                "Немає чека App Store (Contents/_MASReceipt/receipt): скопіюйте .app з Mac заново повністю, разом із текою _MASReceipt."), Ui.WARN, 12f)
+        })
+        panel.addView(ui.label(tr("Mac's network address", "Сетевой адрес Mac", "Мережева адреса Mac"), top = 14))
+        val status = ui.body("", Ui.DIM, 11f)
+        fun showStatus() {
+            val t = macAddress.trim()
+            status.text = when {
+                t.isEmpty() -> tr("Not set: the receipt check will fail, and the game may stop on a black screen.",
+                    "Не задан: проверка чека не пройдёт, и игра может остановиться на чёрном экране.",
+                    "Не задано: перевірка чека не пройде, і гра може зупинитися на чорному екрані.")
+                isMacAddress(t) -> tr("Will be given to the game.", "Будет передан игре.", "Буде передано грі.")
+                else -> tr("Not an address: six pairs of 0-9 / a-f, e.g. a4:83:e7:12:34:56.",
+                    "Это не адрес: нужны шесть пар 0-9 / a-f, например a4:83:e7:12:34:56.",
+                    "Це не адреса: потрібні шість пар 0-9 / a-f, наприклад a4:83:e7:12:34:56.")
+            }
+            status.setTextColor(if (isMacAddress(t)) Ui.DIM else Ui.WARN)
+        }
+        val field = ui.input(macAddress).apply { hint = "a4:83:e7:12:34:56" }
+        field.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                macAddress = s?.toString()?.trim() ?: ""
+                showStatus()
+                savePrefs()
+            }
+        })
+        panel.addView(field)
+        showStatus()
+        panel.addView(status)
+        panel.addView(ui.body(macAddressHelpText(), Ui.DIM, 11f))
+        val copy = ui.ghost(tr("Copy the Terminal command", "Скопировать команду для Терминала", "Скопіювати команду для Термінала")) {
+            (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager)
+                .setPrimaryClip(ClipData.newPlainText("macOS command", "networksetup -getmacaddress en0"))
+            Toast.makeText(this, tr("Command copied", "Команда скопирована", "Команду скопійовано"), Toast.LENGTH_SHORT).show()
+        }
+        panel.addView(copy, ui.full(copy, 6))
         return panel
     }
 
@@ -2816,7 +3044,15 @@ class MainActivity : Activity() {
             putExtra(GameActivity.EXTRA_TU_DEBUG, if (dbg) tuDebugString() else "")
             putExtra(GameActivity.EXTRA_TU_AUTOTUNE, if (dbg && mesa) tuAutotune else "")
             putExtra(GameActivity.EXTRA_IR3_DEBUG, if (dbg && mesa) ir3Debug else "")
-            putExtra(GameActivity.EXTRA_ENV_VARS, if (dbg) LogStorage.parseEnvVars(envVarsText()).toTypedArray() else emptyArray())
+            val options = LaunchScript.launchOptions(launchOptionsText())
+            putExtra(GameActivity.EXTRA_PLAYER_ARGS, options.args.toTypedArray())
+            // The later one of two variables of the same name wins: the debug tab's.
+            val java = javaOptionsText().lines().joinToString(" ") { it.trim() }.trim()
+            val saving = listOfNotNull(textureMaxSide().takeIf { it > 0 }?.let { "${RuntimeVars.TEXTURE_MAX}=$it" },
+                if (sparseHeaps()) "${RuntimeVars.SPARSE_HEAPS}=1" else null)
+            val env = saving + options.env + (if (java.isEmpty()) emptyList() else listOf("_JAVA_OPTIONS=$java")) +
+                (if (dbg) LogStorage.parseEnvVars(envVarsText()) else emptyList())
+            putExtra(GameActivity.EXTRA_ENV_VARS, env.toTypedArray())
             putExtra(GameActivity.EXTRA_GPU_TURBO, live.gpuTurbo)
             putExtra(GameActivity.EXTRA_PERF_DIAG, dbg && perfDiag)
             putExtra(GameActivity.EXTRA_GPU_BREADCRUMBS, dbg && gpuBreadcrumbs)

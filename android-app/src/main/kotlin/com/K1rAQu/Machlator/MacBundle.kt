@@ -34,7 +34,19 @@ import java.util.zip.Deflater
 object WrapperCheck {
     class Found(val kind: String, val evidence: List<String>) {
         fun describe(): String = "$kind (" + evidence.joinToString("; ") + ")"
+
+        /** See [translatesForArm]. */
+        val translatesForArm: Boolean get() = translatesForArm(kind, evidence.joinToString("; "))
     }
+
+    /**
+     * Whether the wrapper brings its own translator of x86 code to arm64: then nothing of the game needs Rosetta, and
+     * with an arm64 executable the game may be tried. Newer eON ports do (The Witcher and The Witcher 2, read
+     * 2026-12-19): eonJitArm64.cache is the code eON made for arm64 processors. [evidence] is [Found.evidence] as
+     * text, the way the stores keep it.
+     */
+    fun translatesForArm(kind: String, evidence: String): Boolean =
+        kind == "eON" && evidence.contains("eonjitarm64", ignoreCase = true)
 
     private class Sign(val id: String, val kind: String, val strong: Boolean)
 
@@ -84,7 +96,7 @@ object WrapperCheck {
         if (points < 3 || !strong) return null
         val kind = kinds.values.filter { it.strong }.groupingBy { it.kind }.eachCount().maxByOrNull { it.value }?.key ?: "?"
         val evidence = seen.map { (id, files) ->
-            if (id == "dll") "${files.size} .dll, e.g. ${files.first()}" else files.take(2).joinToString(", ")
+            if (id == "dll") "${files.size} .dll, e.g. ${files.first()}" else files.take(if (id == "eon-jit") 4 else 2).joinToString(", ")
         }
         return Found(kind, evidence)
     }
@@ -390,7 +402,7 @@ class MacBundle(
     /** Where the game looks for its files: the folder that holds the .app (Cyberpunk keeps archive/ there). */
     val dataRoot: File,
     val problem: String?,
-    /** Set when the files show a Windows game in a wrapper ([WrapperCheck]); [problem] then says so. */
+    /** Set when the files show a Windows game in a wrapper ([WrapperCheck]); [problem] then says so, unless it may run. */
     val wrapper: WrapperCheck.Found? = null,
     /** The bundle's launch script as read ([LaunchScript]) when the game is started through one; null otherwise. */
     val launch: LaunchScript.Parsed? = null,
@@ -635,7 +647,7 @@ object MacBundles {
             !arch.hasArm64 -> Triple("the executable${if (script != null) " $shownExe (started by ${script.name})" else ""} is ${arch.describe()} only: an Apple Silicon (arm64) build is needed",
                 "исполняемый файл${if (script != null) " $shownExe (его запускает ${script.name})" else ""} собран только под ${arch.describe()}: нужна сборка для Apple Silicon (arm64)",
                 "виконуваний файл${if (script != null) " $shownExe (його запускає ${script.name})" else ""} зібрано лише під ${arch.describe()}: потрібна збірка для Apple Silicon (arm64)")
-            wrapper != null -> Triple(WrapperCheck.problemText(wrapper), null, null)
+            wrapper != null && !wrapper.translatesForArm -> Triple(WrapperCheck.problemText(wrapper), null, null)
             else -> Triple(null, null, null)
         }
         return MacBundle(

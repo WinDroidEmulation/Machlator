@@ -4,8 +4,9 @@
 // compatibility context (a superset of the GL 2.1 macOS gives), a core one a 4.1 core context, as on a Mac. Its
 // drawable (framebuffer 0) is an EGL pbuffer of its view's size, so the game's own framebuffer 0 calls work unchanged.
 // flushBuffer / CGLFlushDrawable blits framebuffer 0 into an image of a swapchain on the view's CAMetalLayer, made by
-// the same code as a Vulkan game's (metal_runtime_vk_direct.inl): the image is a dma-buf the host GL draws into, and
-// the acquire and present give the frame the window's pacing, overlay and statistics.
+// the same code as a Vulkan game's (metal_runtime_vk_direct.inl): the host GL draws into the image's memory (a dma-buf,
+// or an opaque fd where the driver has no dma-bufs) or reads the frame back into it (gl_frames.hpp), and the acquire and
+// present give the frame the window's pacing, overlay and statistics.
 
 #include <pthread.h>
 #include <unistd.h>
@@ -26,6 +27,7 @@
 #include "../../objc/objc_runtime.hpp"
 #include "../metal/metal_api.hpp"
 #include "gl_api.hpp"
+#include "gl_frames.hpp"
 #include "gl_host.hpp"
 
 namespace machlator::gfx::gl {
@@ -94,7 +96,16 @@ struct PixelFormat {
     bool core() const { return profile != kProfileLegacy; }
 };
 
+// How framebuffer 0 gets into a swapchain image.
+enum class FrameWay : uint8_t {
+    kDmaBuf,    // a blit into a texture over the image's dma-buf
+    kMemoryFd,  // a blit into a texture over the image's memory (an opaque fd)
+    kReadBack,  // glReadPixels into the mapped image
+};
+
 struct Presenter {
+    FrameWay way = FrameWay::kDmaBuf;
+    LinearImage linear[3];  // kMemoryFd, kReadBack
     VkSurfaceKHR surface = VK_NULL_HANDLE;
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
@@ -240,9 +251,12 @@ Context* new_context(PixelFormat* pf, Context* share, CGLError& err) {
     }
     std::vector<EGLint> attrs;
     if (pf->core()) {
-        // What a Mac gives for any core profile: 4.1 core, forward compatible.
+        // What a Mac gives for any core profile: 4.1 core, forward compatible. Asked for with the flag of
+        // EGL_KHR_create_context: the attribute of the same meaning belongs to EGL 1.5, and Mesa refuses it
+        // (EGL_BAD_ATTRIBUTE) where its display says 1.4, as ours on Android did: no game got a core context there.
         attrs = {EGL_CONTEXT_MAJOR_VERSION, 4, EGL_CONTEXT_MINOR_VERSION, 1, EGL_CONTEXT_OPENGL_PROFILE_MASK,
-                 EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT, EGL_CONTEXT_OPENGL_FORWARD_COMPATIBLE, 1};
+                 EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT, EGL_CONTEXT_FLAGS_KHR,
+                 EGL_CONTEXT_OPENGL_FORWARD_COMPATIBLE_BIT_KHR};
     } else {
         attrs = {EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT};
     }
@@ -415,19 +429,32 @@ F vkd(const char* name) {
     return reinterpret_cast<F>(metal::vk_direct_function(name));
 }
 
-void destroy_presenter(Context* c) {
+// The GL side of the swapchain's images.
+void destroy_imports(Context* c) {
     Presenter& p = c->present;
     const Egl* e = egl();
-    if (e && t_current == c) {
-        for (uint32_t i = 0; i < p.count; ++i) {
+    for (uint32_t i = 0; e && i < p.count; ++i) {
+        if (t_current == c) {
             if (p.framebuffers[i]) e->DeleteFramebuffers(1, &p.framebuffers[i]);
             if (p.textures[i]) e->DeleteTextures(1, &p.textures[i]);
         }
-    }
-    for (uint32_t i = 0; e && i < p.count; ++i) {
         if (p.images[i]) e->DestroyImage(e->dpy, p.images[i]);
+        p.framebuffers[i] = p.textures[i] = 0;
+        p.images[i] = nullptr;
     }
+}
+
+void destroy_swapchain(Context* c) {
+    destroy_imports(c);
+    Presenter& p = c->present;
     if (p.swapchain) vkd<PFN_vkDestroySwapchainKHR>("vkDestroySwapchainKHR")(g_vk->device(), p.swapchain, nullptr);
+    p.swapchain = VK_NULL_HANDLE;
+    p.count = 0;
+}
+
+void destroy_presenter(Context* c) {
+    destroy_swapchain(c);
+    Presenter& p = c->present;
     if (p.surface) vkd<PFN_vkDestroySurfaceKHR>("vkDestroySurfaceKHR")(g_vk->instance(), p.surface, nullptr);
     if (p.fence) vkDestroyFence(g_vk->device(), p.fence, nullptr);
     p = Presenter{};
@@ -443,8 +470,98 @@ GLuint new_name(Context* c, void (*gen)(GLsizei, GLuint*)) {
     return n;
 }
 
-// The swapchain on the view's layer and, for each of its images, a texture and framebuffer of the host GL over the
-// image's dma-buf. On the thread that has `c` current.
+bool make_swapchain(Context* c, uint32_t w, uint32_t h, bool dma_buf) {
+    Presenter& p = c->present;
+    metal::SwapchainForHostGl host_gl;
+    host_gl.dma_buf = dma_buf;
+    VkSwapchainCreateInfoKHR ci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+    ci.pNext = &host_gl;
+    ci.surface = p.surface;
+    ci.minImageCount = 3;
+    ci.imageFormat = VK_FORMAT_R8G8B8A8_UNORM;
+    ci.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    ci.imageExtent = {w, h};
+    ci.imageArrayLayers = 1;
+    ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    ci.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    ci.presentMode = VK_PRESENT_MODE_FIFO_KHR;  // the player's setting decides (vk_direct)
+    ci.clipped = VK_TRUE;
+    if (vkd<PFN_vkCreateSwapchainKHR>("vkCreateSwapchainKHR")(g_vk->device(), &ci, nullptr, &p.swapchain) != VK_SUCCESS) {
+        p.swapchain = VK_NULL_HANDLE;
+        return false;
+    }
+    vkd<PFN_vkGetSwapchainImagesKHR>("vkGetSwapchainImagesKHR")(g_vk->device(), p.swapchain, &p.count, nullptr);
+    p.count = std::min<uint32_t>(p.count, 3);
+    return true;
+}
+
+// The storage of the new texture bound to GL_TEXTURE_2D is the swapchain image `i`.
+bool import_image(Context* c, uint32_t i, uint32_t w, uint32_t h) {
+    Presenter& p = c->present;
+    const Egl* e = egl();
+    if (p.way == FrameWay::kMemoryFd) {
+        if (!import_memory_fd(e, p.linear[i], w, h)) {
+            MLR_LOGW(kTag, "OpenGL takes no %ux%u image over a memory fd (pitch %llu, %llu bytes)", w, h,
+                     static_cast<unsigned long long>(p.linear[i].pitch),
+                     static_cast<unsigned long long>(p.linear[i].memory_size));
+            return false;
+        }
+        return true;
+    }
+    vk::VkContext::SharedImage buf;
+    if (!metal::vk_direct_shared_image(p.swapchain, i, buf)) return false;
+    const intptr_t attrs[] = {EGL_WIDTH, static_cast<intptr_t>(w), EGL_HEIGHT, static_cast<intptr_t>(h),
+                              EGL_LINUX_DRM_FOURCC_EXT, kDrmFormatAbgr8888, EGL_DMA_BUF_PLANE0_FD_EXT, buf.fd,
+                              EGL_DMA_BUF_PLANE0_OFFSET_EXT, static_cast<intptr_t>(buf.offset),
+                              EGL_DMA_BUF_PLANE0_PITCH_EXT, static_cast<intptr_t>(buf.pitch),
+                              EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, 0, EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, 0,
+                              EGL_NONE};
+    p.images[i] = e->CreateImage(e->dpy, nullptr, EGL_LINUX_DMA_BUF_EXT, nullptr, attrs);
+    if (!p.images[i]) {
+        MLR_LOGE(kTag, "eglCreateImage of a %ux%u dma-buf (pitch %llu) failed: EGL error 0x%x", w, h,
+                 static_cast<unsigned long long>(buf.pitch), e->GetError());
+        return false;
+    }
+    e->EGLImageTargetTexture2DOES(GL_TEXTURE_2D, p.images[i]);
+    return true;
+}
+
+// A texture and framebuffer of the host GL over each swapchain image.
+bool import_images(Context* c, uint32_t w, uint32_t h) {
+    Presenter& p = c->present;
+    const Egl* e = egl();
+    GLint old_tex = 0, old_unit = 0, old_draw = 0;
+    e->GetIntegerv(GL_ACTIVE_TEXTURE, &old_unit);
+    e->ActiveTexture(GL_TEXTURE0);
+    e->GetIntegerv(GL_TEXTURE_BINDING_2D, &old_tex);
+    e->GetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &old_draw);
+    bool ok = true;
+    for (uint32_t i = 0; ok && i < p.count; ++i) {
+        p.textures[i] = new_name(c, e->GenTextures);
+        e->BindTexture(GL_TEXTURE_2D, p.textures[i]);
+        ok = import_image(c, i, w, h);
+        if (!ok) break;
+        p.framebuffers[i] = new_name(c, e->GenFramebuffers);
+        e->BindFramebuffer(GL_DRAW_FRAMEBUFFER, p.framebuffers[i]);
+        e->FramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, p.textures[i], 0);
+        if (e->CheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+            MLR_LOGE(kTag, "The framebuffer over a swapchain image is incomplete");
+            ok = false;
+        } else if (p.way == FrameWay::kMemoryFd && i == 0 && !layout_matches(e, p.linear[i], w, h)) {
+            MLR_LOGW(kTag, "OpenGL lays a %ux%u image out in another way than Vulkan (pitch %llu)", w, h,
+                     static_cast<unsigned long long>(p.linear[i].pitch));
+            ok = false;
+        }
+    }
+    e->BindTexture(GL_TEXTURE_2D, static_cast<GLuint>(old_tex));
+    e->ActiveTexture(static_cast<GLenum>(old_unit));
+    e->BindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(old_draw));
+    return ok;
+}
+
+// The swapchain on the view's layer, its images ready for frames in the best way the two drivers share. On the thread
+// that has `c` current.
 bool make_presenter(Context* c, void* view, uint32_t w, uint32_t h, uint32_t serial) {
     Presenter& p = c->present;
     if (p.swapchain) return true;
@@ -458,8 +575,7 @@ bool make_presenter(Context* c, void* view, uint32_t w, uint32_t h, uint32_t ser
         p.serial = serial;
         return false;
     };
-    if (!g_vk || !g_vk->dma_buf_export()) return fail("the Vulkan device has no dma-buf export");
-    if (!e->dma_buf) return fail("the host EGL has no dma-buf import");
+    if (!g_vk) return fail("no Vulkan device");
 
     // The view draws through a CAMetalLayer of its own, as an MTKView does.
     void* layer = msg(view, "layer");
@@ -483,72 +599,41 @@ bool make_presenter(Context* c, void* view, uint32_t w, uint32_t h, uint32_t ser
     if (vkd<CreateSurface>("vkCreateMetalSurfaceEXT")(g_vk->instance(), &sci, nullptr, &p.surface) != VK_SUCCESS) {
         return fail("no surface on the view's layer");
     }
-    metal::SwapchainDmaBuf dmabuf;
-    VkSwapchainCreateInfoKHR ci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
-    ci.pNext = &dmabuf;
-    ci.surface = p.surface;
-    ci.minImageCount = 3;
-    ci.imageFormat = VK_FORMAT_R8G8B8A8_UNORM;
-    ci.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-    ci.imageExtent = {w, h};
-    ci.imageArrayLayers = 1;
-    ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    ci.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
-    ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
-    ci.presentMode = VK_PRESENT_MODE_FIFO_KHR;  // the player's setting decides (vk_direct)
-    ci.clipped = VK_TRUE;
-    if (vkd<PFN_vkCreateSwapchainKHR>("vkCreateSwapchainKHR")(g_vk->device(), &ci, nullptr, &p.swapchain) != VK_SUCCESS) {
-        return fail("no dma-buf swapchain");
-    }
-    vkd<PFN_vkGetSwapchainImagesKHR>("vkGetSwapchainImagesKHR")(g_vk->device(), p.swapchain, &p.count, nullptr);
-    p.count = std::min<uint32_t>(p.count, 3);
     p.serial = serial;
-
-    GLint old_tex = 0, old_unit = 0, old_draw = 0;
-    e->GetIntegerv(GL_ACTIVE_TEXTURE, &old_unit);
-    e->ActiveTexture(GL_TEXTURE0);
-    e->GetIntegerv(GL_TEXTURE_BINDING_2D, &old_tex);
-    e->GetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &old_draw);
-    bool ok = true;
-    for (uint32_t i = 0; ok && i < p.count; ++i) {
-        vk::VkContext::DmaBuf buf;
-        if (!metal::vk_direct_dmabuf(p.swapchain, i, buf)) {
-            ok = false;
-            break;
+    bool ready = false;
+    if (g_vk->dma_buf_export() && e->dma_buf) {
+        p.way = FrameWay::kDmaBuf;
+        ready = make_swapchain(c, w, h, /*dma_buf=*/true) && import_images(c, w, h);
+        if (!ready) destroy_swapchain(c);
+    }
+    if (!ready) {
+        if (!make_swapchain(c, w, h, /*dma_buf=*/false)) return fail("no images OpenGL and Vulkan could share");
+        bool fds = true, mapped = true;
+        for (uint32_t i = 0; i < p.count; ++i) {
+            vk::VkContext::SharedImage s;
+            if (!metal::vk_direct_shared_image(p.swapchain, i, s)) return fail("the swapchain's images are not shared ones");
+            LinearImage& l = p.linear[i];
+            l = {s.fd, s.memory_size, s.dedicated,
+                 s.mapped ? static_cast<uint8_t*>(s.mapped) + s.offset : nullptr, s.pitch};
+            fds &= s.fd >= 0 && s.offset == 0;
+            mapped &= l.pixels != nullptr && s.pitch % 4 == 0;
         }
-        const intptr_t attrs[] = {EGL_WIDTH, static_cast<intptr_t>(w), EGL_HEIGHT, static_cast<intptr_t>(h),
-                                  EGL_LINUX_DRM_FOURCC_EXT, kDrmFormatAbgr8888, EGL_DMA_BUF_PLANE0_FD_EXT, buf.fd,
-                                  EGL_DMA_BUF_PLANE0_OFFSET_EXT, static_cast<intptr_t>(buf.offset),
-                                  EGL_DMA_BUF_PLANE0_PITCH_EXT, static_cast<intptr_t>(buf.pitch),
-                                  EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, 0, EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, 0,
-                                  EGL_NONE};
-        p.images[i] = e->CreateImage(e->dpy, nullptr, EGL_LINUX_DMA_BUF_EXT, nullptr, attrs);
-        if (!p.images[i]) {
-            MLR_LOGE(kTag, "eglCreateImage of a %ux%u dma-buf (pitch %llu) failed: EGL error 0x%x", w, h,
-                     static_cast<unsigned long long>(buf.pitch), e->GetError());
-            ok = false;
-            break;
-        }
-        p.textures[i] = new_name(c, e->GenTextures);
-        e->BindTexture(GL_TEXTURE_2D, p.textures[i]);
-        e->EGLImageTargetTexture2DOES(GL_TEXTURE_2D, p.images[i]);
-        p.framebuffers[i] = new_name(c, e->GenFramebuffers);
-        e->BindFramebuffer(GL_DRAW_FRAMEBUFFER, p.framebuffers[i]);
-        e->FramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, p.textures[i], 0);
-        if (e->CheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-            MLR_LOGE(kTag, "The framebuffer over a swapchain image is incomplete");
-            ok = false;
+        p.way = FrameWay::kMemoryFd;
+        ready = fds && can_import_memory_fd(e) && import_images(c, w, h);
+        if (!ready) {
+            destroy_imports(c);
+            p.way = FrameWay::kReadBack;
+            if (!mapped || !can_read_back(e)) return fail("neither a shared memory fd nor a CPU copy works here");
         }
     }
-    e->BindTexture(GL_TEXTURE_2D, static_cast<GLuint>(old_tex));
-    e->ActiveTexture(static_cast<GLenum>(old_unit));
-    e->BindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(old_draw));
-    if (!ok) return fail("the swapchain images could not be imported into the host GL");
 
     VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     if (vkCreateFence(g_vk->device(), &fci, nullptr, &p.fence) != VK_SUCCESS) return fail("no fence");
-    MLR_LOGI(kTag, "Context %p: frames go to a %u-image swapchain %ux%u on the layer %p of view %p",
-             static_cast<void*>(c), p.count, w, h, layer, view);
+    MLR_LOGI(kTag, "Context %p: frames go to a %u-image swapchain %ux%u on the layer %p of view %p, %s",
+             static_cast<void*>(c), p.count, w, h, layer, view,
+             p.way == FrameWay::kDmaBuf     ? "through dma-bufs"
+             : p.way == FrameWay::kMemoryFd ? "through shared memory (the driver has no dma-bufs)"
+                                            : "read back by the CPU (slower: the driver shares no memory with OpenGL)");
     return true;
 }
 
@@ -600,21 +685,25 @@ void present(Context* c) {
     e->BindFramebuffer(GL_READ_FRAMEBUFFER, 0);
     e->GetIntegerv(GL_READ_BUFFER, &read_buffer);
     e->ReadBuffer(GL_BACK);
-    e->BindFramebuffer(GL_DRAW_FRAMEBUFFER, p.framebuffers[idx]);
-    if (scissor) e->Disable(GL_SCISSOR_TEST);
-    if (srgb) e->Disable(GL_FRAMEBUFFER_SRGB);
-    if (discard) e->Disable(GL_RASTERIZER_DISCARD);
-    // GL's rows go up from the bottom, the image's down from the top.
-    e->BlitFramebuffer(0, 0, static_cast<GLint>(width), static_cast<GLint>(height), 0,
-                       static_cast<GLint>(height), static_cast<GLint>(width), 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-    if (discard) e->Enable(GL_RASTERIZER_DISCARD);
-    if (srgb) e->Enable(GL_FRAMEBUFFER_SRGB);
-    if (scissor) e->Enable(GL_SCISSOR_TEST);
+    if (p.way == FrameWay::kReadBack) {
+        read_back_frame(e, p.linear[idx], width, height);  // returns with the pixels written
+    } else {
+        e->BindFramebuffer(GL_DRAW_FRAMEBUFFER, p.framebuffers[idx]);
+        if (scissor) e->Disable(GL_SCISSOR_TEST);
+        if (srgb) e->Disable(GL_FRAMEBUFFER_SRGB);
+        if (discard) e->Disable(GL_RASTERIZER_DISCARD);
+        // GL's rows go up from the bottom, the image's down from the top.
+        e->BlitFramebuffer(0, 0, static_cast<GLint>(width), static_cast<GLint>(height), 0,
+                           static_cast<GLint>(height), static_cast<GLint>(width), 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        if (discard) e->Enable(GL_RASTERIZER_DISCARD);
+        if (srgb) e->Enable(GL_FRAMEBUFFER_SRGB);
+        if (scissor) e->Enable(GL_SCISSOR_TEST);
+        e->BindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(draw_fb));
+    }
     e->ReadBuffer(static_cast<GLenum>(read_buffer));
     e->BindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(read_fb));
-    e->BindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(draw_fb));
     // The image is complete before the present reads it.
-    e->Finish();
+    if (p.way != FrameWay::kReadBack) e->Finish();
 
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pi.swapchainCount = 1;

@@ -3,7 +3,7 @@
 Machlator's own code is under the MIT licence (`LICENSE`). This file lists third-party code that is part of the
 repository or the APK, its licence, and where it is used.
 
-The APK contains the LSFG frame-generation engine, which is under the GPL-3.0. The APK as a whole is therefore
+The APK contains the LSFG frame-generation engine and the FSR 4 Lite engine, which are under the GPL-3.0. The APK as a whole is therefore
 distributed under the terms of the GPL-3.0 (`GPL-3.0.txt` below); the licences of the other components allow that.
 Its source is the Machlator repository at the tag of the release, <https://github.com/K1rAQu/Machlator>, built with
 `tools/build_apk.py`. Machlator's own code stays available under the MIT licence on its own.
@@ -17,12 +17,15 @@ The APK carries these texts under `assets/licenses/`:
 | `GPL-3.0.txt` | `runtime/third_party/lsfg/LICENSE` |
 | `DXVK-zlib.txt` | `runtime/third_party/dxbc/LICENSE.md` |
 | `AMD-FidelityFX-MIT.txt` | `runtime/third_party/fsr3/LICENSE.txt` |
+| `AMD-FidelityFX-SDK-MIT.txt` | `runtime/third_party/fsr4lite/AMD-FidelityFX-SDK-MIT.txt` |
 | `Kotlin-Apache-2.0.txt`, `Kotlin-NOTICE.txt` | `license/LICENSE.txt` and `license/NOTICE.txt` of the Kotlin compiler used for the build |
 | `Steam-LIBRARIES.txt`, `Steam-*.txt` | the list in `tools/steam_libs.py` (`NOTICE`) and the licence / notice files found inside those libraries |
 
 Not part of this project, and never in the repository or the APK: the files of any game, the `Lossless.dll` of
-Lossless Scaling, Valve's Steam client, and any GPU driver the user installs. The user supplies these (the Steam
-client is downloaded on the phone from Valve's servers). There is no Apple code either: the Metal, MetalFX, Objective-C
+Lossless Scaling, Valve's Steam client, Qualcomm's QNN runtime, and any GPU driver the user installs. The user supplies
+these (the Steam client is downloaded on the phone from Valve's servers; the QNN runtime, with which FSR 4 Lite uses the
+phone's NPU, from Maven Central, where Qualcomm publishes it under the Qualcomm AI Hub Model License, once the user has
+accepted that licence). There is no Apple code either: the Metal, MetalFX, Objective-C
 runtime and Darwin interfaces that the runtime provides are written from scratch.
 
 ## Summary
@@ -35,6 +38,7 @@ runtime and Darwin interfaces that the runtime provides are written from scratch
 | AMD FidelityFX Super Resolution 1 (EASU, RCAS) | MIT | `runtime/graphics/metal/shaders/mtlfx_rcas.comp`, `fsr1_easu.frag`, `fsr1_rcas.frag` | yes, as SPIR-V inside `libmachlator.so` |
 | Qualcomm Snapdragon Game Super Resolution 1 and 2 | BSD-3-Clause | `runtime/graphics/metal/shaders/sgsr1.frag`, `sgsr2_convert.comp`, `sgsr2_upscale.comp` | yes, as SPIR-V inside `libmachlator.so` |
 | AMD FidelityFX Super Resolution 3.1: upscaler, frame interpolation, optical flow (FidelityFX SDK 1.1.4) | MIT | `runtime/third_party/fsr3/` | yes, as SPIR-V inside `libmachlator.so` |
+| FSR 4 Lite engine (AMD FSR 4.1.2 INT8 on mobile GPUs and the Hexagon NPU) | GPL-3.0; AMD's shaders and weights MIT | `runtime/third_party/fsr4lite/` | yes, as the separate `libmlr_fsr4lite.so` |
 | AMD FidelityFX API headers (`ffx_api.h`, `ffx_api_types.h`, `ffx_upscale.h`) | MIT | `runtime/third_party/ffx_api/` (licence in `LICENSE.md` there) | no: headers only, to call Vela's FSR 4 provider, which is loaded at run time and is not part of this repository |
 | Kotlin standard library | Apache-2.0 | dexed from the Kotlin compiler distribution | yes, in `classes.dex` |
 | Libraries of the launcher's Steam client: JavaSteam and what it needs at run time (see below) | MIT, BSD, Apache-2.0 | downloaded from Maven Central by `tools/steam_libs.py`; not in the repository | yes, in `classes.dex`; zstd-jni also as `libzstd-jni-*.so` |
@@ -42,7 +46,7 @@ runtime and Darwin interfaces that the runtime provides are written from scratch
 | CyPort (Thijs2004/CyPort) | MIT | reference and specification; see below | no code |
 | [libadrenotools](https://github.com/bylaws/libadrenotools), [liblinkernsbypass](https://github.com/bylaws/liblinkernsbypass) | BSD-2-Clause | the loader of custom Vulkan drivers (`runtime/graphics/vulkan/vk_driver_loader.cpp`) follows their method and takes their driver packages (a `.zip` with `meta.json`) | no code: an implementation of our own |
 | Mesa BPTC tables (BC6H / BC7 partitions, anchors, modes) | MIT | `runtime/graphics/metal/shaders/bcn_decode_tables.glsl` | yes, as SPIR-V inside `libmachlator.so` |
-| Mesa 26.3.2: Zink, EGL, the GL core (with libdrm 2.4.133 linked in) | MIT, BSL-1.0 | built from the signed release tarball by `tools/zink/build_zink.sh` (our patch: `tools/zink/patch_zink.py`); not in the repository; see below | yes, as `libEGL_mesa.so` and `libgallium-26.3.2.so` when the build had them |
+| Mesa: Zink, EGL, the GL core (with libdrm linked in) | MIT, BSL-1.0 | built from Mesa's signed release tarball in [Machlator-Zink](https://github.com/K1rAQu/Machlator-Zink), with the patches there; the release used is named in `tools/zink_libs.py`; see below | yes, as `libEGL_mesa.so` and `libgallium-*.so` |
 | Android NDK interfaces (AAudio, media, native_window, log) | Apache-2.0 | `linux/compat/`: declarations of the part the runtime uses, with the NDK's values; implemented by `linux/host/android_*.cpp` | no; Linux build only |
 | LLVM libc++ / libc++abi / libunwind 18.1.8, built with the NDK's `__ndk1` namespace | Apache-2.0 WITH LLVM-exception | `linux/docker/Dockerfile`, statically linked | no; in the Linux `machlator` executable |
 | FFmpeg 8.0.1: libavformat, libavcodec, libavutil, libswresample, libswscale (decoders only) | LGPL-2.1-or-later | built by `linux/docker/Dockerfile` from the release tarball; see below | no; shared libraries in the Linux package's `lib/` |
@@ -194,10 +198,10 @@ DEALINGS IN THE SOFTWARE.
 
 ## Mesa (Zink, OpenGL over Vulkan): MIT, BSL-1.0
 
-- Where: OpenGL games on Android draw through Mesa's Zink. `tools/zink/build_zink.sh` builds Mesa 26.3.2 (release
-  tarball from <https://archive.mesa3d.org/>, signature checked) and libdrm 2.4.133 (through Mesa's own wrap) for
-  Android arm64; `tools/zink/patch_zink.py` is our one change (Zink takes the Vulkan driver the runtime loaded). The
-  APK carries `libEGL_mesa.so` and `libgallium-26.3.2.so`, and the licence texts as `Mesa-*.txt`.
+- Where: OpenGL games on Android draw through Mesa's Zink. <https://github.com/K1rAQu/Machlator-Zink> builds it, and
+  libdrm through Mesa's own wrap, for Android arm64 from Mesa's release tarball (signature checked), with the few
+  patches kept and explained there. `tools/zink_libs.py` names the release the APK takes and its SHA-256. The APK
+  carries `libEGL_mesa.so` and `libgallium-<version>.so`, and the licence texts as `Mesa-*.txt`.
 - Licences: what is compiled in is MIT (Mesa, libdrm) and BSL-1.0 (`src/c11/impl/threads_posix.c`). The GPL text in the
   Bison-generated parsers (`glcpp-parse.c`, `glsl_parser.cpp`, `program_parse.tab.c`) carries Bison's special
   exception, which allows them under any licence. Checked by the SPDX tags of every compiled source.
@@ -295,6 +299,46 @@ all copies or substantial portions of the Software.
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
 FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+```
+
+## FSR 4 Lite engine: GPL-3.0, with AMD's shaders and weights under MIT
+
+- Where: `runtime/third_party/fsr4lite/`. It is built into its own library, `libmlr_fsr4lite.so`. The runtime
+  (`libmachlator.so`) does not link against it. It loads the library with `dlopen` only when the user has chosen "FSR 4
+  Lite" for the game's MetalFX upscaler, and talks to it only through the C functions in `fsr4lite_bridge.h`
+  (`runtime/graphics/fsr4lite/fsr4lite_host.cpp`).
+- Origin: <https://github.com/michaelisomer-cyber/Winlator-NeuralScale>, commit
+  `6d102e3386093368311ae5a1592a44b04d535591`, GPL-3.0; the engine is WinNative's. `runtime/third_party/README.md` lists
+  the changes made here.
+- `runtime/third_party/fsr4lite/data/`: the compiled shaders and the weights of AMD's FSR 4.1.2 network (INT8, the light
+  model), from AMD's FidelityFX SDK, as that repository carries them: MIT, the text below.
+- Licence of the engine: GNU General Public License, version 3: `runtime/third_party/fsr4lite/LICENSE`, and in the APK
+  `assets/licenses/GPL-3.0.txt`.
+- Source: the complete source of `libmlr_fsr4lite.so`, and the build script that produces it (`tools/build_apk.py`,
+  `build_fsr4lite`), are in this repository.
+- Qualcomm's QNN libraries are not included. The launcher downloads them on the user's request (`NpuFiles.kt`); without
+  them the network runs on the GPU.
+
+```
+Copyright © 2025 Advanced Micro Devices, Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files(the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and /or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions :
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.IN NO EVENT SHALL THE
 AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN

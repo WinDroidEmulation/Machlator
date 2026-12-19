@@ -923,6 +923,7 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     en12.descriptorIndexing = vk12.descriptorIndexing;
     en12.timelineSemaphore = vk12.timelineSemaphore;
     en12.shaderFloat16 = vk12.shaderFloat16;
+    has_float16_ = vk12.shaderFloat16 == VK_TRUE;
     en12.shaderInt8 = vk12.shaderInt8;
     en12.storageBuffer8BitAccess = vk12.storageBuffer8BitAccess;
     en12.uniformAndStorageBuffer8BitAccess = vk12.uniformAndStorageBuffer8BitAccess;
@@ -1198,22 +1199,58 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         MLR_LOGE(kTag, "shaderDrawParameters unsupported: vertex shaders reading [[base_vertex]] / [[base_instance]] will fail");
     }
     // An OpenGL game's frames (graphics/gl) come from the host's GL as dma-buf images shared with this device: on
-    // Linux the system's GL, on Android the APK's Mesa (Zink on the same driver, e.g. Turnip). Only where the driver
-    // offers all three extensions; otherwise OpenGL frames cannot be shown (logged).
+    // Linux the system's GL, on Android the APK's Mesa (Zink on the same driver, e.g. Turnip). Where the driver does not
+    // offer all three extensions (Qualcomm's own), they come as linear images instead (create_linear_shared_image), for
+    // which VK_KHR_external_memory_fd alone is worth having.
     {
         static constexpr const char* kShare[] = {VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
                                                  VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
                                                  VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME};
         has_dmabuf_export_ = std::all_of(std::begin(kShare), std::end(kShare),
                                          [&](const char* e) { return avail_set.count(e) != 0; });
+        has_memory_fd_ = avail_set.count(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) != 0;
         for (const char* e : kShare) {
-            if (!has_dmabuf_export_) break;
+            if (!has_dmabuf_export_ && !(has_memory_fd_ && e == kShare[0])) continue;
             if (std::none_of(dev_exts.begin(), dev_exts.end(), [e](const char* x) { return std::strcmp(x, e) == 0; })) {
                 dev_exts.push_back(e);
             }
         }
-        MLR_LOGI(kTag, "dma-buf export (OpenGL frames): %s", has_dmabuf_export_ ? "on" : "off (an extension is missing)");
+        MLR_LOGI(kTag, "OpenGL frames: %s", has_dmabuf_export_ ? "dma-buf images"
+                                            : has_memory_fd_  ? "linear images, no dma-buf export on this driver"
+                                                              : "linear images through the CPU, no memory export on this driver");
     }
+#if defined(__ANDROID__)
+    // FSR 4 Lite (graphics/fsr4lite). The KHR extension took over NVIDIA's structure and its number.
+    VkPhysicalDeviceComputeShaderDerivativesFeaturesNV en_csd{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_NV};
+    {
+        constexpr const char* kCsdKhr = "VK_KHR_compute_shader_derivatives";
+        if (avail_set.count(kCsdKhr)) {
+            VkPhysicalDeviceComputeShaderDerivativesFeaturesNV have{en_csd.sType};
+            VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+            q.pNext = &have;
+            vkGetPhysicalDeviceFeatures2(physical_device_, &q);
+            if (have.computeDerivativeGroupLinear) {
+                en_csd.computeDerivativeGroupLinear = VK_TRUE;
+                *enable_tail = &en_csd;
+                enable_tail = &en_csd.pNext;
+                dev_exts.push_back(kCsdKhr);
+                has_cs_derivatives_ = true;
+            }
+        }
+        constexpr const char* kAhb = "VK_ANDROID_external_memory_android_hardware_buffer";
+        if (avail_set.count(kAhb) && avail_set.count(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME)) {
+            for (const char* e : {kAhb, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME}) {
+                if (std::none_of(dev_exts.begin(), dev_exts.end(), [e](const char* x) { return std::strcmp(x, e) == 0; })) {
+                    dev_exts.push_back(e);
+                }
+            }
+            has_android_buffers_ = true;
+        }
+        MLR_LOGI(kTag, "FSR 4 Lite: float16=%u int dot=%u compute derivatives=%u Android buffers=%u", has_float16_ ? 1u : 0u,
+                 has_int_dot_ ? 1u : 0u, has_cs_derivatives_ ? 1u : 0u, has_android_buffers_ ? 1u : 0u);
+    }
+#endif
     // Sparse placement heaps: sparse buffers that alias each other's memory, and placed memory maps.
     MlrMapPlacedFeatures en_mp{kStypeMapPlacedFeatures, nullptr, VK_FALSE, VK_FALSE, VK_FALSE};
     if (sparse_heaps_) {
@@ -3214,7 +3251,7 @@ bool VkContext::create_image(
 }
 
 bool VkContext::create_dmabuf_image(uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage,
-                                    VkAllocatedImage& out_img, DmaBuf& out_buf) {
+                                    VkAllocatedImage& out_img, SharedImage& out_buf) {
     out_img = {};
     out_buf = {};
     if (device_ == VK_NULL_HANDLE || !has_dmabuf_export_) return false;
@@ -3284,6 +3321,138 @@ bool VkContext::create_dmabuf_image(uint32_t width, uint32_t height, VkFormat fo
     out_img.format = format;
     out_img.width = ici.extent.width;
     out_img.height = ici.extent.height;
+    out_img.current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    return true;
+}
+
+bool VkContext::create_linear_shared_image(uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage,
+                                           VkAllocatedImage& out_img, SharedImage& out) {
+    out_img = {};
+    out = {};
+    if (device_ == VK_NULL_HANDLE) return false;
+    width = std::max(1u, width);
+    height = std::max(1u, height);
+    constexpr VkExternalMemoryHandleTypeFlagBits kHandle = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+
+    // Whether such an image can be exported, and whether the driver draws into LINEAR images at all: without that it is
+    // only written by the CPU and read by the GPU.
+    VkImageFormatProperties plain{};
+    if (vkGetPhysicalDeviceImageFormatProperties(physical_device_, format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_LINEAR, usage, 0,
+                                                 &plain) != VK_SUCCESS) {
+        usage &= ~VkImageUsageFlags{VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT};
+    }
+    const auto get_fd = reinterpret_cast<PFN_vkGetMemoryFdKHR>(
+        has_memory_fd_ ? vkGetDeviceProcAddr(device_, "vkGetMemoryFdKHR") : nullptr);
+    const auto image_props = reinterpret_cast<PFN_vkGetPhysicalDeviceImageFormatProperties2>(
+        vkGetInstanceProcAddr(instance_, "vkGetPhysicalDeviceImageFormatProperties2"));
+    bool exportable = false, dedicated_only = false;
+    if (get_fd && image_props && (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
+        VkPhysicalDeviceExternalImageFormatInfo ext{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO};
+        ext.handleType = kHandle;
+        VkPhysicalDeviceImageFormatInfo2 info{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2};
+        info.pNext = &ext;
+        info.format = format;
+        info.type = VK_IMAGE_TYPE_2D;
+        info.tiling = VK_IMAGE_TILING_LINEAR;
+        info.usage = usage;
+        VkExternalImageFormatProperties ext_props{VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES};
+        VkImageFormatProperties2 props{VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2};
+        props.pNext = &ext_props;
+        if (image_props(physical_device_, &info, &props) == VK_SUCCESS) {
+            const VkExternalMemoryFeatureFlags f = ext_props.externalMemoryProperties.externalMemoryFeatures;
+            exportable = (f & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) && (f & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT);
+            dedicated_only = (f & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) != 0;
+        }
+    }
+
+    auto make = [&](bool exported) {
+        VkExternalMemoryImageCreateInfo ext{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
+        ext.handleTypes = kHandle;
+        VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        if (exported) ici.pNext = &ext;
+        ici.imageType = VK_IMAGE_TYPE_2D;
+        ici.format = format;
+        ici.extent = {width, height, 1};
+        ici.mipLevels = 1;
+        ici.arrayLayers = 1;
+        ici.samples = VK_SAMPLE_COUNT_1_BIT;
+        ici.tiling = VK_IMAGE_TILING_LINEAR;
+        ici.usage = usage;
+        ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (const VkResult r = vkCreateImage(device_, &ici, nullptr, &out_img.image); r != VK_SUCCESS) {
+            MLR_LOGE(kTag, "create_linear_shared_image: vkCreateImage %ux%u VkFormat %d failed (VkResult %d)", width, height,
+                     static_cast<int>(format), static_cast<int>(r));
+            out_img.image = VK_NULL_HANDLE;
+            return false;
+        }
+        VkMemoryDedicatedRequirements ded_req{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS};
+        VkMemoryRequirements2 req{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+        req.pNext = &ded_req;
+        if (vkGetImageMemoryRequirements2) {
+            VkImageMemoryRequirementsInfo2 ri{VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2};
+            ri.image = out_img.image;
+            vkGetImageMemoryRequirements2(device_, &ri, &req);
+        } else {
+            vkGetImageMemoryRequirements(device_, out_img.image, &req.memoryRequirements);
+        }
+        const bool dedicated = dedicated_only || ded_req.prefersDedicatedAllocation || ded_req.requiresDedicatedAllocation;
+        VkMemoryDedicatedAllocateInfo ded{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+        ded.image = out_img.image;
+        VkExportMemoryAllocateInfo exp{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};
+        exp.pNext = dedicated ? &ded : nullptr;
+        exp.handleTypes = kHandle;
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.pNext = exported ? static_cast<const void*>(&exp) : exp.pNext;
+        mai.allocationSize = req.memoryRequirements.size;
+        constexpr VkMemoryPropertyFlags kMapped = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        const uint32_t types = req.memoryRequirements.memoryTypeBits;
+        mai.memoryTypeIndex = find_memory_type(types, kMapped | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (mai.memoryTypeIndex == UINT32_MAX) mai.memoryTypeIndex = find_memory_type(types, kMapped);
+        const bool visible = mai.memoryTypeIndex != UINT32_MAX;
+        if (!visible) mai.memoryTypeIndex = find_memory_type(types, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (mai.memoryTypeIndex == UINT32_MAX || alloc_memory(mai, out_img.memory, kAllocImage) != VK_SUCCESS) {
+            out_img.memory = VK_NULL_HANDLE;
+            destroy_image(out_img);
+            return false;
+        }
+        out_img.alloc_bytes = mai.allocationSize;
+        mem_images_.fetch_add(mai.allocationSize, std::memory_order_relaxed);
+        out.memory_size = mai.allocationSize;
+        out.dedicated = dedicated;
+        if (vkBindImageMemory(device_, out_img.image, out_img.memory, 0) != VK_SUCCESS) {
+            destroy_image(out_img);
+            return false;
+        }
+        if (visible && vkMapMemory(device_, out_img.memory, 0, VK_WHOLE_SIZE, 0, &out.mapped) != VK_SUCCESS) out.mapped = nullptr;
+        if (exported) {
+            VkMemoryGetFdInfoKHR gfi{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR};
+            gfi.memory = out_img.memory;
+            gfi.handleType = kHandle;
+            if (get_fd(device_, &gfi, &out.fd) != VK_SUCCESS) out.fd = -1;
+        }
+        if (out.fd < 0 && !out.mapped) {  // freeing the memory unmaps it
+            destroy_image(out_img);
+            return false;
+        }
+        return true;
+    };
+    if (!(exportable && make(true))) {
+        out = {};
+        if (!make(false)) {
+            out = {};
+            MLR_LOGE(kTag, "create_linear_shared_image: no shareable memory for %ux%u", width, height);
+            return false;
+        }
+    }
+    const VkImageSubresource sub{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+    VkSubresourceLayout layout{};
+    vkGetImageSubresourceLayout(device_, out_img.image, &sub, &layout);
+    out.offset = layout.offset;
+    out.pitch = layout.rowPitch;
+    out_img.format = format;
+    out_img.width = width;
+    out_img.height = height;
     out_img.current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     return true;
 }

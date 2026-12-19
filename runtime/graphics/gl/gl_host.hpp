@@ -46,7 +46,8 @@ constexpr EGLint EGL_CONTEXT_MINOR_VERSION = 0x30FB;
 constexpr EGLint EGL_CONTEXT_OPENGL_PROFILE_MASK = 0x30FD;
 constexpr EGLint EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT = 0x0001;
 constexpr EGLint EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT = 0x0002;
-constexpr EGLint EGL_CONTEXT_OPENGL_FORWARD_COMPATIBLE = 0x31B1;
+constexpr EGLint EGL_CONTEXT_FLAGS_KHR = 0x30FC;
+constexpr EGLint EGL_CONTEXT_OPENGL_FORWARD_COMPATIBLE_BIT_KHR = 0x0002;
 constexpr EGLint EGL_GL_COLORSPACE = 0x309D;
 constexpr EGLint EGL_GL_COLORSPACE_SRGB = 0x3089;
 constexpr EGLenum EGL_PLATFORM_SURFACELESS_MESA = 0x31DD;
@@ -85,6 +86,25 @@ constexpr GLenum GL_SHADING_LANGUAGE_VERSION = 0x8B8C;
 constexpr GLenum GL_MAJOR_VERSION = 0x821B;
 constexpr GLenum GL_MINOR_VERSION = 0x821C;
 constexpr GLenum GL_NUM_EXTENSIONS = 0x821D;
+constexpr GLenum GL_RGBA = 0x1908;
+constexpr GLenum GL_COLOR = 0x1800;
+constexpr GLenum GL_SCISSOR_BOX = 0x0C10;
+constexpr GLenum GL_COLOR_WRITEMASK = 0x0C23;
+constexpr GLenum GL_RGBA8 = 0x8058;
+constexpr GLenum GL_UNSIGNED_BYTE = 0x1401;
+constexpr GLenum GL_PIXEL_PACK_BUFFER = 0x88EB;
+constexpr GLenum GL_PIXEL_PACK_BUFFER_BINDING = 0x88ED;
+constexpr GLenum GL_PACK_SWAP_BYTES = 0x0D00;
+constexpr GLenum GL_PACK_LSB_FIRST = 0x0D01;
+constexpr GLenum GL_PACK_ROW_LENGTH = 0x0D02;
+constexpr GLenum GL_PACK_SKIP_ROWS = 0x0D03;
+constexpr GLenum GL_PACK_SKIP_PIXELS = 0x0D04;
+constexpr GLenum GL_PACK_ALIGNMENT = 0x0D05;
+constexpr GLenum GL_PACK_INVERT_MESA = 0x8758;             // GL_MESA_pack_invert
+constexpr GLenum GL_TEXTURE_TILING_EXT = 0x9580;           // GL_EXT_memory_object, down to the last line
+constexpr GLenum GL_DEDICATED_MEMORY_OBJECT_EXT = 0x9581;
+constexpr GLint GL_LINEAR_TILING_EXT = 0x9585;
+constexpr GLenum GL_HANDLE_TYPE_OPAQUE_FD_EXT = 0x9586;
 
 struct Egl {
     EGLDisplay dpy = nullptr;
@@ -129,6 +149,21 @@ struct Egl {
     void (*Flush)() = nullptr;
     const uint8_t* (*GetString)(GLenum) = nullptr;
     const uint8_t* (*GetStringi)(GLenum, GLuint) = nullptr;  // nullptr: a host GL before 3.0
+    // Frames without dma-bufs (gl_frames.hpp): nullptr where the host GL has none.
+    GLenum (*GlGetError)() = nullptr;
+    void (*TexParameteri)(GLenum, GLenum, GLint) = nullptr;
+    void (*CreateMemoryObjectsEXT)(GLsizei, GLuint*) = nullptr;
+    void (*DeleteMemoryObjectsEXT)(GLsizei, const GLuint*) = nullptr;
+    void (*MemoryObjectParameterivEXT)(GLuint, GLenum, const GLint*) = nullptr;
+    void (*ImportMemoryFdEXT)(GLuint, uint64_t, GLenum, GLint) = nullptr;
+    void (*TexStorageMem2DEXT)(GLenum, GLsizei, GLenum, GLsizei, GLsizei, GLuint, uint64_t) = nullptr;
+    void (*GetIntegeri_v)(GLenum, GLuint, GLint*) = nullptr;
+    void (*ColorMaski)(GLuint, GLboolean, GLboolean, GLboolean, GLboolean) = nullptr;
+    void (*ScissorIndexed)(GLuint, GLint, GLint, GLsizei, GLsizei) = nullptr;
+    void (*ClearBufferfv)(GLenum, GLint, const float*) = nullptr;
+    void (*BindBuffer)(GLenum, GLuint) = nullptr;
+    void (*PixelStorei)(GLenum, GLint) = nullptr;
+    void (*ReadPixels)(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void*) = nullptr;
 };
 
 // The host's EGL on its surfaceless platform, loaded and initialized at the first call (any thread); nullptr when it

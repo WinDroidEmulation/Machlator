@@ -199,6 +199,10 @@ void set_hdr_output_setting(bool on);
 // values of -AUTH_PASSWORD hidden.
 void set_store_args(std::vector<std::string> args);
 
+// The player's own arguments (the launcher's "Launch options"): right after the executable, before the launch script's
+// and the store's; also for a program the game starts in its place (exec). Each one is logged.
+void set_player_args(std::vector<std::string> args);
+
 // The launcher's part of "start this app once the game has ended" (spawn_prepare in game_runner.cpp): called with the
 // request file (<log folder>/machlator_relaunch) when the game process ends after the game asked for another app.
 // nullptr = none.
@@ -212,7 +216,7 @@ void set_game_end_hook(void (*hook)());
 void set_launch_script(std::vector<std::string> args, std::vector<std::pair<std::string, std::string>> env,
                        std::string cwd);
 
-// Environment variables the player typed in the game's debug settings (the runtime's MACHLATOR_* switches, the
+// Environment variables the player typed in the game's launch options or debug settings (the runtime's MACHLATOR_* switches, the
 // driver's): set at the start of the next run_game after the launch script's (so they win), before the graphics driver
 // loads, each one logged. TU_DEBUG / TU_AUTOTUNE_ALGO / IR3_SHADER_DEBUG chosen in their own fields still replace these.
 void set_user_env(std::vector<std::pair<std::string, std::string>> env);

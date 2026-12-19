@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -687,15 +688,26 @@ class SpirvBuilder {
 public:
     explicit SpirvBuilder(uint32_t addressing_model = 0 /* Logical */, uint32_t version = 0x00010300u);
 
+    // The memory of the long sections, handed from one module to the next (empty, only their capacity counts): growing
+    // them anew for each is most of the bytes a module asks for. adopt: before the first word is written.
+    struct Buffers {
+        std::vector<uint32_t> functions, types_consts, annotations, result_types;
+        size_t bytes() const {
+            return (functions.capacity() + types_consts.capacity() + annotations.capacity() + result_types.capacity()) * 4;
+        }
+    };
+    void adopt(Buffers&& b);
+    Buffers take_buffers();
+
     uint32_t alloc_id() { return next_id_++; }
     void add_capability(uint32_t cap);
     void add_extension(const char* ext);
     uint32_t import_ext_inst(const char* name);
     void set_memory_model(uint32_t addr_model, uint32_t mem_model);
     void add_entry_point(uint32_t exec_model, uint32_t fn_id, const char* name, const std::vector<uint32_t>& iface);
-    void add_execution_mode(uint32_t fn_id, uint32_t mode, const std::vector<uint32_t>& params = {});
-    void add_decorate(uint32_t target, uint32_t decoration, const std::vector<uint32_t>& params = {});
-    void add_member_decorate(uint32_t struct_type, uint32_t member, uint32_t decoration, const std::vector<uint32_t>& params = {});
+    void add_execution_mode(uint32_t fn_id, uint32_t mode, std::initializer_list<uint32_t> params = {});
+    void add_decorate(uint32_t target, uint32_t decoration, std::initializer_list<uint32_t> params = {});
+    void add_member_decorate(uint32_t struct_type, uint32_t member, uint32_t decoration, std::initializer_list<uint32_t> params = {});
 
     uint32_t type_void();
     uint32_t type_bool();
@@ -740,7 +752,9 @@ public:
     void begin_function(uint32_t ret_type_id, uint32_t fn_id, uint32_t fn_type_id);
     uint32_t add_label();
     void add_label_id(uint32_t id);
-    void emit_op(uint16_t opcode, const std::vector<uint32_t>& operands);
+    // Changes with every block (and function) begun: an id emitted under the same number is in the block being written.
+    uint32_t blocks_begun() const { return blocks_begun_; }
+    void emit_op(uint16_t opcode, std::span<const uint32_t> operands);
     // The braced form, emit_op(op, {a, b, c}), which nearly every call site uses: no temporary vector (one heap
     // allocation per emitted instruction until this overload existed).
     void emit_op(uint16_t opcode, std::initializer_list<uint32_t> operands);
@@ -758,13 +772,15 @@ public:
     std::vector<uint32_t> finalize() const;
 
 private:
-    static void push_word(std::vector<uint32_t>& out, uint16_t opcode, const std::vector<uint32_t>& words);
+    static void push_word(std::vector<uint32_t>& out, uint16_t opcode, std::span<const uint32_t> words);
     static void push_word(std::vector<uint32_t>& out, uint16_t opcode, std::initializer_list<uint32_t> words);
     static void push_words(std::vector<uint32_t>& out, uint16_t opcode, const uint32_t* words, size_t count);
+    static void push_joined(std::vector<uint32_t>& out, uint16_t opcode, std::initializer_list<uint32_t> head, std::span<const uint32_t> tail);
     static void push_str(std::vector<uint32_t>& out, const char* s);
     void note_result_type(uint16_t opcode, const uint32_t* operands, size_t count);
 
     uint32_t next_id_ = 1;
+    uint32_t blocks_begun_ = 0;
     uint32_t version_ = 0x00010300u;
     uint32_t addr_model_ = 0;
     uint32_t mem_model_ = 1;  // GLSL450

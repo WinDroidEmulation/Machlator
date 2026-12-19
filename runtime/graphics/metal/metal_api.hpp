@@ -19,14 +19,16 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
 // (surface, swapchain, acquire, present), null for any other name; and what -[MTLDevice name] says.
 PFN_vkVoidFunction vk_direct_function(std::string_view name);
 // A swapchain the host's GL draws into (graphics/gl): vkCreateSwapchainKHR with this structure in its pNext chain makes
-// its images dma-bufs (VkContext::create_dmabuf_image, VK_FORMAT_R8G8B8A8_UNORM); vk_direct_dmabuf answers an image's
-// (the fd stays the swapchain's). A private structure type, never passed to the driver.
-constexpr VkStructureType kSwapchainDmaBuf = static_cast<VkStructureType>(0x4d4c5201);
-struct SwapchainDmaBuf {
-    VkStructureType sType = kSwapchainDmaBuf;
+// its images shared ones, VK_FORMAT_R8G8B8A8_UNORM: dma-bufs (VkContext::create_dmabuf_image) or, without `dma_buf`,
+// plain linear ones (create_linear_shared_image); vk_direct_shared_image answers an image's (the fd stays the
+// swapchain's). A private structure type, never passed to the driver.
+constexpr VkStructureType kSwapchainForHostGl = static_cast<VkStructureType>(0x4d4c5201);
+struct SwapchainForHostGl {
+    VkStructureType sType = kSwapchainForHostGl;
     const void* pNext = nullptr;
+    bool dma_buf = true;
 };
-bool vk_direct_dmabuf(VkSwapchainKHR sc, uint32_t index, vk::VkContext::DmaBuf& out);
+bool vk_direct_shared_image(VkSwapchainKHR sc, uint32_t index, vk::VkContext::SharedImage& out);
 // Such a game had the driver make `n` pipelines into the runtime's VkPipelineCache, in `ns`: the cache file is written again
 // when enough of them are new.
 void note_direct_pipelines(uint32_t n, int64_t ns);
@@ -437,8 +439,11 @@ std::string game_fg_status_text();
 // What runs the game's MetalFX temporal upscaler (its "MetalFX" resolution scaling): 2 = AMD FSR 3.1
 // (runtime/third_party/fsr3, shaders/fsr3_*.spv.inc), the default and what any other value means; 1 = Snapdragon Game
 // Super Resolution 2 (shaders/sgsr2_*.comp); 3 = FSR 4: FSR 3.1 followed by the port's INT8 network (graphics/nn/nn_vk.hpp;
-// FSR 3.1 alone when it cannot run). Launcher / in-game panel, any thread, before or while the game runs; the next encode
-// switches and starts the new implementation's history afresh.
+// FSR 3.1 alone when it cannot run); 5 = FSR 4 Lite, AMD's FSR 4.1.2 INT8 network (graphics/fsr4lite/fsr4lite_host.hpp);
+// 6 = the same with the network on the phone's NPU, for which the player downloaded Qualcomm's files (on the GPU until the
+// NPU is ready or when it cannot). FSR 3.1 runs while FSR 4 Lite is being built and where it cannot run. Launcher / in-game
+// panel, any thread, before or while the game runs; the next encode switches and starts the new implementation's history
+// afresh.
 void set_mtlfx_upscaler(uint32_t impl);
 struct MtlfxUpscaleState {
     uint32_t chosen = 0;     // set_mtlfx_upscaler
@@ -449,6 +454,18 @@ struct MtlfxUpscaleState {
     uint32_t in_w = 0, in_h = 0, out_w = 0, out_h = 0;  // its frame -> output size
 };
 void get_mtlfx_upscale_state(MtlfxUpscaleState& out);
+// FSR 4 Lite at the last temporal encode.
+constexpr uint32_t kLiteOff = 0;       // not chosen
+constexpr uint32_t kLiteGpu = 1;       // runs on the GPU; text = what the NPU does, if it was asked for
+constexpr uint32_t kLiteNpu = 2;       // its network runs on the NPU
+constexpr uint32_t kLiteBuilding = 3;  // being built, FSR 3.1 meanwhile
+constexpr uint32_t kLiteFailed = 4;    // cannot run, FSR 3.1 instead; text = why
+struct Fsr4LiteState {
+    uint32_t state = kLiteOff;
+    uint32_t gpu_us = 0, npu_us = 0;  // 0 = not measured yet
+    std::string text;
+};
+void get_fsr4_lite_state(Fsr4LiteState& out);
 // Called on the encoding thread at every encode of a MetalFX temporal scaler, before our implementation runs:
 // tex_w / tex_h = its color input texture (the largest frame the scaler takes), content_w / content_h = the frame drawn
 // in it this time (inputContentWidth / Height), out_w / out_h = the output. The runner fills the game's FSR 3 frame

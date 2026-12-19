@@ -20,6 +20,8 @@ struct CompileJobBase {};
 
 // How much a build is needed. The threads take the highest rank first.
 enum class BuildRank : uint8_t {
+    kAside,    // made by the game, but most likely never drawn with: built when a draw asks for it, and the newest few of
+               // them while the threads have nothing else to do (set_ahead_of_need)
     kCreated,  // the game made the state, nothing has drawn with it yet
     kWanted,   // a draw was left out of a picture that is drawn again in the next frame
     kNeeded,   // a render pass cannot be finished without it
@@ -51,6 +53,7 @@ public:
         void (*published)(Build& build, void* owner);  // the slot has its value, the owner is alive; under the pool's lock
         void (*discard)(Result value);                 // the owner went away while it was being built
         void (*start_threads)(CompilePool& pool);      // at the first background build: threads that call work()
+        bool (*spare_time)() = nullptr;                // may a build nobody asked for run now? null = yes; under the pool's lock
     };
     struct Stats {
         std::atomic<uint64_t> submitted{0}, by_pool{0}, by_caller{0}, orphaned{0};
@@ -59,6 +62,10 @@ public:
         std::atomic<uint32_t> queued{0}, wanted{0}, running{0};  // now; wanted = those with a rank above kCreated
         std::atomic<uint32_t> waiting{0};                        // threads inside wait() now
         std::atomic<uint32_t> max_queued{0};
+        // Those set aside (kAside), in none of the numbers above until a draw asks for them: how many ever, how many of them
+        // were asked for, built in spare time, went away unbuilt; and how many there are now.
+        std::atomic<uint64_t> aside{0}, aside_wanted{0}, aside_built{0}, aside_gone{0};
+        std::atomic<uint32_t> aside_now{0};
     };
     Stats stats;
 
@@ -74,9 +81,15 @@ public:
         work_cv_.notify_all();
     }
     void hurry(bool on) {
-        if (hurry_.load(std::memory_order_relaxed) == on || hurry_.exchange(on, std::memory_order_relaxed) == on || !on) return;
+        if (hurry_.load(std::memory_order_relaxed) == on || hurry_.exchange(on, std::memory_order_relaxed) == on) return;
         std::lock_guard lock(mtx_);
-        work_cv_.notify_all();
+        if (on || !queue(BuildRank::kAside).empty()) work_cv_.notify_all();
+    }
+    // How many builds set aside are done in spare time at most, after the last one was set aside: the newest ones. A few
+    // are what a game makes for the place it is in; thousands are a list of all it might ever draw.
+    void set_ahead_of_need(uint32_t most) {
+        std::lock_guard lock(mtx_);
+        spare_most_ = most;
     }
 
     // Builds queued or begun.
@@ -87,7 +100,8 @@ public:
 
     // Gives `slot` a build. background = the threads do it; otherwise the caller goes on to wait(), which does it there.
     // `owner` is only handed to published(). False = no thread will do it (not background, or after stop()).
-    bool submit(Slot& slot, Build&& build, void* owner, bool background) {
+    // `rank`: kCreated, or kAside.
+    bool submit(Slot& slot, Build&& build, void* owner, bool background, BuildRank rank = BuildRank::kCreated) {
         Job* job = new Job(std::move(build));
         job->slot = &slot;
         job->owner = owner;
@@ -95,13 +109,17 @@ public:
         {
             std::lock_guard lock(mtx_);
             background = background && !stopped_;
-            slot.rank.store(BuildRank::kCreated, std::memory_order_relaxed);
+            slot.rank.store(rank, std::memory_order_relaxed);
             slot.job.store(job, std::memory_order_release);
-            queue(BuildRank::kCreated).push_back(job);
+            queue(rank).push_back(job);
+            if (rank == BuildRank::kAside) {
+                spare_left_ = std::min(spare_left_ + 1, spare_most_);
+                stats.aside.fetch_add(1, std::memory_order_relaxed);
+            }
             note_sizes();
             if (background && !started_) started_ = start = true;
         }
-        stats.submitted.fetch_add(1, std::memory_order_relaxed);
+        if (rank != BuildRank::kAside) stats.submitted.fetch_add(1, std::memory_order_relaxed);
         if (start) hooks_.start_threads(*this);
         if (background) work_cv_.notify_all();  // a thread that may not work now must not be the only one told
         return background;
@@ -120,7 +138,9 @@ public:
             std::erase(queue(was), job);
             queue(rank).push_back(job);
             note_sizes();
-            if (rank == BuildRank::kNeeded || ahead_ < usual_) work_cv_.notify_all();  // more threads may work now
+            if (was == BuildRank::kAside) from_aside();
+            // More threads may work now, and none was told of one set aside.
+            if (rank == BuildRank::kNeeded || ahead_ < usual_ || was == BuildRank::kAside) work_cv_.notify_all();
         }
         slot.rank.store(rank, std::memory_order_relaxed);
         return true;
@@ -197,6 +217,9 @@ public:
             if (job->running) {
                 job->slot = nullptr;
             } else {
+                if (slot.rank.load(std::memory_order_relaxed) == BuildRank::kAside) {
+                    stats.aside_gone.fetch_add(1, std::memory_order_relaxed);
+                }
                 take_out(job);
                 dropped = job;
             }
@@ -210,12 +233,18 @@ public:
             Job* job = nullptr;
             {
                 std::unique_lock lock(mtx_);
-                work_cv_.wait(lock, [this, index] { return stopped_ || (any_job() && index < limit()); });
+                work_cv_.wait(lock, [this, index] { return stopped_ || (any_job() && index < limit()) || spare_job(index); });
                 if (stopped_) return;
-                job = next_job();
+                if (any_job()) {
+                    job = next_job();
+                } else {
+                    job = queue(BuildRank::kAside).back();
+                    job->spare = true;
+                    --spare_left_;
+                }
                 begin(job);
             }
-            stats.by_pool.fetch_add(1, std::memory_order_relaxed);
+            if (!job->spare) stats.by_pool.fetch_add(1, std::memory_order_relaxed);
             run(job);
         }
     }
@@ -249,14 +278,21 @@ private:
         Slot* slot = nullptr;  // null = its owner went away
         void* owner = nullptr;
         bool running = false;
+        bool spare = false;  // begun in spare time: nobody has asked for it
     };
 
     // All of these under mtx_.
     Job* job_of(const Slot& slot) const { return static_cast<Job*>(slot.job.load(std::memory_order_acquire)); }
     std::deque<Job*>& queue(BuildRank rank) { return queues_[static_cast<size_t>(rank)]; }
-    bool any_job() const {
-        return std::any_of(std::begin(queues_), std::end(queues_), [](const auto& q) { return !q.empty(); });
+    bool any_job() const {  // but for those set aside
+        return std::any_of(std::begin(queues_) + 1, std::end(queues_), [](const auto& q) { return !q.empty(); });
     }
+    // May thread `index` build one of those set aside? One at a time, and only while there is nothing else.
+    bool spare_job(uint32_t index) {
+        return index == 0 && spare_left_ != 0 && !queue(BuildRank::kAside).empty() && !any_job() && running_ == 0 && !waiting_ &&
+               !hurry_.load(std::memory_order_relaxed) && (!hooks_.spare_time || hooks_.spare_time());
+    }
+    void from_aside() { stats.aside_wanted.fetch_add(1, std::memory_order_relaxed), stats.submitted.fetch_add(1, std::memory_order_relaxed); }
     Job* next_job() {
         if (auto& needed = queue(BuildRank::kNeeded); !needed.empty()) return needed.front();
         if (auto& wanted = queue(BuildRank::kWanted); !wanted.empty()) {
@@ -282,7 +318,8 @@ private:
     }
     void note_sizes() {
         size_t n = 0;
-        for (const auto& q : queues_) n += q.size();
+        for (size_t r = 1; r < kRanks; ++r) n += queues_[r].size();
+        stats.aside_now.store(static_cast<uint32_t>(queue(BuildRank::kAside).size()), std::memory_order_relaxed);
         stats.queued.store(static_cast<uint32_t>(n), std::memory_order_relaxed);
         stats.wanted.store(static_cast<uint32_t>(n - queue(BuildRank::kCreated).size()), std::memory_order_relaxed);
         if (n > stats.max_queued.load(std::memory_order_relaxed)) {
@@ -297,9 +334,12 @@ private:
         if constexpr (requires(Build& b) { b.begun(BuildRank::kCreated); }) {
             job->build.begun(job->slot->rank.load(std::memory_order_relaxed));
         }
+        if (!job->spare && job->slot->rank.load(std::memory_order_relaxed) == BuildRank::kAside) from_aside();
         take_out(job);
         job->running = true;
-        stats.running.store(++running_, std::memory_order_relaxed);
+        ++running_;
+        if (job->spare) ++spare_running_;
+        stats.running.store(running_ - spare_running_, std::memory_order_relaxed);
     }
 
     void run_here(Job* job, std::unique_lock<std::mutex>& lock) {
@@ -312,9 +352,17 @@ private:
     void run(Job* job) {
         Result value = hooks_.compile(job->build);
         bool orphaned = false;
+        const bool spare = job->spare;
         {
             std::lock_guard lock(mtx_);
-            stats.running.store(--running_, std::memory_order_relaxed);
+            --running_;
+            if (spare) {
+                --spare_running_;
+                stats.aside_built.fetch_add(1, std::memory_order_relaxed);
+            }
+            stats.running.store(running_ - spare_running_, std::memory_order_relaxed);
+            // The thread that does those set aside may be asleep, and nobody else says that there is time for them now.
+            if (!spare && running_ == 0 && !any_job() && !queue(BuildRank::kAside).empty()) work_cv_.notify_all();
             orphaned = job->slot == nullptr;
             if (!orphaned) {
                 job->slot->value = value;
@@ -334,8 +382,10 @@ private:
     std::mutex mtx_;
     std::condition_variable work_cv_, done_cv_;
     static constexpr size_t kRanks = static_cast<size_t>(BuildRank::kCount);
+    static_assert(static_cast<size_t>(BuildRank::kAside) == 0);  // any_job, note_sizes
     std::deque<Job*> queues_[kRanks];  // not begun, by rank
-    uint32_t running_ = 0;
+    uint32_t running_ = 0, spare_running_ = 0;  // begun; of them in spare time
+    uint32_t spare_left_ = 0, spare_most_ = 0;  // builds of those set aside that may still be done in spare time
     uint32_t waiting_ = 0;  // threads inside wait()
     uint32_t usual_ = UINT32_MAX, most_ = UINT32_MAX, ahead_ = UINT32_MAX;
     std::atomic<bool> hurry_{false};
@@ -378,6 +428,24 @@ struct PsoCreateWait {
     }
 };
 
+// Is a pipeline the game makes likely never to be drawn with? An engine that precaches pipelines makes every one its
+// materials might need (RoboCop, Unreal Engine 5: 12 850 behind its loading screen, 226 of them drawn with in that run), and
+// building them all is most of that loading screen and hundreds of MiB. What the game did draw with in its earlier runs is
+// recorded. So a state that is not among those is set aside (BuildRank::kAside), once the record says enough and this run
+// has shown that the game makes many more than it draws.
+struct AsideRule {
+    static constexpr size_t kRecorded = 100;  // states drawn with in earlier runs: fewer tell little about a new one
+    static constexpr int64_t kUndrawn = 256;  // unknown ones made in this run and not drawn with
+    static constexpr uint64_t kGone = 64;     // set aside and released unbuilt
+
+    // `recorded`: graphics states of earlier runs. `unknown`, `unknown_drawn`: of this run, those not among them, and how
+    // many of these have been drawn with. `gone`: a game that releases what it makes ahead only wants the driver's cache
+    // filled, and makes the pipeline again at its first draw: then it must be there.
+    static bool set_aside(size_t recorded, int64_t unknown, int64_t unknown_drawn, uint64_t gone) {
+        return recorded >= kRecorded && gone < kGone && unknown - unknown_drawn >= kUndrawn && unknown_drawn * 4 < unknown;
+    }
+};
+
 // How much a pipeline is drawn with now, of those that wait for their full compile. Told by a counter that only grows:
 // what was added since the last look counts whole, what came before half as much with every look. So the pipelines of the
 // place the player is in go ahead of those of the place before, however long they were drawn with there.
@@ -387,6 +455,9 @@ struct UseHeat {
         heat = heat / 2 + (uses > seen ? uses - seen : 0);
         seen = uses;
     }
+    // Drawn with in every frame? With four looks a second, one draw a frame at 20 fps comes to 10.
+    static constexpr uint64_t kEveryFrame = 8;
+    bool every_frame() const { return heat >= kEveryFrame; }
 };
 
 // Does a pass of this size draw the player's view? Its sides are in the proportion of the picture the game presents, at

@@ -394,6 +394,15 @@ object MachlatorJni {
     @JvmStatic
     external fun nativeSetFsr4(packagePath: String, benchmark: Boolean)
 
+    // The folder with the files FSR 4 Lite needs for the NPU (NpuPacks) and the Hexagon version they are for, "" = none. Before the game starts.
+    @JvmStatic
+    external fun nativeSetNpuFiles(dir: String, arch: String)
+
+    // FSR 4 Lite: out (3): [0] MtlfxUpscaler.LITE_*, [1] / [2] its GPU / NPU time in µs (0 = not measured yet). Returns why it
+    // cannot run, or what the NPU does.
+    @JvmStatic
+    external fun nativeGetFsr4Lite(out: IntArray): String
+
     // Why FSR 4 last fell back to FSR 3.1 ("" while it runs or was not asked for).
     @JvmStatic
     external fun nativeGetFsr4Reason(): String
@@ -481,6 +490,10 @@ object MachlatorJni {
 
     // Arguments the game's store gives a game it starts (Epic's sign-in code ...), for the next nativeRunGame only.
     external fun nativeSetStoreArgs(args: Array<String>)
+
+    /** The player's own arguments from the game's launch options (game::set_player_args), for the next nativeRunGame. */
+    @JvmStatic
+    external fun nativeSetPlayerArgs(args: Array<String>)
 
     /** The bundle's launch script as [LaunchScript] read it: arguments, "KEY=VALUE" variables, working folder ("" = none). */
     @JvmStatic

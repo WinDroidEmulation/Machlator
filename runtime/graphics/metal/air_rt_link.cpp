@@ -316,7 +316,7 @@ struct RtCtx {
         m.values.push_back(std::move(v));
         return static_cast<uint32_t>(m.values.size() - 1);
     }
-    AirInst call(uint32_t fn, std::vector<uint32_t> args, uint32_t ret) {
+    AirInst call(uint32_t fn, SmallVec<uint32_t, 4> args, uint32_t ret) {
         AirInst in;
         in.rec_code = 34;
         in.callee_val_idx = fn;
@@ -325,7 +325,7 @@ struct RtCtx {
         in.val_idx = ret == t_void ? ~0u : new_value(ret);
         return in;
     }
-    AirInst call(const char* name, std::vector<uint32_t> args, uint32_t ret) {
+    AirInst call(const char* name, SmallVec<uint32_t, 4> args, uint32_t ret) {
         std::vector<uint32_t> pt;
         for (uint32_t a : args) pt.push_back(m.values[a].type_id);
         return call(pseudo(name, ret, pt), std::move(args), ret);
@@ -380,7 +380,7 @@ struct RtCtx {
     // function of another payload has the very same signature (ptr, i32): what tells them apart is the struct the
     // function's GEPs name against the struct the kernel allocated. Both are { header, payload }; they agree when
     // the payload structs are the same type, or the function's is empty (an intersection wrapper: header only).
-    bool payload_fits(const RtCallable& c, const std::vector<uint32_t>& args) const {
+    bool payload_fits(const RtCallable& c, const SmallVec<uint32_t, 4>& args) const {
         for (size_t p = 0; p < args.size() && p < c.param_views.size(); ++p) {
             uint32_t v = args[p];
             for (int hops = 0; hops < 8; ++hops) {

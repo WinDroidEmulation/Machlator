@@ -22,6 +22,7 @@ import host_load  # noqa: E402
 WORK = ROOT / "work" / "test_store_logic"
 KT = ROOT / "android-app" / "src" / "main" / "kotlin" / "com" / "K1rAQu" / "Machlator"
 SOURCES = [KT / "DownloadControl.kt", KT / "SteamRegions.kt", KT / "SteamRuntimePackage.kt", KT / "TlsNames.kt", KT / "StoreListing.kt",
+           KT / "MacBundle.kt", KT / "Plist.kt", KT / "LaunchScript.kt",
            Path(__file__).resolve().parent / "StoreLogicTest.kt"]
 
 

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22.1)
-project(machlator LANGUAGES CXX)
+project(machlator LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -21,6 +21,7 @@ add_compile_options(-march=armv8.2-a+lse+rcpc)
 add_library(machlator SHARED
     src/main/cpp/jni_bridge.cpp
     "${RUNTIME_DIR}/core/logger.cpp"
+    "${RUNTIME_DIR}/core/heap_guard.cpp"
     "${RUNTIME_DIR}/core/device_info.cpp"
     "${RUNTIME_DIR}/core/trampoline_pool.cpp"
     "${RUNTIME_DIR}/loader/macho_parser.cpp"
@@ -74,6 +75,7 @@ add_library(machlator SHARED
     "${RUNTIME_DIR}/graphics/vulkan/mali_counters.cpp"
     "${RUNTIME_DIR}/graphics/vulkan/perf_hint.cpp"
     "${RUNTIME_DIR}/graphics/framegen/lsfg_host.cpp"
+    "${RUNTIME_DIR}/graphics/fsr4lite/fsr4lite_host.cpp"
     "${RUNTIME_DIR}/graphics/nn/nn_vk.cpp"
     "${RUNTIME_DIR}/graphics/mvk/mvk_direct.cpp"
     "${RUNTIME_DIR}/graphics/mvk/set_fold.cpp"
@@ -124,6 +126,8 @@ target_sources(machlator PRIVATE
     "${RUNTIME_DIR}/engines/unity/rewired_pad.cpp"
     "${RUNTIME_DIR}/engines/unity/il2cpp_exceptions.cpp"
     "${RUNTIME_DIR}/engines/ubisoft/onlinecore_storekit.cpp"
+    "${RUNTIME_DIR}/engines/java/java_vm.cpp"
+    "${RUNTIME_DIR}/engines/eon/eon_port.cpp"
     "${RUNTIME_DIR}/profiles/cp2077/cp2077_profile.cpp"
     "${RUNTIME_DIR}/profiles/cp2077/gog_services.cpp"
     "${RUNTIME_DIR}/profiles/cp2077/cp2077_build.cpp"
@@ -147,6 +151,8 @@ target_compile_options(machlator PRIVATE -fno-semantic-interposition)
 target_compile_options(machlator PRIVATE -Wthread-safety -D_LIBCPP_ENABLE_THREAD_SAFETY_ANNOTATIONS)
 # No vulkan: entry points are loaded at run time (runtime/graphics/vulkan/vk_dispatch.hpp).
 target_link_libraries(machlator PRIVATE android dl aaudio mediandk log)
+# The runtime's own malloc calls pass the heap check first (runtime/core/heap_guard.cpp); as in tools/build_apk.py.
+target_link_options(machlator PRIVATE -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free -Wl,--wrap=posix_memalign -Wl,--wrap=malloc_usable_size -Wl,--wrap=getline)
 
 # Custom Vulkan driver hook (see docs/custom_drivers.md): -z global, no libc++.
 add_library(mlr_vkhook SHARED "${RUNTIME_DIR}/graphics/vulkan/vk_driver_hook.cpp")
@@ -206,6 +212,19 @@ target_include_directories(mlr_lsfg PRIVATE
 target_compile_options(mlr_lsfg PRIVATE -fexceptions -frtti -fvisibility=hidden -w -DNDEBUG -DVK_NO_PROTOTYPES=1
     -DVK_USE_PLATFORM_ANDROID_KHR -include "${RUNTIME_DIR}/third_party/lsfg/lsfg_log_redirect.h")
 target_link_libraries(mlr_lsfg PRIVATE log)
+
+# FSR 4 Lite, a library of its own as well (runtime/third_party/README.md): WinNative's engine (GPL-3.0) around AMD's FSR
+# 4.1.2 INT8 shaders (MIT). graphics/fsr4lite/fsr4lite_host.cpp opens it with dlopen when the player chose it. Qualcomm's
+# NPU libraries are not part of it: it opens those the player downloaded, or the phone's own.
+add_library(mlr_fsr4lite SHARED
+    "${RUNTIME_DIR}/third_party/fsr4lite/fsr412_lite.c"
+    "${RUNTIME_DIR}/third_party/fsr4lite/fsr4_qnn.c"
+    "${RUNTIME_DIR}/third_party/fsr4lite/fsr4lite_bridge.c"
+)
+set_target_properties(mlr_fsr4lite PROPERTIES C_STANDARD 11 C_EXTENSIONS ON)
+target_include_directories(mlr_fsr4lite PRIVATE "${RUNTIME_DIR}/third_party/fsr4lite")
+target_compile_options(mlr_fsr4lite PRIVATE -fvisibility=hidden -w -DNDEBUG)
+target_link_libraries(mlr_fsr4lite PRIVATE android dl log m)
 
 # The Steam host (SteamHostService.kt, process ":steam"): signs Valve's Android Steam client - downloaded by the player
 # from Valve's server, never in the APK - in with the launcher's session. Android side only: no runtime code, no game.

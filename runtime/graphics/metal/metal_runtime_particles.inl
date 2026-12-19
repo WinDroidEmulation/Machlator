@@ -8,15 +8,18 @@
 // is being built.
 
 VkPipeline create_compute_pipeline(MlrMTLFunction* fn, uint32_t x, uint32_t y, uint32_t z,
-                                   const uint32_t* stage_in = nullptr, VkPipelineCache into = VK_NULL_HANDLE);
+                                   const uint32_t* stage_in = nullptr, VkPipelineCache into = VK_NULL_HANDLE,
+                                   bool* not_cached = nullptr);
 
 namespace particles {
 
 constexpr size_t kMaxKernels = 3000;                    // of one start; a game can have twice as many (Lies of P: 6300)
 constexpr int64_t kMaxWaitNs = 300'000'000'000;         // a start with a game waits for them no longer than that
 constexpr size_t kMaxInGame = 500;                      // of those, once the game runs: they wait in memory, 20 KiB each
+constexpr size_t kMaxInGameBytes = 12u << 20;           // or 50 KiB, of Apple's shader converter
 constexpr uint64_t kMaxPackBytes = 400ull << 20;        // about 100 KiB each
 constexpr uint64_t kMinFreeBytes = 2ull << 30;          // the disk has to have that much left
+constexpr int64_t kEndlessNs = 10'000'000'000;          // of processor time for one kernel: the longest known takes 1 - 2 s
 constexpr size_t kMinCacheData = 256;                   // less is a cache without a pipeline in it (its header is 32)
 
 PipelinePack g_pack;
@@ -35,7 +38,7 @@ uint64_t key_of(const MetallibFunction& f) {
 // What the game's function `fn` is, told from `f` while its bytes are there.
 void recognise(MlrMTLFunction* fn, const MetallibFunction& f) {
     if (f.stage != ShaderStage::Compute) return;
-    fn->kind = kernel_kind(f.bitcode.data(), f.bitcode.size());
+    fn->kind = kernel_kind(f.name, f.bitcode.data(), f.bitcode.size());
     if (fn->kind != KernelKind::None) fn->pack_key = key_of(f);
 }
 
@@ -130,6 +133,128 @@ struct Work {
 std::mutex g_work_mtx;
 std::shared_ptr<Work> g_work;  // guarded by g_work_mtx
 
+// --- A build that does not end ---
+// The last resort. A thread inside the driver's compiler cannot be stopped, so all that can be done about a kernel whose
+// build goes on and on is to know it by the next start: it is noted in the file, its AIR goes to the folder of the shader
+// dumps, and from then on its dispatches are left out (compute_variant). The ones this was made for, 20 of RoboCop's 643
+// simulations in 0.5.1, are small since the translator no longer decodes every format at each of their 650 buffer reads
+// (is_rw_texbuf_read): Turnip's register spilling keeps 8 bytes per block and value, 2.8 GB for each of them.
+struct Watched {
+    uint64_t key;
+    MlrMTLFunction* fn;
+    const MetallibFunction* air;  // null: the PSO library has it
+    const char* where;
+    clockid_t clock;  // of the thread that builds it
+    int64_t cpu0;
+    bool told;
+};
+struct WatchList {
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::vector<Watched*> list;
+    bool running = false;
+};
+WatchList& watch_list() {
+    static WatchList* l = new WatchList;  // never destroyed: its thread outlives exit()
+    return *l;
+}
+int64_t clock_ns(clockid_t c) {
+    struct timespec t{};
+    return clock_gettime(c, &t) == 0 ? t.tv_sec * 1'000'000'000LL + t.tv_nsec : 0;
+}
+
+void tell_endless(const Watched& w) {
+    g_pack.set_endless(w.key, true);
+    MetallibFunction loaded;
+    const MetallibFunction* air = w.air;
+    if (!air && w.fn->lib_key && psolib_load_fn(g_debug_opts.pso_library_dir, w.fn->lib_key, loaded)) air = &loaded;
+    std::string file;
+    bool dir = false;
+    {
+        std::lock_guard lock(g_dump_mtx);
+        dir = ensure_dump_dir_locked();
+    }
+    if (air && !air->bitcode.empty() && dir) {
+        char key[24];
+        std::snprintf(key, sizeof(key), "%016llx", static_cast<unsigned long long>(w.key));
+        const std::string path = g_debug_opts.dump_dir + "/endless_cs_" + key + ".air.bc";
+        if (FILE* f = std::fopen(path.c_str(), "wb")) {
+            const bool all = std::fwrite(air->bitcode.data(), 1, air->bitcode.size(), f) == air->bitcode.size();
+            if (std::fclose(f) == 0 && all) file = path;
+        }
+    }
+    unsigned long long total = 0, resident = 0;
+    if (FILE* f = std::fopen("/proc/self/statm", "r")) {
+        if (std::fscanf(f, "%llu %llu", &total, &resident) != 2) resident = 0;
+        std::fclose(f);
+    }
+    MLR_LOGE(kTag, "Particle kernels: %s (%zu words, %016llx) has been in %s for %.0f s of processor time and does not end; the "
+             "process has %llu MiB of memory. Its effect is left out from the next start on%s%s",
+             fn_name_or(w.fn, "cs"), fn_words(w.fn), static_cast<unsigned long long>(w.key), w.where,
+             static_cast<double>(clock_ns(w.clock) - w.cpu0) * 1e-9,
+             resident * static_cast<unsigned long long>(::sysconf(_SC_PAGESIZE)) >> 20, file.empty() ? "" : ". Its AIR: ", file.c_str());
+    std::shared_ptr<Work> work;
+    {
+        std::lock_guard lock(g_work_mtx);
+        work = g_work;
+    }
+    if (work) {  // no more of them in this run: the next one may be another of that sort
+        std::lock_guard lock(work->mtx);
+        work->stop = true;
+        work->in_game = true;
+        work->cv.notify_all();
+    }
+}
+
+void watch() {
+    pthread_setname_np(pthread_self(), "mlr-ptcl-watch");
+    WatchList& l = watch_list();
+    std::unique_lock lock(l.mtx);
+    for (;;) {
+        l.cv.wait(lock, [&l] { return !l.list.empty(); });
+        l.cv.wait_for(lock, std::chrono::seconds(1), [] { return false; });
+        for (Watched* w : l.list) {
+            if (w->told || clock_ns(w->clock) - w->cpu0 < kEndlessNs) continue;
+            w->told = true;
+            tell_endless(*w);
+        }
+    }
+}
+
+// Around the translation or the compile of a kernel, on the thread that does it. `key` 0: not watched.
+class Watch {
+public:
+    Watch(uint64_t key, MlrMTLFunction* fn, const char* where, const MetallibFunction* air = nullptr)
+        : w_{key, fn, air, where, CLOCK_THREAD_CPUTIME_ID, 0, false} {
+        if (!key || pthread_getcpuclockid(pthread_self(), &w_.clock) != 0) return;
+        w_.cpu0 = clock_ns(w_.clock);
+        WatchList& l = watch_list();
+        std::lock_guard lock(l.mtx);
+        l.list.push_back(&w_);
+        on_ = true;
+        if (!std::exchange(l.running, true)) std::thread(watch).detach();
+        l.cv.notify_one();
+    }
+    ~Watch() {
+        if (!on_) return;
+        {
+            WatchList& l = watch_list();
+            std::lock_guard lock(l.mtx);  // not while it is being told about
+            std::erase(l.list, &w_);
+        }
+        if (!w_.told) return;
+        g_pack.set_endless(w_.key, false);
+        MLR_LOGW(kTag, "Particle kernels: %s did come out of %s, after %.0f s of processor time", fn_name_or(w_.fn, "cs"), w_.where,
+                 static_cast<double>(clock_ns(w_.clock) - w_.cpu0) * 1e-9);
+    }
+    Watch(const Watch&) = delete;
+    Watch& operator=(const Watch&) = delete;
+
+private:
+    Watched w_;
+    bool on_ = false;
+};
+
 struct MappedFile {
     const uint8_t* data = nullptr;
     size_t size = 0;
@@ -157,7 +282,7 @@ uint64_t file_id(const std::string& path) {
     struct stat st{};
     if (::stat(path.c_str(), &st) != 0) return 0;
     // The number: which kinds of kernels are looked for. With another one a file that was done is read again.
-    const std::string id = "3 " + path.substr(path.find_last_of('/') + 1) + " " + std::to_string(st.st_size) + " " + std::to_string(st.st_mtime);
+    const std::string id = "4 " + path.substr(path.find_last_of('/') + 1) + " " + std::to_string(st.st_size) + " " + std::to_string(st.st_mtime);
     return PipelinePack::hash(id.data(), id.size());
 }
 
@@ -184,7 +309,7 @@ Known known_kernels() {
         }
         MetallibFunction fn;
         if (h.stage != static_cast<uint32_t>(ShaderStage::Compute) || !psolib_load_fn(dir, key, fn)) continue;
-        if (kernel_kind(fn.bitcode.data(), fn.bitcode.size()) == KernelKind::None) continue;
+        if (kernel_kind(fn.name, fn.bitcode.data(), fn.bitcode.size()) == KernelKind::None) continue;
         const uint64_t file_key = key_of(fn);
         out.made.insert(file_key);
         if (const auto s = sizes.find(key); s != sizes.end()) out.sizes[file_key] = s->second;
@@ -276,7 +401,7 @@ std::shared_ptr<Work> find_kernels(const std::vector<std::string>& files) {
         if (!known) known = known_kernels();
         for (MetallibFunction& f : lib.functions) {
             if (f.stage != ShaderStage::Compute) continue;
-            const KernelKind kind = kernel_kind(f.bitcode.data(), f.bitcode.size());
+            const KernelKind kind = kernel_kind(f.name, f.bitcode.data(), f.bitcode.size());
             if (kind == KernelKind::None) continue;
             const uint64_t key = psolib_fn_key_of(f);
             if (!listed.insert(key).second) continue;
@@ -348,9 +473,11 @@ bool build(Work& w, Kernel&& k) {
     // key_of().
     const bool from_library = fn->meta.bitcode.empty();
     bool ok = !from_library || (psolib_load_fn(g_debug_opts.pso_library_dir, k.key, fn->meta) &&
-                                kernel_kind(fn->meta.bitcode.data(), fn->meta.bitcode.size()) == k.kind && key_of(fn->meta) == k.key);
+                                kernel_kind(fn->meta.name, fn->meta.bitcode.data(), fn->meta.bitcode.size()) == k.kind &&
+                                key_of(fn->meta) == k.key);
     if (!ok) err = "not the kernel its name says";
     try {
+        const Watch watch(k.key, fn.get(), "the translation", &fn->meta);
         ok = ok && translate_air_to_spirv(fn->meta, fn->spirv, err, &info) && !info.fallback;
     } catch (const std::exception& ex) {
         ok = false;
@@ -368,6 +495,7 @@ bool build(Work& w, Kernel&& k) {
     uint32_t threads = kernel_kind_threads(k.kind);
     if (!threads) threads = threadgroup_array_length(fn->spirv);
     if (!threads) threads = w.assumed;
+    if (!threads && fn->meta.name.rfind("Simulate", 0) == 0) threads = kSimulationThreads;
     if (!threads) {
         w.no_size.fetch_add(1);
         return true;
@@ -542,8 +670,12 @@ void prepare(const std::vector<std::string>& files, bool game_follows) {
         }
     }
     if (work->threads != 0) {
-        if (work->kernels.size() - work->next > kMaxInGame) {
-            work->kernels.resize(work->next + kMaxInGame);
+        size_t last = work->next, held = 0;
+        while (last < work->kernels.size() && last - work->next < kMaxInGame && held < kMaxInGameBytes) {
+            held += work->kernels[last++].meta.bitcode.size();
+        }
+        if (last < work->kernels.size()) {
+            work->kernels.resize(last);
             work->all_listed = false;
         }
         MLR_LOGI(kTag, "Particle kernels: the game starts with %u of %u built; one thread goes on with the rest", work->done, total);

@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import host_load  # noqa: E402
 import steam_libs  # noqa: E402
 import toolchain  # noqa: E402
+import zink_libs  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 APP_DIR = ROOT / "android-app"
@@ -53,7 +54,7 @@ TARGET = "--target=aarch64-linux-android34"
 ARCH_FLAGS = ["-march=armv8.2-a+lse+rcpc"]
 CMAKE_LISTS = APP_DIR / "CMakeLists.txt"
 RES_DIR = APP_DIR / "src" / "main" / "res"
-# Licence texts shipped inside the APK (assets/licenses/): the APK carries GPL-3.0 code (libmlr_lsfg.so) and
+# Licence texts shipped inside the APK (assets/licenses/): the APK carries GPL-3.0 code (libmlr_lsfg.so, libmlr_fsr4lite.so) and
 # MIT / BSD / zlib / Apache-2.0 code whose notices must travel with the binary. (source in the repo, name in the APK)
 LICENSE_FILES = [
     (ROOT / "LICENSE", "LICENSE.txt"),
@@ -61,7 +62,12 @@ LICENSE_FILES = [
     (ROOT / "runtime" / "third_party" / "lsfg" / "LICENSE", "GPL-3.0.txt"),
     (ROOT / "runtime" / "third_party" / "dxbc" / "LICENSE.md", "DXVK-zlib.txt"),
     (ROOT / "runtime" / "third_party" / "fsr3" / "LICENSE.txt", "AMD-FidelityFX-MIT.txt"),
+    (ROOT / "runtime" / "third_party" / "fsr4lite" / "AMD-FidelityFX-SDK-MIT.txt", "AMD-FidelityFX-SDK-MIT.txt"),
 ]
+
+# The calls of libmachlator.so that pass the heap check first (runtime/core/heap_guard.cpp, off unless the launcher's
+# switch MACHLATOR_HEAP_GUARD=1 turns it on); the same list as in android-app/CMakeLists.txt.
+HEAP_GUARD_WRAP = ("malloc", "calloc", "realloc", "free", "posix_memalign", "malloc_usable_size", "getline")
 
 # Set by configure_toolchain() from tools/toolchain.py (found on this machine or downloaded into .deps/).
 TC: toolchain.Toolchain
@@ -286,6 +292,20 @@ def build_lsfg(out: Path, version_name: str) -> None:
     link_and_strip(objs, ["-static-libstdc++", "-llog", "-Wl,--no-undefined"], "libmlr_lsfg.so", version_name, out)
 
 
+def build_fsr4lite(out: Path, version_name: str) -> None:
+    """Compiles and links libmlr_fsr4lite.so from the add_library(mlr_fsr4lite ...) list of android-app/CMakeLists.txt."""
+    folder = ROOT / "runtime" / "third_party" / "fsr4lite"
+    # The data files are in the objects through .incbin, which the compiler's dependency list does not name: their hash
+    # in the command line does.
+    data = hashlib.sha256(b"".join(p.read_bytes() for p in sorted((folder / "data").iterdir()))).hexdigest()[:16]
+    objs = compile_units(cmake_sources("mlr_fsr4lite"), [
+        "-x", "c", "-std=gnu11", "-O2", *ARCH_FLAGS, "-fPIC", "-fvisibility=hidden", "-w", "-DNDEBUG",
+        "-gline-tables-only", "-fno-omit-frame-pointer", f"-DMLR_FSR4LITE_DATA=0x{data}ULL", f"-I{folder}",
+    ], {}, "mlr_fsr4lite")
+    link_and_strip(objs, ["-nostdlib++", "-landroid", "-ldl", "-llog", "-lm", "-Wl,--no-undefined"], "libmlr_fsr4lite.so",
+                   version_name, out)
+
+
 def manifest_package() -> str:
     m = re.search(r'<manifest[^>]*\spackage="([^"]+)"', MANIFEST.read_text(encoding="utf-8"), re.S)
     if not m:
@@ -420,6 +440,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Build the Machlator APK")
     parser.add_argument("--deps-only", action="store_true",
                         help="Only check the toolchain and download what is missing; build nothing")
+    parser.add_argument("--zink-dir", type=Path, metavar="DIR",
+                        help="take Mesa's Zink from this folder (the output of Machlator-Zink's scripts/build.sh) "
+                             "instead of the release named in tools/zink_libs.py")
     parser.add_argument("--no-download", action="store_true",
                         help="Never download: fail with a hint when a tool is missing")
     parser.add_argument("--accept-licenses", action="store_true",
@@ -463,6 +486,10 @@ def main() -> int:
     else:
         # The version is the first line of every build log, and the runtime prints it first in every game log.
         print(f"== Building Machlator {version_name} (versionCode {version_code}) ==")
+    # Before the long part of the build: a download that fails then costs nothing.
+    if not args.native_only:
+        zink = (zink_libs.from_folder(args.zink_dir) if args.zink_dir
+                else zink_libs.for_apk(download=not args.no_download))
     configure_toolchain(toolchain.ensure(download_missing=not args.no_download, accept_licenses=args.accept_licenses))
 
     if WORK.exists():
@@ -527,6 +554,7 @@ def main() -> int:
             "-llog",
             # A source missing from the list must fail the link, not dlopen on the phone (0.1.26).
             "-Wl,--no-undefined",
+            *[f"-Wl,--wrap={f}" for f in HEAP_GUARD_WRAP],
         ],
         "libmachlator.so",
         version_name,
@@ -536,10 +564,12 @@ def main() -> int:
         print(f"\nCore-only check passed: {len(core_sources)} core sources compile and link with -Wl,--no-undefined "
               f"and no game profile ({len(cmake_sources('machlator', 'target_sources', 'PRIVATE'))} profile sources left out).")
         return 0
+    build_fsr4lite(WORK / "lib" / "arm64-v8a" / "libmlr_fsr4lite.so", version_name)
     if args.native_only:
         print(f"\nNative-only build passed: {len(core_sources)} core + {len(profile_sources)} profile sources.")
         return 0
 
+    # (libmlr_fsr4lite.so, FSR 4 Lite, was built above: like 1c a library of its own, opened when the player chose it.)
     # 1b. libmlr_vkhook.so: custom Vulkan driver hook (vk_driver_hook.cpp). Linked -z global so that
     # the private libvulkan copy binds android_load_sphal_library / android_dlopen_ext to it; no libc++.
     hook_out = WORK / "lib" / "arm64-v8a" / "libmlr_vkhook.so"
@@ -654,23 +684,17 @@ def main() -> int:
             raise SystemExit(f"--validation-layer: not a libVkLayer_khronos_validation.so: {args.validation_layer}")
         shutil.copy2(args.validation_layer, WORK / "lib" / "arm64-v8a" / args.validation_layer.name)
         print(f"DEBUG APK: Vulkan validation layer inside ({args.validation_layer.stat().st_size >> 20} MiB)")
-    # OpenGL games on Android: Mesa's Zink (OpenGL over the phone's Vulkan driver), built apart in WSL
-    # (libEGL_mesa.so + libgallium-*.so, Machlator's patch to zink_screen.c) and put in work/zink. Without them the APK
-    # is built as before and OpenGL games have no GL (graphics/gl logs it).
-    zink_dir = ROOT / "work" / "zink"
-    zink_libs = sorted(zink_dir.glob("*.so")) if zink_dir.is_dir() else []
-    if zink_libs:
-        for so in zink_libs:
-            shutil.copy2(so, WORK / "lib" / "arm64-v8a" / so.name)
-        for lic in sorted(zink_dir.glob("Mesa-*.txt")):
-            shutil.copyfile(lic, WORK / "assets" / "licenses" / lic.name)
-        print(f"Mesa (Zink) inside: {', '.join(so.name for so in zink_libs)} "
-              f"({sum(so.stat().st_size for so in zink_libs) >> 20} MiB)")
-    else:
-        for stale in (WORK / "lib" / "arm64-v8a").glob("libEGL_mesa.so"):
+    # OpenGL games on Android: Mesa's Zink (OpenGL over the phone's Vulkan driver), from the release of
+    # K1rAQu/Machlator-Zink that tools/zink_libs.py names, or from a folder of one's own (--zink-dir).
+    for pattern in ("libEGL_mesa.so", "libgallium-*.so"):  # another version's, left from an earlier build
+        for stale in (WORK / "lib" / "arm64-v8a").glob(pattern):
             stale.unlink()
-        for stale in (WORK / "lib" / "arm64-v8a").glob("libgallium-*.so"):
-            stale.unlink()
+    for so in zink[0]:
+        shutil.copy2(so, WORK / "lib" / "arm64-v8a" / so.name)
+    for lic in zink[1]:
+        shutil.copyfile(lic, WORK / "assets" / "licenses" / lic.name)
+    print(f"Zink inside: {args.zink_dir or zink_libs.TAG} ({', '.join(so.name for so in zink[0])}, "
+          f"{sum(so.stat().st_size for so in zink[0]) >> 20} MiB)")
     for so in steam_libs.native_for_apk(download=not args.no_download):
         shutil.copy2(so, WORK / "lib" / "arm64-v8a" / so.name)
     native_libs = sorted((WORK / "lib" / "arm64-v8a").glob("*.so"))

@@ -106,8 +106,12 @@ constexpr uint32_t kImplFsr4 = 3;
 // Vela's FSR 4.1.1 provider (runtime/graphics/vela/vela_fsr4.hpp), its network on the NPU with Vela's Vulkan layer
 // (VELA_NPU=1); FSR 3.1 when it cannot run. Chosen by MLR_VELA_FSR4=1 (in place of FSR 3.1 / FSR 4) or by id 4.
 constexpr uint32_t kImplVela4 = 4;
-constexpr const char* kImplNames[5] = {"basic passes (TAAU + RCAS)", "SGSR 2", "FSR 3.1", "FSR 4 (FSR 3.1 + network)",
-                                       "Vela FSR 4 (NPU)"};
+// AMD's FSR 4 Lite (namespace fsr4l) on the GPU, and the same with its network on the phone's NPU.
+constexpr uint32_t kImplLite = 5;
+constexpr uint32_t kImplLiteNpu = 6;
+constexpr const char* kImplNames[7] = {"basic passes (TAAU + RCAS)", "SGSR 2", "FSR 3.1", "FSR 4 (FSR 3.1 + network)",
+                                       "Vela FSR 4 (NPU)", "FSR 4 Lite", "FSR 4 Lite (NPU)"};
+constexpr bool is_lite(uint32_t impl) { return impl == kImplLite || impl == kImplLiteNpu; }
 constexpr bool is_fsr3_based(uint32_t impl) { return impl == kImplFsr3 || impl == kImplFsr4; }
 std::atomic<uint32_t> g_impl{kImplFsr3};
 // What the last temporal encode did, for the in-game panel (get_mtlfx_upscale_state).
@@ -2045,6 +2049,217 @@ bool encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb, MlrMTLTexture* motion, M
 }
 }  // namespace vela4
 
+// --- FSR 4 Lite (kImplLite / kImplLiteNpu) --------------------------------------------------------------------------
+// AMD's FSR 4.1.2 INT8 network (graphics/fsr4lite, a library of its own) on the game's own colour / depth / motion. Its
+// pipelines take seconds to build the first time, so a context (one output size, one direction of depth) is built in the
+// background and FSR 3.1 runs until it is there. On the NPU the picture of a frame is shown with the next one.
+namespace fsr4l {
+namespace f4 = ::machlator::gfx::fsr4lite;
+
+struct Entry {
+    std::shared_ptr<f4::Context> ctx;
+    const MlrMTLFXScaler* scaler = nullptr;
+    uint64_t next_encode = 0;  // s->encodes at this scaler's next encode, if nothing else upscales in between
+    uint64_t used = 0;
+};
+struct Leaving {
+    std::shared_ptr<f4::Context> ctx;
+    RetireTicket ticket{};
+};
+constexpr size_t kMostEntries = 2;
+std::mutex g_lite_mtx;
+std::vector<Entry> g_entries;
+std::vector<Leaving> g_leaving;
+std::atomic<bool> g_any{false};
+uint64_t g_clock = 0;
+// What the panel shows.
+uint32_t g_state = kLiteOff, g_gpu_us = 0, g_npu_us = 0;
+std::string g_text;
+
+void sweep_locked() {
+    for (size_t i = 0; i < g_leaving.size();) {
+        Leaving& l = g_leaving[i];
+        const int st = l.ctx->state.load(std::memory_order_acquire);
+        if (st == 0 || (st > 0 && !retire_ticket_ready(l.ticket))) {
+            ++i;
+            continue;
+        }
+        if (st > 0) f4::destroy(std::move(l.ctx));
+        g_leaving.erase(g_leaving.begin() + static_cast<std::ptrdiff_t>(i));
+    }
+    g_any.store(!g_entries.empty() || !g_leaving.empty(), std::memory_order_relaxed);
+}
+
+void leave_locked(size_t i) {
+    g_leaving.push_back({std::move(g_entries[i].ctx), make_retire_ticket()});
+    g_entries.erase(g_entries.begin() + static_cast<std::ptrdiff_t>(i));
+}
+
+// Another upscaler runs: the contexts' memory goes back.
+void drop_all() {
+    if (!g_any.load(std::memory_order_relaxed)) return;
+    std::lock_guard lock(g_lite_mtx);
+    while (!g_entries.empty()) leave_locked(g_entries.size() - 1);
+    g_state = kLiteOff;
+    g_gpu_us = g_npu_us = 0;
+    g_text.clear();
+    sweep_locked();
+}
+
+// The context for this size, built if it is new. nullptr with the reason while there is none to use.
+Entry* find_locked(uint32_t w, uint32_t h, bool reversed, bool* building, std::string* why) {
+    Entry* e = nullptr;
+    bool busy = false;
+    for (Entry& x : g_entries) {
+        if (x.ctx->w == w && x.ctx->h == h && x.ctx->reversed == reversed) e = &x;
+        else if (x.ctx->state.load(std::memory_order_acquire) == 0) busy = true;
+    }
+    if (!e) {
+        if (busy) {  // one at a time: a game that changes its size step by step leaves the steps out
+            *building = true;
+            return nullptr;
+        }
+        if (g_entries.size() >= kMostEntries) {
+            size_t oldest = 0;
+            for (size_t i = 1; i < g_entries.size(); ++i)
+                if (g_entries[i].used < g_entries[oldest].used) oldest = i;
+            leave_locked(oldest);
+        }
+        g_entries.push_back({f4::build(g_vk, w, h, reversed)});
+        g_any.store(true, std::memory_order_relaxed);
+        e = &g_entries.back();
+    }
+    e->used = ++g_clock;
+    const int st = e->ctx->state.load(std::memory_order_acquire);
+    if (st == 0) *building = true;
+    if (st < 0) *why = e->ctx->why;
+    return st > 0 ? e : nullptr;
+}
+
+// The texture's first level and layer as a plain 2D view (array_view is a 2D-array one, which AMD's shaders do not take).
+// Made views live with the image (g_rt_views).
+VkImageView plain_view(const MlrMTLTexture* t) {
+    const auto& img = t->vk_img;
+    if (t->is_swapchain_image || t->img_3d || img.depth > 1 || t->tbuf_vk != VK_NULL_HANDLE) return VK_NULL_HANDLE;
+    if (img.mip_levels <= 1 && img.array_layers <= 1 && t->view_levels == 0) return img.view;
+    {
+        std::lock_guard lock(g_release_mtx);
+        if (!g_image_owners.count(img.image)) return VK_NULL_HANDLE;
+    }
+    const auto key = std::make_tuple(img.image, static_cast<uint32_t>(t->view_base_mip),
+                                     static_cast<uint32_t>(t->view_base_layer), img.format, 1u | 0x40000000u /* sampled */);
+    std::lock_guard lock(g_rt_view_mtx);
+    if (auto it = g_rt_views.find(key); it != g_rt_views.end()) return it->second;
+    const VkImageView v = create_2d_array_view(
+        img.image, img.format, vk_format_is_depth(img.format) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, 1, 1,
+        static_cast<uint32_t>(t->view_base_mip), static_cast<uint32_t>(t->view_base_layer), VK_IMAGE_VIEW_TYPE_2D,
+        view_usage_for(t, img.format));
+    if (v != VK_NULL_HANDLE) g_rt_views.emplace(key, v);
+    return v;
+}
+
+bool encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb, MlrMTLTexture* motion, MlrMTLTexture* depth, uint32_t cw,
+            uint32_t ch, uint32_t out_w, uint32_t out_h, bool want_npu, bool* building, bool* on_npu, std::string* why) {
+    std::lock_guard lock(g_lite_mtx);
+    sweep_locked();
+    const auto no = [&](const char* text) {
+        *why = text;
+        return false;
+    };
+    const auto whole = [](const MlrMTLTexture* t) { return t->view_base_mip == 0 && t->view_base_layer == 0; };
+    MlrMTLTexture* const o = s->output;
+    for (const MlrMTLTexture* t : {s->color, depth, motion}) {
+        if (t->width < cw || t->height < ch) return no("an input texture is smaller than the rendered area");
+        // The engine's own layout changes cover the image's first level and layer.
+        if (!whole(t)) return no("an input is a later level or layer of its texture");
+    }
+    if (!whole(o)) return no("the output is a later level or layer of its texture");
+    f4::Frame f;
+    const auto img = [](const MlrMTLTexture* t) {
+        return f4::Image{t->vk_img.image, plain_view(t), t->vk_img.format, tex_home_layout(t)};
+    };
+    f.color = img(s->color);
+    f.depth = img(depth);
+    f.motion = img(motion);
+    f.output = img(o);
+    if (!f.color.view || !f.depth.view || !f.motion.view) return no("an input texture has no plain 2D view");
+    Entry* const e = find_locked(out_w, out_h, s->depth_reversed, building, why);
+    if (!e) return false;
+
+    const bool can_copy_color = (s->color->vk_usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
+    f.auto_exposure = s->desc.auto_exposure;
+    MlrMTLTexture* const x = s->exposure;
+    const bool exposure = !f.auto_exposure && x && x->vk_img.image != VK_NULL_HANDLE && x->tbuf_vk == VK_NULL_HANDLE &&
+                          x->width > 0 && x->height > 0 && whole(x) && (x->vk_usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
+    if (exposure) f.exposure = {x->vk_img.image, VK_NULL_HANDLE, x->vk_img.format, tex_home_layout(x)};
+    f.output_storage = o->storage && f.output.view != VK_NULL_HANDLE && static_cast<uint32_t>(o->width) == out_w &&
+                       static_cast<uint32_t>(o->height) == out_h;
+    f.render_w = cw;
+    f.render_h = ch;
+    f.out_w = out_w;
+    f.out_h = out_h;
+    f.jitter_x = s->jitter_x;  // the shift of the image, as FSR's (see the SGSR 2 pass)
+    f.jitter_y = s->jitter_y;
+    f.mv_scale_x = s->mv_scale_x;
+    f.mv_scale_y = s->mv_scale_y;
+    f.pre_exposure = s->pre_exposure > 0.0f ? s->pre_exposure : 1.0f;
+    f.reset = s->reset || e->scaler != s || e->next_encode != s->encodes;
+    f.npu = want_npu && can_copy_color && f4::npu_files();
+
+    f4::Result r;
+    {
+        RecGuard rg(cb);
+        upload_run_close_locked(cb);
+        VkCommandBuffer cmd = cb->cmd;
+        interp_to_home(cmd, s->color);
+        interp_to_home(cmd, motion);
+        interp_to_home(cmd, depth);
+        interp_to_home(cmd, o);
+        if (exposure) interp_to_home(cmd, x);
+        if (!f4::record(*e->ctx, cmd, f, &r, why)) return false;
+        cb->compute_desc_bound = false;
+        cb->pc_known = 0;
+        cenc_finish_dispatch(cmd);
+        if (bc_wanted(cb)) {
+            char d[96];
+            std::snprintf(d, sizeof(d), "MetalFX temporal upscale FSR 4 Lite%s %ux%u->%ux%u", r.npu ? " (NPU)" : "", cw, ch, out_w,
+                          out_h);
+            breadcrumb(cb, cmd, d);
+        }
+    }
+    const uint64_t n = s->encodes++;
+    g_stat_mtlfx_temporal.fetch_add(1, std::memory_order_relaxed);
+    const uint32_t state = r.npu ? kLiteNpu : kLiteGpu;
+    const char* const npu = want_npu ? f4::npu_state(*e->ctx) : "";
+    if (n < 4 || (n & 1023) == 0 || state != g_state || g_text != npu) {
+        MLR_LOGI(kTag, "MTLFX encode #%llu temporal FSR 4 Lite on the %s: %ux%u -> %ux%u jitter=(%.3f,%.3f) mvscale=(%.3f,%.3f) "
+                 "preExposure=%.3f exposure=%s depthReversed=%d reset=%d output=%s | GPU %u us, NPU %u us%s%s",
+                 static_cast<unsigned long long>(n), r.npu ? "NPU" : "GPU", cw, ch, out_w, out_h, f.jitter_x, f.jitter_y,
+                 f.mv_scale_x, f.mv_scale_y, f.pre_exposure,
+                 f.auto_exposure ? "measured" : exposure ? "the game's" : s->exposure ? "the game's (cannot be copied)" : "none",
+                 s->depth_reversed ? 1 : 0, f.reset ? 1 : 0, f.output_storage ? "storage" : "blit", r.gpu_us, r.npu_us,
+                 want_npu ? ", NPU: " : "", want_npu && !can_copy_color ? "the colour texture cannot be copied" : npu);
+    }
+    e->scaler = s;
+    e->next_encode = s->encodes;
+    s->reset = false;
+    g_state = state;
+    g_gpu_us = r.gpu_us;
+    g_npu_us = r.npu_us;
+    g_text = npu;
+    *on_npu = r.npu;
+    return true;
+}
+
+// FSR 4 Lite was asked for and another upscaler makes this frame.
+void note_absent(bool building, const std::string& why) {
+    std::lock_guard lock(g_lite_mtx);
+    g_state = building ? kLiteBuilding : kLiteFailed;
+    g_gpu_us = g_npu_us = 0;
+    g_text = why;
+}
+}  // namespace fsr4l
+
 void encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb) {
     static std::atomic<uint32_t> s_err{0};
     auto fail = [&](const char* why) {
@@ -2136,6 +2351,30 @@ void encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb) {
                          static_cast<unsigned long long>(s->encodes), vwhy.c_str());
             }
             impl = kImplFsr3;
+        }
+        if (is_lite(impl)) {
+            bool building = false, on_npu = false;
+            std::string lwhy = !use_motion  ? "the game set no motion texture"
+                               : !use_depth ? "the game set no depth texture"
+                               : mv_fullres ? "motion vectors at output resolution"
+                                            : "";
+            if (lwhy.empty() && fsr4l::encode(s, cb, motion, depth, icw, ich, out_w, out_h, impl == kImplLiteNpu, &building,
+                                              &on_npu, &lwhy)) {
+                s->hist_valid = false;
+                s->sg_hist_valid = false;
+                if (s->fsr3) s->fsr3->history = false;
+                note_temporal(on_npu ? kImplLiteNpu : kImplLite, icw, ich, out_w, out_h);
+                return;
+            }
+            fsr4l::note_absent(building, lwhy);
+            static std::atomic<uint32_t> s_lite_fallback{0};
+            if (!building && s_lite_fallback.fetch_add(1, std::memory_order_relaxed) < 8) {
+                MLR_LOGW(kTag, "MTLFX FSR 4 Lite not possible for encode %llu, %ux%u -> %ux%u (%s): FSR 3.1 runs",
+                         static_cast<unsigned long long>(s->encodes), icw, ich, out_w, out_h, lwhy.c_str());
+            }
+            impl = kImplFsr3;
+        } else {
+            fsr4l::drop_all();
         }
         // Records the frame with one implementation; nullptr = done, else why it could not (nothing recorded).
         const auto run = [&](uint32_t which) -> const char* {
@@ -2333,7 +2572,7 @@ void encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb) {
 }  // namespace mtlfx
 
 void set_mtlfx_upscaler(uint32_t impl) {
-    if (impl < mtlfx::kImplSgsr2 || impl > mtlfx::kImplVela4) impl = mtlfx::kImplFsr3;
+    if (impl < mtlfx::kImplSgsr2 || impl > mtlfx::kImplLiteNpu) impl = mtlfx::kImplFsr3;
     const uint32_t prev = mtlfx::g_impl.exchange(impl, std::memory_order_relaxed);
     if (prev != impl) {
         MLR_LOGI(kTag, "MetalFX temporal upscaler: %s -> %s (from the next encode)", mtlfx::kImplNames[prev],
@@ -2355,6 +2594,11 @@ void get_mtlfx_upscale_state(MtlfxUpscaleState& out) {
     out.in_h = static_cast<uint32_t>(v >> 32) & 0xFFFF;
     out.out_w = static_cast<uint32_t>(v >> 16) & 0xFFFF;
     out.out_h = static_cast<uint32_t>(v) & 0xFFFF;
+}
+
+void get_fsr4_lite_state(Fsr4LiteState& out) {
+    std::lock_guard lock(mtlfx::fsr4l::g_lite_mtx);
+    out = {mtlfx::fsr4l::g_state, mtlfx::fsr4l::g_gpu_us, mtlfx::fsr4l::g_npu_us, mtlfx::fsr4l::g_text};
 }
 
 // --- MetalFX Frame Interpolation (MTLFXFrameInterpolator) ----------------------------------------------------------

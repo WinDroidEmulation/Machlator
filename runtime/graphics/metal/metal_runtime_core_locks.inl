@@ -62,6 +62,9 @@ enum HotStat : uint32_t {
     kHotDispatches,            // compute dispatches recorded ("StageArgs tables", flash probe)
     kHotDepthClampStates,      // raster states asking for depth clamp ("Depth clamp")
     kHotXferBarriersSkipped,   // blit copies that needed no barrier ("Barriers")
+    kHotCcBarriersSkipped,     // dispatches of concurrent compute encoders without a barrier ("Barriers")
+    kHotComputeEncSerial,      // compute encoders made, by the dispatch type the game asked for ("Barriers")
+    kHotComputeEncConcurrent,
     kHotCommitShared,          // commits in recording mode of g_vk_cmd_mtx ("Recording lock")
     kHotCommitExclusive,       // commits with g_vk_cmd_mtx held exclusively ("Recording lock")
     kHotSubmitWaits,           // commits that found g_submit_mtx taken ("Recording lock")

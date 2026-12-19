@@ -294,6 +294,17 @@ struct MlrMTLComputeCommandEncoder : objc::ObjcObject {
     uint32_t rd_slots[48]{};
     uint32_t rd_nslots = 0;
     MlrMTLTexture* cs_tex_obj[4]{};  // the textures at 0..3, for bg3fx::on_dispatch
+    // MTLDispatchTypeConcurrent: the dispatches may overlap, the game orders them itself with memoryBarrier...
+    // (cenc_dispatch_prologue_locked). `barrier_due`: the next dispatch records a barrier whatever came before it
+    // (the encoder's first one, or the game asked); `indirect_ready`: the encoder's last barrier covered indirect
+    // arguments too.
+    bool concurrent = false;
+    bool barrier_due = true;
+    bool indirect_ready = false;
+};
+
+struct ComputePassDesc : objc::ObjcObject {
+    uint64_t dispatch_type;  // MTLDispatchTypeSerial 0, Concurrent 1
 };
 
 // Baldur's Gate 3 (metal_runtime_bg3fx.inl). Only functions with a bg3_kind get there.

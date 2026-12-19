@@ -49,9 +49,10 @@ struct EngineRegistration {
 // The registered module that recognises the bundle; null when none does.
 EngineModule* find_engine_for(const std::string& app_bundle_dir);
 
-// What an engine family needs done to one of its own libraries, whatever the bundle looks like (Unity's player): called
-// for every dylib and bundle of the game once it is mapped and bound, before its initializers. The hook recognises its
-// library by itself. Registered like a module, so the core builds without any.
+// What an engine family needs done to one of its own images, whatever the bundle looks like (Unity's player library,
+// eON's program): called for the executable and for every dylib and bundle of the game once it is mapped and bound,
+// before its initializers. The hook recognises its image by itself. Registered like a module, so the core builds
+// without any.
 using ImageHook = void (*)(loader::LoadedImage& img, const RunnerConfig& cfg);
 void register_image_hook(ImageHook hook);
 void run_image_hooks(loader::LoadedImage& img, const RunnerConfig& cfg);

@@ -11,7 +11,7 @@
 
 namespace machlator::gfx::vk {
 
-constexpr uint32_t kVkHookAbiVersion = 1;
+constexpr uint32_t kVkHookAbiVersion = 2;
 constexpr uint64_t kNamespaceTypeShared = 2;  // ANDROID_NAMESPACE_TYPE_SHARED (bionic linker)
 
 using LoaderCreateNamespaceFn = android_namespace_t* (*)(const char* name, const char* ld_library_path,
@@ -33,6 +33,14 @@ struct VkHookParams {
     LoaderGetExportedNamespaceFn get_exported_namespace;
     LoaderLinkNamespacesFn link_namespaces;  // may be null
     const void* caller_addr;        // address inside libdl (namespace-privileged caller)
+    uint32_t driver_heap;           // 1 = the driver allocates from a heap of its own (driver_heap.hpp)
+};
+
+// What the driver's own heap holds (mlr_vkhook_heap_stats).
+struct VkHookHeapStats {
+    uint64_t live_bytes, peak_bytes;  // pages in use
+    uint64_t reach_bytes;             // address space used so far
+    uint64_t thread_heaps;
 };
 
 // A KGSL context the driver created with fault info (mlr_vkhook_kgsl_contexts).
@@ -47,6 +55,8 @@ constexpr int kVkHookMaxKgslContexts = 32;
 extern "C" {
 // Contexts created so far (at most `max`), for IOCTL_KGSL_GET_FAULT_REPORT after a DEVICE_LOST.
 typedef int (*MlrVkHookKgslContextsFn)(machlator::gfx::vk::VkHookKgslContext* out, int max);
+// 1 = the driver runs on its own heap (`out` filled), 0 = it does not.
+typedef int (*MlrVkHookHeapStatsFn)(machlator::gfx::vk::VkHookHeapStats* out);
 // Returns 0 on success, negative on ABI mismatch / bad parameters.
 typedef int (*MlrVkHookInitFn)(const machlator::gfx::vk::VkHookParams* params);
 // Returns the hook's accumulated status text; *hal_loaded = 1 when the custom HAL was loaded.

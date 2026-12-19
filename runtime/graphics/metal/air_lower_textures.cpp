@@ -41,6 +41,88 @@ uint32_t AirLowering::emit_slot32(uint32_t handle, uint64_t base) {
     return dst;  // callers add NonUniform where the index feeds a descriptor access chain
 }
 
+// The slot of the texture / sampler `handle` (an AIR value), decorated NonUniform unless the handle is the same in every
+// invocation (uniform_value).
+uint32_t AirLowering::emit_handle_slot(uint32_t handle, uint64_t base) {
+    const uint32_t slot = emit_slot32(get_val(handle), base);
+    if (uniform_value(handle, 0)) uniform_slots.insert(slot);
+    nonuniform(slot, slot);
+    return slot;
+}
+
+// NonUniform on `id` (a pointer, an object or a sampled image reached through these slots) when one of them may differ
+// between the invocations of a wave: the driver then samples with the instruction that takes a handle per thread.
+void AirLowering::nonuniform(uint32_t id, uint32_t slot_a, uint32_t slot_b) {
+    if (uniform_slots.count(slot_a) && (slot_b == 0 || uniform_slots.count(slot_b))) return;
+    spv.add_decorate(id, kSpvDecNonUniform);
+}
+
+// True when an AIR value is proven to be the same in every invocation of the draw / dispatch: made of constants, of the
+// addresses and handles the game bound (pointer parameters) and of constant memory at such addresses, through operations
+// that look at nothing else. No phis, no built-in inputs, no calls, no memory a shader may write. Where the value is
+// used does not matter: it has one value, inside any loop or branch.
+bool AirLowering::uniform_value(uint32_t vid, int depth) {
+    if (vid >= mod.values.size() || depth > 64) return false;
+    if (uniform_memo.size() < mod.values.size()) {
+        uniform_memo.assign(mod.values.size(), 0);
+        uniform_def.assign(mod.values.size(), -1);
+        for (size_t i = 0; i < mod.insts.size(); ++i) {
+            if (mod.insts[i].val_idx < uniform_def.size()) uniform_def[mod.insts[i].val_idx] = static_cast<int32_t>(i);
+        }
+    }
+    if (uniform_memo[vid] != 0) return uniform_memo[vid] == 1;
+    const AirValue& v = mod.values[vid];
+    auto pointer_space = [&](uint32_t type) -> int {
+        return type < mod.types.size() && mod.types[type].kind == AirType::Pointer ? static_cast<int>(mod.types[type].addrspace) : -1;
+    };
+    // The address space behind a pointer value (a GEP's value carries its source element type).
+    auto space_of = [&](auto& self, uint32_t p, int d) -> int {
+        if (p >= mod.values.size() || d > 64) return -1;
+        if (const int32_t di = uniform_def[p]; di >= 0 && mod.insts[di].rec_code == 43 /* GEP */ && !mod.insts[di].args.empty()) {
+            return self(self, mod.insts[di].args[0], d + 1);
+        }
+        return pointer_space(mod.values[p].type_id);
+    };
+    bool ok = false;
+    if (v.kind == AirValue::Const) {
+        ok = true;
+    } else if (v.kind == AirValue::Param) {
+        const int as = pointer_space(v.type_id);
+        ok = as == 1 || as == 2;
+    } else if (const int32_t di = uniform_def[vid]; di >= 0) {
+        const AirInst& in = mod.insts[di];
+        auto all_args = [&] {
+            for (uint32_t a : in.args) {
+                if (!uniform_value(a, depth + 1)) return false;
+            }
+            return !in.args.empty();
+        };
+        switch (in.rec_code) {
+            case 2:   // BINOP
+            case 3:   // CAST
+            case 6:   // EXTRACTELT
+            case 7:   // INSERTELT
+            case 8:   // SHUFFLEVEC
+            case 9:   // CMP
+            case 26:  // EXTRACTVAL
+            case 27:  // INSERTVAL
+            case 28:  // CMP2
+            case 29:  // VSELECT
+            case 43:  // GEP
+            case 58:  // FREEZE
+                ok = all_args();
+                break;
+            case 20:  // LOAD
+                ok = !in.args.empty() && space_of(space_of, in.args[0], 0) == 2 && uniform_value(in.args[0], depth + 1);
+                break;
+            default:
+                break;
+        }
+    }
+    uniform_memo[vid] = ok ? 1 : 2;
+    return ok;
+}
+
 // A texel coordinate as 32-bit unsigned integers: Metal also takes ushort ones (air.read_texture_2d.i16.*).
 uint32_t AirLowering::texel_coord(uint32_t vid) {
     const uint32_t id = get_val(vid);
@@ -76,11 +158,14 @@ bool AirLowering::is_rw_tex_read_3d(const AirInst& ins, const std::string& n) {
            rw_tex_vals.count(ins.args[0]) != 0;
 }
 
-// air.read_texture_buffer_1d(tex, coord, access): 1 = access::read, 3 = access::read_write.
+// air.read_texture_buffer_1d(tex, coord, access): 1 = access::read, 3 = access::read_write, and 0 = access::sample, which
+// is how Apple's shader converter declares every D3D SRV (Buffer<T>): as read-only as access::read. Up to 0.5.1 a 0 counted
+// as read_write; with one atomic in the shader all of them then took the decode of every format at each read.
 bool AirLowering::is_rw_texbuf_read(const AirInst& ins) {
     if (ins.args.empty()) return false;
     if (tb_written.count(ins.args[0]) != 0) return true;
-    return ins.args.size() > 2 ? !is_const_u32(ins.args[2], 1 /* access::read */) : !tb_written.empty();
+    if (ins.args.size() <= 2) return !tb_written.empty();
+    return !is_const_u32(ins.args[2], 1 /* access::read */) && !const_is_zero(ins.args[2] /* access::sample */);
 }
 
 AirLowering::Tex2DView AirLowering::tex2d_view_for(const std::string& callee) {
@@ -152,6 +237,21 @@ AirLowering::SampleLod AirLowering::sample_lod(const AirInst& in, const std::str
     return r;
 }
 
+// The four texel words of the float4 carrier as the integer vector `type` of `bits` per lane. A fetch gives 32-bit lanes;
+// ushort / short texels (read_texture_*.u.v4i16) are their low halves. A bitcast of all 128 bits, as before, was invalid
+// SPIR-V for them.
+uint32_t AirLowering::int_texel(uint32_t type, uint32_t bits, uint32_t c_v4f) {
+    const uint32_t out = spv.alloc_id();
+    if (bits >= 32) {
+        spv.emit_op(124 /* OpBitcast */, {type, out, c_v4f});
+        return out;
+    }
+    const uint32_t words = spv.alloc_id();
+    spv.emit_op(124 /* OpBitcast */, {t_v4u32, words, c_v4f});
+    spv.emit_op(113 /* OpUConvert */, {type, out, words});
+    return out;
+}
+
 // Stores a texture-style result (float4 carrier holding the texel bits) into the AIR call result:
 // the bare vector, or a struct whose member 0 is the vector (half / int vectors converted / bitcast).
 void AirLowering::pack_v4_result(const AirInst& inst, uint32_t c_v4f) {
@@ -159,7 +259,7 @@ void AirLowering::pack_v4_result(const AirInst& inst, uint32_t c_v4f) {
     if (inst.explicit_type < mod.types.size() && mod.types[inst.explicit_type].kind == AirType::Struct &&
         !mod.types[inst.explicit_type].elems.empty()) {
         const auto& st = mod.types[inst.explicit_type];
-        std::vector<uint32_t> fields{ret_st, spv.alloc_id()};
+        Words fields{ret_st, spv.alloc_id()};
         fields.push_back(0);
         for (size_t mi = 0; mi < st.elems.size(); ++mi) {
             uint32_t m_spv = map_type(st.elems[mi]);
@@ -169,9 +269,12 @@ void AirLowering::pack_v4_result(const AirInst& inst, uint32_t c_v4f) {
                 const auto& m0t = mod.types[st.elems[0]];
                 if (m_spv != t_v4f32 && m0t.kind == AirType::Vector && !m0t.elems.empty() &&
                     m0t.elems[0] < mod.types.size()) {
-                    mv = spv.alloc_id();
-                    spv.emit_op(mod.types[m0t.elems[0]].kind == AirType::Half ? 115 /* OpFConvert */ : 124 /* OpBitcast */,
-                                {m_spv, mv, c_v4f});
+                    if (mod.types[m0t.elems[0]].kind == AirType::Half) {
+                        mv = spv.alloc_id();
+                        spv.emit_op(115 /* OpFConvert */, {m_spv, mv, c_v4f});
+                    } else {
+                        mv = int_texel(m_spv, mod.types[m0t.elems[0]].bits, c_v4f);
+                    }
                 } else if (m_spv != t_v4f32) {
                     mv = spv.const_null(m_spv);
                 }
@@ -212,11 +315,6 @@ bool AirLowering::call_sample_texture_3d_cube(const AirInst& inst, const std::st
     const bool is_rw_3d = is_read && is_rw_tex_read_3d(inst, cname);
     const bool is_cube = cname.rfind("air.sample_texture_cube", 0) == 0;
     const bool is_cube_arr = cname.rfind("air.sample_texture_cube_array", 0) == 0;
-    auto slot_of = [&](uint32_t handle, uint64_t base) {
-        uint32_t id32 = emit_slot32(handle, base);
-        spv.add_decorate(id32, kSpvDecNonUniform);
-        return id32;
-    };
     auto to_f32 = [&](uint32_t air_val) -> uint32_t {
         uint32_t vt = mod.values[air_val].type_id;
         uint32_t v = get_val(air_val);
@@ -245,13 +343,13 @@ bool AirLowering::call_sample_texture_3d_cube(const AirInst& inst, const std::st
                              : int_view ? (is_cube ? var_texcube_i[int_k] : var_tex3d_i[int_k])
                                         : (is_cube ? var_texcube : var_tex3d);
     const uint32_t texel_t = int_view ? spv.type_vector(is_sint3 ? t_i32 : t_u32, 4) : t_v4f32;
-    uint32_t tid32 = slot_of(get_val(inst.args[0]), kTexGpuIdBase);
+    uint32_t tid32 = emit_handle_slot(inst.args[0], kTexGpuIdBase);
     uint32_t tex_ptr = spv.alloc_id();
     spv.emit_op(65, {spv.type_pointer(kSpvStorageUniformConstant, img_t), tex_ptr, img_var, tid32});
-    spv.add_decorate(tex_ptr, kSpvDecNonUniform);
+    nonuniform(tex_ptr, tid32);
     uint32_t tex_obj = spv.alloc_id();
     spv.emit_op(61, {img_t, tex_obj, tex_ptr});
-    spv.add_decorate(tex_obj, kSpvDecNonUniform);
+    nonuniform(tex_obj, tid32);
     uint32_t col = spv.alloc_id();
     if (is_rw_3d) {
         uint32_t xyz = get_val(inst.args[1]);
@@ -276,17 +374,17 @@ bool AirLowering::call_sample_texture_3d_cube(const AirInst& inst, const std::st
         spv.emit_op(95 /* OpImageFetch */, {texel_t, raw, tex_obj, xyz, 0x2 /* Lod */, lod});
         if (int_view) spv.emit_op(124 /* OpBitcast */, {t_v4f32, col, raw});
     } else {
-        uint32_t sid32 = slot_of(get_val(inst.args[1]), kSmpGpuIdBase);
+        uint32_t sid32 = emit_handle_slot(inst.args[1], kSmpGpuIdBase);
         uint32_t smp_ptr = spv.alloc_id();
         spv.emit_op(65, {spv.type_pointer(kSpvStorageUniformConstant, t_sampler), smp_ptr, var_samplers, sid32});
-        spv.add_decorate(smp_ptr, kSpvDecNonUniform);
+        nonuniform(smp_ptr, sid32);
         uint32_t smp_obj = spv.alloc_id();
         spv.emit_op(61, {t_sampler, smp_obj, smp_ptr});
-        spv.add_decorate(smp_obj, kSpvDecNonUniform);
+        nonuniform(smp_obj, sid32);
         uint32_t si = spv.alloc_id();
         spv.emit_op(86 /* OpSampledImage */, {int_view ? spv.type_sampled_image(img_t) : is_cube ? t_sampled_imgcube : t_sampled_img3d, si,
                                                     tex_obj, smp_obj});
-        spv.add_decorate(si, kSpvDecNonUniform);
+        nonuniform(si, tid32, sid32);
         uint32_t coord = get_val(inst.args[2]);
         uint32_t c[3];
         for (uint32_t k = 0; k < 3; ++k) {
@@ -326,7 +424,7 @@ bool AirLowering::call_sample_texture_3d_cube(const AirInst& inst, const std::st
             return true;
         }
         const uint32_t raw = int_view ? spv.alloc_id() : col;
-        std::vector<uint32_t> sop{texel_t, raw, si, coord_v};
+        Words sop{texel_t, raw, si, coord_v};
         sop.insert(sop.end(), sl.ops.begin(), sl.ops.end());
         spv.emit_op(sl.opcode, sop);
         if (int_view) spv.emit_op(124 /* OpBitcast */, {t_v4f32, col, raw});
@@ -334,7 +432,7 @@ bool AirLowering::call_sample_texture_3d_cube(const AirInst& inst, const std::st
     uint32_t ret_st = map_type(inst.explicit_type);
     if (inst.explicit_type < mod.types.size() && mod.types[inst.explicit_type].kind == AirType::Struct) {
         const auto& st = mod.types[inst.explicit_type];
-        std::vector<uint32_t> fields{ret_st, spv.alloc_id()};
+        Words fields{ret_st, spv.alloc_id()};
         for (size_t mi = 0; mi < st.elems.size(); ++mi) {
             uint32_t m_air = st.elems[mi];
             uint32_t m_spv = map_type(m_air);
@@ -407,29 +505,25 @@ bool AirLowering::call_sample_compare_depth(const AirInst& inst, const std::stri
     // sample_lod's opcodes are the colour ones: 87 ImplicitLod -> 89 DrefImplicitLod, 88 ExplicitLod -> 90.
     const uint32_t dref_op = dref_lod.opcode == 87 ? 89u : 90u;
     if (ri < inst.args.size() && kind_of(inst.args[ri]) == static_cast<int>(AirType::Float)) {
-        uint32_t tex_h = get_val(inst.args[0]);
-        uint32_t smp_h = get_val(inst.args[1]);
-        uint32_t tid32 = emit_slot32(tex_h, kTexGpuIdBase);
-        spv.add_decorate(tid32, kSpvDecNonUniform);
-        uint32_t sid32 = emit_slot32(smp_h, kSmpGpuIdBase);
-        spv.add_decorate(sid32, kSpvDecNonUniform);
+        uint32_t tid32 = emit_handle_slot(inst.args[0], kTexGpuIdBase);
+        uint32_t sid32 = emit_handle_slot(inst.args[1], kSmpGpuIdBase);
         uint32_t tex_ptr = spv.alloc_id();
         spv.emit_op(65, {spv.type_pointer(kSpvStorageUniformConstant, t_img2d_arr_depth), tex_ptr,
                          var_tex_depth, tid32});
-        spv.add_decorate(tex_ptr, kSpvDecNonUniform);
+        nonuniform(tex_ptr, tid32);
         uint32_t tex_obj = spv.alloc_id();
         spv.emit_op(61, {t_img2d_arr_depth, tex_obj, tex_ptr});
-        spv.add_decorate(tex_obj, kSpvDecNonUniform);
+        nonuniform(tex_obj, tid32);
         uint32_t smp_ptr = spv.alloc_id();
         spv.emit_op(65, {spv.type_pointer(kSpvStorageUniformConstant, t_sampler), smp_ptr, var_cmp_samplers,
                          sid32});
-        spv.add_decorate(smp_ptr, kSpvDecNonUniform);
+        nonuniform(smp_ptr, sid32);
         uint32_t smp_obj = spv.alloc_id();
         spv.emit_op(61, {t_sampler, smp_obj, smp_ptr});
-        spv.add_decorate(smp_obj, kSpvDecNonUniform);
+        nonuniform(smp_obj, sid32);
         uint32_t si = spv.alloc_id();
         spv.emit_op(86 /* OpSampledImage */, {t_sampled_img_depth, si, tex_obj, smp_obj});
-        spv.add_decorate(si, kSpvDecNonUniform);
+        nonuniform(si, tid32, sid32);
         uint32_t uv = get_val(inst.args[ci]);
         uint32_t u0 = spv.alloc_id(), v0 = spv.alloc_id();
         spv.emit_op(81, {t_f32, u0, uv, 0});
@@ -442,14 +536,14 @@ bool AirLowering::call_sample_compare_depth(const AirInst& inst, const std::stri
         uint32_t uvw = spv.alloc_id();
         spv.emit_op(80 /* OpCompositeConstruct */, {t_v3f32, uvw, u0, v0, w0});
         uint32_t res = spv.alloc_id();
-        std::vector<uint32_t> dop{t_f32, res, si, uvw, get_val(inst.args[ri])};
+        Words dop{t_f32, res, si, uvw, get_val(inst.args[ri])};
         dop.insert(dop.end(), dref_lod.ops.begin(), dref_lod.ops.end());
         spv.emit_op(dref_op /* OpImageSampleDref{Implicit,Explicit}Lod */, dop);
         if (inst.explicit_type < mod.types.size() && mod.types[inst.explicit_type].kind == AirType::Struct) {
             // { float value, <residency/extra fields> }
             const auto& st = mod.types[inst.explicit_type];
             uint32_t ret_st = map_type(inst.explicit_type);
-            std::vector<uint32_t> fields{ret_st, spv.alloc_id()};
+            Words fields{ret_st, spv.alloc_id()};
             for (size_t mi = 0; mi < st.elems.size(); ++mi) {
                 uint32_t m_spv = map_type(st.elems[mi]);
                 uint32_t m_val = spv.const_null(m_spv);
@@ -496,25 +590,23 @@ bool AirLowering::call_gather_compare_depth(const AirInst& inst, const std::stri
         fail_reason = "Unsupported gather_compare_depth argument layout: " + cname;
         return true;
     }
-    const uint32_t tid32 = emit_slot32(get_val(inst.args[0]), kTexGpuIdBase);
-    spv.add_decorate(tid32, kSpvDecNonUniform);
-    const uint32_t sid32 = emit_slot32(get_val(inst.args[1]), kSmpGpuIdBase);
-    spv.add_decorate(sid32, kSpvDecNonUniform);
+    const uint32_t tid32 = emit_handle_slot(inst.args[0], kTexGpuIdBase);
+    const uint32_t sid32 = emit_handle_slot(inst.args[1], kSmpGpuIdBase);
     const uint32_t tex_ptr = spv.alloc_id();
     spv.emit_op(65, {spv.type_pointer(kSpvStorageUniformConstant, t_img2d_arr_depth), tex_ptr, var_tex_depth, tid32});
-    spv.add_decorate(tex_ptr, kSpvDecNonUniform);
+    nonuniform(tex_ptr, tid32);
     const uint32_t tex_obj = spv.alloc_id();
     spv.emit_op(61, {t_img2d_arr_depth, tex_obj, tex_ptr});
-    spv.add_decorate(tex_obj, kSpvDecNonUniform);
+    nonuniform(tex_obj, tid32);
     const uint32_t smp_ptr = spv.alloc_id();
     spv.emit_op(65, {spv.type_pointer(kSpvStorageUniformConstant, t_sampler), smp_ptr, var_cmp_samplers, sid32});
-    spv.add_decorate(smp_ptr, kSpvDecNonUniform);
+    nonuniform(smp_ptr, sid32);
     const uint32_t smp_obj = spv.alloc_id();
     spv.emit_op(61, {t_sampler, smp_obj, smp_ptr});
-    spv.add_decorate(smp_obj, kSpvDecNonUniform);
+    nonuniform(smp_obj, sid32);
     const uint32_t si = spv.alloc_id();
     spv.emit_op(86 /* OpSampledImage */, {t_sampled_img_depth, si, tex_obj, smp_obj});
-    spv.add_decorate(si, kSpvDecNonUniform);
+    nonuniform(si, tid32, sid32);
     const uint32_t uv = get_val(inst.args[ci]);
     const uint32_t u0 = spv.alloc_id(), v0 = spv.alloc_id();
     spv.emit_op(81 /* OpCompositeExtract */, {t_f32, u0, uv, 0});
@@ -527,7 +619,7 @@ bool AirLowering::call_gather_compare_depth(const AirInst& inst, const std::stri
     const uint32_t uvw = spv.alloc_id();
     spv.emit_op(80 /* OpCompositeConstruct */, {t_v3f32, uvw, u0, v0, w0});
     const uint32_t col = spv.alloc_id();
-    std::vector<uint32_t> op{t_v4f32, col, si, uvw, get_val(inst.args[ri])};
+    Words op{t_v4f32, col, si, uvw, get_val(inst.args[ri])};
     if (!const_is_zero(inst.args[oi])) {
         const bool const_off = mod.values[inst.args[oi]].kind == AirValue::Const;
         if (!const_off) spv.add_capability(25 /* ImageGatherExtended */);
@@ -554,25 +646,23 @@ bool AirLowering::call_sample_depth_cube(const AirInst& inst, const std::string&
         fail_reason = "Unsupported sample_depth_cube form (bias or argument layout): " + cname;
         return true;
     }
-    uint32_t tid32 = emit_slot32(get_val(inst.args[0]), kTexGpuIdBase);
-    spv.add_decorate(tid32, kSpvDecNonUniform);
-    uint32_t sid32 = emit_slot32(get_val(inst.args[1]), kSmpGpuIdBase);
-    spv.add_decorate(sid32, kSpvDecNonUniform);
+    uint32_t tid32 = emit_handle_slot(inst.args[0], kTexGpuIdBase);
+    uint32_t sid32 = emit_handle_slot(inst.args[1], kSmpGpuIdBase);
     uint32_t tex_ptr = spv.alloc_id();
     spv.emit_op(65, {spv.type_pointer(kSpvStorageUniformConstant, t_imgcube), tex_ptr, var_texcube, tid32});
-    spv.add_decorate(tex_ptr, kSpvDecNonUniform);
+    nonuniform(tex_ptr, tid32);
     uint32_t tex_obj = spv.alloc_id();
     spv.emit_op(61, {t_imgcube, tex_obj, tex_ptr});
-    spv.add_decorate(tex_obj, kSpvDecNonUniform);
+    nonuniform(tex_obj, tid32);
     uint32_t smp_ptr = spv.alloc_id();
     spv.emit_op(65, {spv.type_pointer(kSpvStorageUniformConstant, t_sampler), smp_ptr, var_samplers, sid32});
-    spv.add_decorate(smp_ptr, kSpvDecNonUniform);
+    nonuniform(smp_ptr, sid32);
     uint32_t smp_obj = spv.alloc_id();
     spv.emit_op(61, {t_sampler, smp_obj, smp_ptr});
-    spv.add_decorate(smp_obj, kSpvDecNonUniform);
+    nonuniform(smp_obj, sid32);
     uint32_t si = spv.alloc_id();
     spv.emit_op(86 /* OpSampledImage */, {t_sampled_imgcube, si, tex_obj, smp_obj});
-    spv.add_decorate(si, kSpvDecNonUniform);
+    nonuniform(si, tid32, sid32);
     const uint32_t dir = get_val(inst.args[di]);
     uint32_t c[3];
     for (uint32_t k = 0; k < 3; ++k) {
@@ -615,25 +705,23 @@ bool AirLowering::call_sample_compare_depth_cube(const AirInst& inst, const std:
         fail_reason = "sample_compare_depth_cube with a bias or a level above 0: " + cname;
         return true;
     }
-    uint32_t tid32 = emit_slot32(get_val(inst.args[0]), kTexGpuIdBase);
-    spv.add_decorate(tid32, kSpvDecNonUniform);
-    uint32_t sid32 = emit_slot32(get_val(inst.args[1]), kSmpGpuIdBase);
-    spv.add_decorate(sid32, kSpvDecNonUniform);
+    uint32_t tid32 = emit_handle_slot(inst.args[0], kTexGpuIdBase);
+    uint32_t sid32 = emit_handle_slot(inst.args[1], kSmpGpuIdBase);
     uint32_t tex_ptr = spv.alloc_id();
     spv.emit_op(65, {spv.type_pointer(kSpvStorageUniformConstant, t_imgcube_depth), tex_ptr, var_texcube_depth, tid32});
-    spv.add_decorate(tex_ptr, kSpvDecNonUniform);
+    nonuniform(tex_ptr, tid32);
     uint32_t tex_obj = spv.alloc_id();
     spv.emit_op(61, {t_imgcube_depth, tex_obj, tex_ptr});
-    spv.add_decorate(tex_obj, kSpvDecNonUniform);
+    nonuniform(tex_obj, tid32);
     uint32_t smp_ptr = spv.alloc_id();
     spv.emit_op(65, {spv.type_pointer(kSpvStorageUniformConstant, t_sampler), smp_ptr, var_cmp_samplers, sid32});
-    spv.add_decorate(smp_ptr, kSpvDecNonUniform);
+    nonuniform(smp_ptr, sid32);
     uint32_t smp_obj = spv.alloc_id();
     spv.emit_op(61, {t_sampler, smp_obj, smp_ptr});
-    spv.add_decorate(smp_obj, kSpvDecNonUniform);
+    nonuniform(smp_obj, sid32);
     uint32_t si = spv.alloc_id();
     spv.emit_op(86 /* OpSampledImage */, {t_sampled_imgcube_depth, si, tex_obj, smp_obj});
-    spv.add_decorate(si, kSpvDecNonUniform);
+    nonuniform(si, tid32, sid32);
     const uint32_t dir = get_val(inst.args[di]);
     uint32_t c[3];
     for (uint32_t k = 0; k < 3; ++k) {
@@ -660,7 +748,7 @@ bool AirLowering::call_sample_compare_depth_cube(const AirInst& inst, const std:
     if (inst.explicit_type < mod.types.size() && mod.types[inst.explicit_type].kind == AirType::Struct) {
         const auto& st = mod.types[inst.explicit_type];
         uint32_t ret_st = map_type(inst.explicit_type);
-        std::vector<uint32_t> fields{ret_st, spv.alloc_id()};
+        Words fields{ret_st, spv.alloc_id()};
         for (size_t mi = 0; mi < st.elems.size(); ++mi) {
             uint32_t m_spv = map_type(st.elems[mi]);
             uint32_t m_val = spv.const_null(m_spv);
@@ -702,31 +790,27 @@ bool AirLowering::call_sample_texture_2d(const AirInst& inst, const std::string&
             return true;
         }
     }
-    uint32_t tex_h = get_val(inst.args[0]);
-    uint32_t smp_h = get_val(inst.args[1]);
     uint32_t uv = get_val(inst.args[2]);
-    uint32_t tid32 = emit_slot32(tex_h, kTexGpuIdBase);
-    spv.add_decorate(tid32, kSpvDecNonUniform);
-    uint32_t sid32 = emit_slot32(smp_h, kSmpGpuIdBase);
-    spv.add_decorate(sid32, kSpvDecNonUniform);
+    uint32_t tid32 = emit_handle_slot(inst.args[0], kTexGpuIdBase);
+    uint32_t sid32 = emit_handle_slot(inst.args[1], kSmpGpuIdBase);
 
     const Tex2DView view = tex2d_view_for(cname);  // an integer texture: the integer view of binding 0
     uint32_t tex_ptr = spv.alloc_id();
     spv.emit_op(65, {spv.type_pointer(kSpvStorageUniformConstant, view.img_t), tex_ptr, view.var, tid32});
-    spv.add_decorate(tex_ptr, kSpvDecNonUniform);
+    nonuniform(tex_ptr, tid32);
     uint32_t tex_obj = spv.alloc_id();
     spv.emit_op(61, {view.img_t, tex_obj, tex_ptr});
-    spv.add_decorate(tex_obj, kSpvDecNonUniform);
+    nonuniform(tex_obj, tid32);
     uint32_t smp_ptr = spv.alloc_id();
     spv.emit_op(65, {spv.type_pointer(kSpvStorageUniformConstant, t_sampler), smp_ptr, var_samplers, sid32});
-    spv.add_decorate(smp_ptr, kSpvDecNonUniform);
+    nonuniform(smp_ptr, sid32);
     uint32_t smp_obj = spv.alloc_id();
     spv.emit_op(61, {t_sampler, smp_obj, smp_ptr});
-    spv.add_decorate(smp_obj, kSpvDecNonUniform);
+    nonuniform(smp_obj, sid32);
 
     uint32_t si = spv.alloc_id();
     spv.emit_op(86 /* OpSampledImage */, {view.is_int ? spv.type_sampled_image(view.img_t) : t_sampled_img, si, tex_obj, smp_obj});
-    spv.add_decorate(si, kSpvDecNonUniform);
+    nonuniform(si, tid32, sid32);
     // Append slice 0 (or args[3]) to make vec3 UVW for arrayed 2D image
     uint32_t u0 = 0, v0 = 0;
     if (is_1d) {
@@ -774,7 +858,7 @@ bool AirLowering::call_sample_texture_2d(const AirInst& inst, const std::string&
         return true;
     }
     const uint32_t raw = view.is_int ? spv.alloc_id() : col;
-    std::vector<uint32_t> sop{view.is_int ? view.texel_t : t_v4f32, raw, si, uvw};
+    Words sop{view.is_int ? view.texel_t : t_v4f32, raw, si, uvw};
     sop.insert(sop.end(), sl.ops.begin(), sl.ops.end());
     spv.emit_op(sl.opcode, sop);
     if (view.is_int) spv.emit_op(124 /* OpBitcast */, {t_v4f32, col, raw});
@@ -782,7 +866,7 @@ bool AirLowering::call_sample_texture_2d(const AirInst& inst, const std::string&
         uint32_t ret_st = map_type(inst.explicit_type);
         if (inst.explicit_type < mod.types.size() && mod.types[inst.explicit_type].kind == AirType::Struct) {
             const auto& st = mod.types[inst.explicit_type];
-            std::vector<uint32_t> fields{ret_st, spv.alloc_id()};
+            Words fields{ret_st, spv.alloc_id()};
             if (!st.elems.empty()) {
                 uint32_t m0_air = st.elems[0];
                 uint32_t m0_spv = map_type(m0_air);
@@ -794,8 +878,7 @@ bool AirLowering::call_sample_texture_2d(const AirInst& inst, const std::string&
                             m0_val = spv.alloc_id();
                             spv.emit_op(115 /* OpFConvert */, {m0_spv, m0_val, c_v4f});
                         } else if (mod.types[m0t.elems[0]].kind == AirType::Int) {
-                            m0_val = spv.alloc_id();
-                            spv.emit_op(124 /* OpBitcast */, {m0_spv, m0_val, c_v4f});
+                            m0_val = int_texel(m0_spv, mod.types[m0t.elems[0]].bits, c_v4f);
                         }
                     } else if (m0t.kind == AirType::Float || m0t.kind == AirType::Half) {  // a depth: the red channel
                         m0_val = spv.alloc_id();
@@ -862,7 +945,7 @@ bool AirLowering::call_calculate_lod(const AirInst& inst, const std::string& cna
         if (inst.explicit_type < mod.types.size() && mod.types[inst.explicit_type].kind == AirType::Struct) {
             const auto& st = mod.types[inst.explicit_type];
             const uint32_t ret_st = map_type(inst.explicit_type);
-            std::vector<uint32_t> fields{ret_st, spv.alloc_id()};
+            Words fields{ret_st, spv.alloc_id()};
             for (size_t mi = 0; mi < st.elems.size(); ++mi) {
                 const uint32_t m_spv = map_type(st.elems[mi]);
                 uint32_t m_val = spv.const_null(m_spv);
@@ -919,26 +1002,24 @@ bool AirLowering::call_calculate_lod(const AirInst& inst, const std::string& cna
     if (ci >= inst.args.size()) return false;
 
     spv.add_capability(50 /* ImageQuery */);
-    const uint32_t tid32 = emit_slot32(get_val(inst.args[0]), kTexGpuIdBase);
-    spv.add_decorate(tid32, kSpvDecNonUniform);
-    const uint32_t sid32 = emit_slot32(get_val(inst.args[1]), kSmpGpuIdBase);
-    spv.add_decorate(sid32, kSpvDecNonUniform);
+    const uint32_t tid32 = emit_handle_slot(inst.args[0], kTexGpuIdBase);
+    const uint32_t sid32 = emit_handle_slot(inst.args[1], kSmpGpuIdBase);
 
     const uint32_t tex_ptr = spv.alloc_id();
     spv.emit_op(65, {spv.type_pointer(kSpvStorageUniformConstant, img_t), tex_ptr, img_var, tid32});
-    spv.add_decorate(tex_ptr, kSpvDecNonUniform);
+    nonuniform(tex_ptr, tid32);
     const uint32_t tex_obj = spv.alloc_id();
     spv.emit_op(61, {img_t, tex_obj, tex_ptr});
-    spv.add_decorate(tex_obj, kSpvDecNonUniform);
+    nonuniform(tex_obj, tid32);
     const uint32_t smp_ptr = spv.alloc_id();
     spv.emit_op(65, {spv.type_pointer(kSpvStorageUniformConstant, t_sampler), smp_ptr, var_samplers, sid32});
-    spv.add_decorate(smp_ptr, kSpvDecNonUniform);
+    nonuniform(smp_ptr, sid32);
     const uint32_t smp_obj = spv.alloc_id();
     spv.emit_op(61, {t_sampler, smp_obj, smp_ptr});
-    spv.add_decorate(smp_obj, kSpvDecNonUniform);
+    nonuniform(smp_obj, sid32);
     const uint32_t si = spv.alloc_id();
     spv.emit_op(86 /* OpSampledImage */, {si_t, si, tex_obj, smp_obj});
-    spv.add_decorate(si, kSpvDecNonUniform);
+    nonuniform(si, tid32, sid32);
 
     uint32_t coord = 0;
     if (is_1d) {
@@ -958,7 +1039,7 @@ bool AirLowering::call_calculate_lod(const AirInst& inst, const std::string& cna
             coord = cv;
         } else {
             const uint32_t elem_t = is_half ? map_type(mod.types[ct_id].elems[0]) : t_f32;
-            std::vector<uint32_t> ops{vec_t, spv.alloc_id()};
+            Words ops{vec_t, spv.alloc_id()};
             for (uint32_t k = 0; k < need; ++k) {
                 uint32_t c = spv.const_f32(0.0f);
                 if (k < src_elems) {
@@ -1002,6 +1083,9 @@ void AirLowering::set_tex_vector_result(const AirInst& inst, uint32_t c_v4f) {
             v4_t = spv.type_vector(map_type(mod.types[rt_air].elems[0]), 4);
             v4 = spv.alloc_id();
             spv.emit_op(124 /* OpBitcast */, {v4_t, v4, c_v4f});
+        } else if (et.kind == AirType::Int && et.bits < 32) {
+            v4_t = spv.type_vector(map_type(mod.types[rt_air].elems[0]), 4);
+            v4 = int_texel(v4_t, et.bits, c_v4f);
         } else if (et.kind == AirType::Half) {
             v4_t = spv.type_vector(map_type(mod.types[rt_air].elems[0]), 4);
             v4 = spv.alloc_id();
@@ -1010,7 +1094,7 @@ void AirLowering::set_tex_vector_result(const AirInst& inst, uint32_t c_v4f) {
         if (n >= 2 && n < 4) {
             type = map_type(rt_air);
             id = spv.alloc_id();
-            std::vector<uint32_t> ops{type, id, v4, v4};
+            Words ops{type, id, v4, v4};
             for (uint32_t i = 0; i < n; ++i) ops.push_back(i);
             spv.emit_op(79 /* OpVectorShuffle */, ops);
         } else {
@@ -1049,10 +1133,8 @@ bool AirLowering::call_read_texture_2d(const AirInst& inst, const std::string& c
           inst.args.size() >= 2)) {
         return false;
     }
-    uint32_t tex_h = get_val(inst.args[0]);
     uint32_t xy = texel_coord(inst.args[1]);
-    uint32_t tid32 = emit_slot32(tex_h, kTexGpuIdBase);
-    spv.add_decorate(tid32, kSpvDecNonUniform);
+    uint32_t tid32 = emit_handle_slot(inst.args[0], kTexGpuIdBase);
     // air.read_texture_1d (Global cs Main_000045d4, CACAO's texture1d<uint> g_LoadCounter): a scalar coordinate; 1D
     // textures are 2D images of height 1. air.read_texture_2d_ms: multisampled textures are created single-sampled
     // (MSAA is not implemented; the game creates none), so every sample reads the texel itself (cache v59).
@@ -1085,10 +1167,10 @@ bool AirLowering::call_read_texture_2d(const AirInst& inst, const std::string& c
         const uint32_t simg_var = is_sint ? var_simg_s : (is_uint ? var_simg_u : var_simg_f);
         uint32_t img_ptr = spv.alloc_id();
         spv.emit_op(65, {spv.type_pointer(kSpvStorageUniformConstant, simg_t), img_ptr, simg_var, tid32});
-        spv.add_decorate(img_ptr, kSpvDecNonUniform);
+        nonuniform(img_ptr, tid32);
         uint32_t img_obj = spv.alloc_id();
         spv.emit_op(61, {simg_t, img_obj, img_ptr});
-        spv.add_decorate(img_obj, kSpvDecNonUniform);
+        nonuniform(img_obj, tid32);
         if (is_sint || is_uint) {
             uint32_t icol = spv.alloc_id();
             uint32_t iv_t = spv.type_vector(is_sint ? t_i32 : t_u32, 4);
@@ -1101,10 +1183,10 @@ bool AirLowering::call_read_texture_2d(const AirInst& inst, const std::string& c
         const Tex2DView view = tex2d_view_for(cname);
         uint32_t tex_ptr = spv.alloc_id();
         spv.emit_op(65, {spv.type_pointer(kSpvStorageUniformConstant, view.img_t), tex_ptr, view.var, tid32});
-        spv.add_decorate(tex_ptr, kSpvDecNonUniform);
+        nonuniform(tex_ptr, tid32);
         uint32_t tex_obj = spv.alloc_id();
         spv.emit_op(61, {view.img_t, tex_obj, tex_ptr});
-        spv.add_decorate(tex_obj, kSpvDecNonUniform);
+        nonuniform(tex_obj, tid32);
         uint32_t lod_arg = (cname.find("array") != std::string::npos) ? 3u : 2u;
         uint32_t lod = spv.const_u32(0);
         if (inst.args.size() > lod_arg && !is_ms) {
@@ -1127,7 +1209,7 @@ bool AirLowering::call_read_texture_2d(const AirInst& inst, const std::string& c
         uint32_t ret_st = map_type(inst.explicit_type);
         if (inst.explicit_type < mod.types.size() && mod.types[inst.explicit_type].kind == AirType::Struct) {
             const auto& st = mod.types[inst.explicit_type];
-            std::vector<uint32_t> fields{ret_st, spv.alloc_id()};
+            Words fields{ret_st, spv.alloc_id()};
             if (!st.elems.empty()) {
                 uint32_t m0_air = st.elems[0];
                 uint32_t m0_spv = map_type(m0_air);
@@ -1139,8 +1221,7 @@ bool AirLowering::call_read_texture_2d(const AirInst& inst, const std::string& c
                             m0_val = spv.alloc_id();
                             spv.emit_op(115 /* OpFConvert */, {m0_spv, m0_val, c_v4f});
                         } else if (mod.types[m0t.elems[0]].kind == AirType::Int) {
-                            m0_val = spv.alloc_id();
-                            spv.emit_op(124 /* OpBitcast */, {m0_spv, m0_val, c_v4f});
+                            m0_val = int_texel(m0_spv, mod.types[m0t.elems[0]].bits, c_v4f);
                         }
                     } else if (m0t.kind == AirType::Float || m0t.kind == AirType::Half) {  // a depth: the red channel
                         m0_val = spv.alloc_id();
@@ -1203,15 +1284,13 @@ bool AirLowering::call_write_texture(const AirInst& inst, const std::string& cna
         fail_reason = "Texture write to a mip level other than 0: " + cname;
         return true;
     }
-    uint32_t tex_h = get_val(inst.args[0]);
-    uint32_t tid32 = emit_slot32(tex_h, kTexGpuIdBase);
-    spv.add_decorate(tid32, kSpvDecNonUniform);
+    uint32_t tid32 = emit_handle_slot(inst.args[0], kTexGpuIdBase);
     uint32_t img_ptr = spv.alloc_id();
     spv.emit_op(65 /* OpAccessChain */, {spv.type_pointer(kSpvStorageUniformConstant, img_t), img_ptr, img_var, tid32});
-    spv.add_decorate(img_ptr, kSpvDecNonUniform);
+    nonuniform(img_ptr, tid32);
     uint32_t img = spv.alloc_id();
     spv.emit_op(61 /* OpLoad */, {img_t, img, img_ptr});
-    spv.add_decorate(img, kSpvDecNonUniform);
+    nonuniform(img, tid32);
     uint32_t xyz = 0;
     if (is_3d) {
         xyz = texel_coord(inst.args[1]);
@@ -1284,29 +1363,25 @@ bool AirLowering::call_gather_texture_2d(const AirInst& inst, const std::string&
         fail_reason = "Unsupported gather (non-constant component)";
         return true;
     }
-    uint32_t tex_h = get_val(inst.args[0]);
-    uint32_t smp_h = get_val(inst.args[1]);
-    uint32_t tid32 = emit_slot32(tex_h, kTexGpuIdBase);
-    spv.add_decorate(tid32, kSpvDecNonUniform);
-    uint32_t sid32 = emit_slot32(smp_h, kSmpGpuIdBase);
-    spv.add_decorate(sid32, kSpvDecNonUniform);
+    uint32_t tid32 = emit_handle_slot(inst.args[0], kTexGpuIdBase);
+    uint32_t sid32 = emit_handle_slot(inst.args[1], kSmpGpuIdBase);
     const Tex2DView view = tex2d_view_for(cname);
     uint32_t tex_ptr = spv.alloc_id();
     spv.emit_op(65, {spv.type_pointer(kSpvStorageUniformConstant, view.img_t), tex_ptr, view.var, tid32});
-    spv.add_decorate(tex_ptr, kSpvDecNonUniform);
+    nonuniform(tex_ptr, tid32);
     uint32_t tex_obj = spv.alloc_id();
     spv.emit_op(61, {view.img_t, tex_obj, tex_ptr});
-    spv.add_decorate(tex_obj, kSpvDecNonUniform);
+    nonuniform(tex_obj, tid32);
     uint32_t smp_ptr = spv.alloc_id();
     spv.emit_op(65, {spv.type_pointer(kSpvStorageUniformConstant, t_sampler), smp_ptr, var_samplers, sid32});
-    spv.add_decorate(smp_ptr, kSpvDecNonUniform);
+    nonuniform(smp_ptr, sid32);
     uint32_t smp_obj = spv.alloc_id();
     spv.emit_op(61, {t_sampler, smp_obj, smp_ptr});
-    spv.add_decorate(smp_obj, kSpvDecNonUniform);
+    nonuniform(smp_obj, sid32);
     uint32_t si = spv.alloc_id();
     spv.emit_op(86 /* OpSampledImage */,
                 {view.is_int ? spv.type_sampled_image(view.img_t) : t_sampled_img, si, tex_obj, smp_obj});
-    spv.add_decorate(si, kSpvDecNonUniform);
+    nonuniform(si, tid32, sid32);
     uint32_t uv = get_val(inst.args[2]);
     uint32_t u0 = spv.alloc_id(), v0 = spv.alloc_id();
     spv.emit_op(81, {t_f32, u0, uv, 0});
@@ -1336,7 +1411,7 @@ bool AirLowering::call_gather_texture_2d(const AirInst& inst, const std::string&
     if (inst.explicit_type < mod.types.size() && mod.types[inst.explicit_type].kind == AirType::Struct &&
         !mod.types[inst.explicit_type].elems.empty()) {
         const auto& st = mod.types[inst.explicit_type];
-        std::vector<uint32_t> fields{ret_st, spv.alloc_id()};
+        Words fields{ret_st, spv.alloc_id()};
         uint32_t m0 = map_type(st.elems[0]);
         uint32_t c0 = col;
         if (m0 != t_v4f32) {
@@ -1369,15 +1444,13 @@ bool AirLowering::call_texture_levels_2d(const AirInst& inst, const std::string&
         return false;
     }
     spv.add_capability(50 /* ImageQuery */);
-    uint32_t tex_h = get_val(inst.args[0]);
-    uint32_t tid32 = emit_slot32(tex_h, kTexGpuIdBase);
-    spv.add_decorate(tid32, kSpvDecNonUniform);
+    uint32_t tid32 = emit_handle_slot(inst.args[0], kTexGpuIdBase);
     uint32_t tex_ptr = spv.alloc_id();
     spv.emit_op(65, {spv.type_pointer(kSpvStorageUniformConstant, t_img2d_arr), tex_ptr, var_textures, tid32});
-    spv.add_decorate(tex_ptr, kSpvDecNonUniform);
+    nonuniform(tex_ptr, tid32);
     uint32_t tex_obj = spv.alloc_id();
     spv.emit_op(61, {t_img2d_arr, tex_obj, tex_ptr});
-    spv.add_decorate(tex_obj, kSpvDecNonUniform);
+    nonuniform(tex_obj, tid32);
     uint32_t res = spv.alloc_id();
     spv.emit_op(106 /* OpImageQueryLevels */, {t_u32, res, tex_obj});
     mod.values[inst.val_idx].spv_id = res;
@@ -1393,15 +1466,13 @@ bool AirLowering::call_texture_size_2d(const AirInst& inst, const std::string& c
         return false;
     }
     spv.add_capability(50 /* ImageQuery */);
-    uint32_t tex_h = get_val(inst.args[0]);
-    uint32_t tid32 = emit_slot32(tex_h, kTexGpuIdBase);
-    spv.add_decorate(tid32, kSpvDecNonUniform);
+    uint32_t tid32 = emit_handle_slot(inst.args[0], kTexGpuIdBase);
     uint32_t tex_ptr = spv.alloc_id();
     spv.emit_op(65, {spv.type_pointer(kSpvStorageUniformConstant, t_img2d_arr), tex_ptr, var_textures, tid32});
-    spv.add_decorate(tex_ptr, kSpvDecNonUniform);
+    nonuniform(tex_ptr, tid32);
     uint32_t tex_obj = spv.alloc_id();
     spv.emit_op(61, {t_img2d_arr, tex_obj, tex_ptr});
-    spv.add_decorate(tex_obj, kSpvDecNonUniform);
+    nonuniform(tex_obj, tid32);
     uint32_t lod = spv.const_u32(0);
     if (inst.args.size() > 1) {
         uint32_t lt = mod.values[inst.args[1]].type_id;
@@ -1433,14 +1504,13 @@ bool AirLowering::call_texture_size_3d(const AirInst& inst, const std::string& c
         return false;
     }
     spv.add_capability(50 /* ImageQuery */);
-    uint32_t tid32 = emit_slot32(get_val(inst.args[0]), kTexGpuIdBase);
-    spv.add_decorate(tid32, kSpvDecNonUniform);
+    uint32_t tid32 = emit_handle_slot(inst.args[0], kTexGpuIdBase);
     uint32_t tex_ptr = spv.alloc_id();
     spv.emit_op(65, {spv.type_pointer(kSpvStorageUniformConstant, img_t), tex_ptr, img_var, tid32});
-    spv.add_decorate(tex_ptr, kSpvDecNonUniform);
+    nonuniform(tex_ptr, tid32);
     uint32_t tex_obj = spv.alloc_id();
     spv.emit_op(61, {img_t, tex_obj, tex_ptr});
-    spv.add_decorate(tex_obj, kSpvDecNonUniform);
+    nonuniform(tex_obj, tid32);
     uint32_t lod = spv.const_u32(0);
     if (inst.args.size() > 1) {
         uint32_t lt = mod.values[inst.args[1]].type_id;
@@ -1467,14 +1537,13 @@ bool AirLowering::call_texture_levels_3d(const AirInst& inst, const std::string&
         return false;
     }
     spv.add_capability(50 /* ImageQuery */);
-    uint32_t tid32 = emit_slot32(get_val(inst.args[0]), kTexGpuIdBase);
-    spv.add_decorate(tid32, kSpvDecNonUniform);
+    uint32_t tid32 = emit_handle_slot(inst.args[0], kTexGpuIdBase);
     uint32_t tex_ptr = spv.alloc_id();
     spv.emit_op(65, {spv.type_pointer(kSpvStorageUniformConstant, img_t), tex_ptr, img_var, tid32});
-    spv.add_decorate(tex_ptr, kSpvDecNonUniform);
+    nonuniform(tex_ptr, tid32);
     uint32_t tex_obj = spv.alloc_id();
     spv.emit_op(61, {img_t, tex_obj, tex_ptr});
-    spv.add_decorate(tex_obj, kSpvDecNonUniform);
+    nonuniform(tex_obj, tid32);
     uint32_t res = spv.alloc_id();
     spv.emit_op(106 /* OpImageQueryLevels */, {t_u32, res, tex_obj});
     mod.values[inst.val_idx].spv_id = res;
@@ -1511,12 +1580,11 @@ bool AirLowering::call_texture_atomic_2d(const AirInst& inst, const std::string&
         fail_reason = "Unsupported call " + cname + " (argc=" + std::to_string(inst.args.size()) + ")";
         return true;
     }
-    uint32_t tid32 = emit_slot32(get_val(inst.args[0]), kTexGpuIdBase);
-    spv.add_decorate(tid32, kSpvDecNonUniform);
+    uint32_t tid32 = emit_handle_slot(inst.args[0], kTexGpuIdBase);
     uint32_t img_ptr = spv.alloc_id();
     spv.emit_op(65 /* OpAccessChain */, {spv.type_pointer(kSpvStorageUniformConstant, is_3d ? t_simg3d_r32u : t_simg_r32u),
                                          img_ptr, is_3d ? var_simg3d_r32u : var_simg_r32u, tid32});
-    spv.add_decorate(img_ptr, kSpvDecNonUniform);
+    nonuniform(img_ptr, tid32);
     uint32_t xyz = 0;
     if (is_3d) {
         xyz = get_val(inst.args[1]);
@@ -1533,7 +1601,7 @@ bool AirLowering::call_texture_atomic_2d(const AirInst& inst, const std::string&
     xyz = write_coord(xyz);
     spv.emit_op(60 /* OpImageTexelPointer */, {spv.type_pointer(11 /* Image */, t_u32), texel, img_ptr, xyz,
                                                spv.const_u32(0)});
-    spv.add_decorate(texel, kSpvDecNonUniform);
+    nonuniform(texel, tid32);
     uint32_t v = get_val(inst.args[val_arg]);
     const AirValue& vv = mod.values[inst.args[val_arg]];
     if (vv.type_id < mod.types.size() && mod.types[vv.type_id].kind == AirType::Vector) {
@@ -1574,12 +1642,11 @@ bool AirLowering::call_texture_atomic64_2d(const AirInst& inst, const std::strin
         fail_reason = "Unsupported call " + cname + " (argc=" + std::to_string(inst.args.size()) + ")";
         return true;
     }
-    uint32_t tid32 = emit_slot32(get_val(inst.args[0]), kTexGpuIdBase);
-    spv.add_decorate(tid32, kSpvDecNonUniform);
+    uint32_t tid32 = emit_handle_slot(inst.args[0], kTexGpuIdBase);
     uint32_t img_ptr = spv.alloc_id();
     spv.emit_op(65 /* OpAccessChain */, {spv.type_pointer(kSpvStorageUniformConstant, t_simg_r64u), img_ptr,
                                          var_simg_r64u, tid32});
-    spv.add_decorate(img_ptr, kSpvDecNonUniform);
+    nonuniform(img_ptr, tid32);
     uint32_t xy = get_val(inst.args[1]);
     uint32_t x = spv.alloc_id(), y = spv.alloc_id();
     spv.emit_op(81 /* OpCompositeExtract */, {t_u32, x, xy, 0});
@@ -1591,7 +1658,7 @@ bool AirLowering::call_texture_atomic64_2d(const AirInst& inst, const std::strin
     uint32_t texel = spv.alloc_id();
     spv.emit_op(60 /* OpImageTexelPointer */, {spv.type_pointer(11 /* Image */, t_u64), texel, img_ptr, xyz,
                                                spv.const_u32(0)});
-    spv.add_decorate(texel, kSpvDecNonUniform);
+    nonuniform(texel, tid32);
     // The value: an i64, or the texel vector <4 x i64> whose first element is the value.
     uint32_t v = get_val(inst.args[val_arg]);
     const AirValue& vv = mod.values[inst.args[val_arg]];
@@ -1616,7 +1683,7 @@ bool AirLowering::call_texture_atomic64_2d(const AirInst& inst, const std::strin
         if (rk < mod.types.size() && mod.types[rk].kind == AirType::Vector) {
             const uint32_t z = spv.const_u64(0);
             res = spv.alloc_id();
-            std::vector<uint32_t> ops{rt, res, old};
+            Words ops{rt, res, old};
             for (size_t k = 1; k < mod.types[rk].count; ++k) ops.push_back(z);
             spv.emit_op(80 /* OpCompositeConstruct */, ops);
         } else if (rt != t_u64) {
@@ -1640,6 +1707,7 @@ bool AirLowering::call_texture_buffer_width(const AirInst& inst, const std::stri
     }
     uint32_t slot = spv.alloc_id();
     emit_slot64(slot, get_val(inst.args[0]), kTexGpuIdBase);
+    if (!uniform_value(inst.args[0], 0)) tb_slot_varies = true;
     uint32_t pcp = spv.alloc_id();
     spv.emit_op(65 /* OpAccessChain */, {spv.type_pointer(kSpvStoragePushConstant, t_u64), pcp, var_pc, spv.const_u32(4)});
     uint32_t tbl = spv.alloc_id();
@@ -1720,6 +1788,7 @@ bool AirLowering::call_texture_buffer(const AirInst& inst, const std::string& cn
     // Table entry.
     uint32_t slot = spv.alloc_id();
     emit_slot64(slot, get_val(inst.args[0]), kTexGpuIdBase);
+    if (!uniform_value(inst.args[0], 0)) tb_slot_varies = true;
     uint32_t pcp = spv.alloc_id();
     spv.emit_op(65 /* OpAccessChain */, {spv.type_pointer(kSpvStoragePushConstant, t_u64), pcp, var_pc, u32c(4)});
     uint32_t tbl = spv.alloc_id();
@@ -1946,9 +2015,9 @@ void AirLowering::emit_tb_view_read_fn(bool storage, uint32_t k) {
     const uint32_t ptr = spv.alloc_id(), img = spv.alloc_id();
     spv.emit_op(65 /* OpAccessChain */, {spv.type_pointer(kSpvStorageUniformConstant, t_img), ptr,
                                          storage ? var_sbuf[k] : var_tbuf[k], slot});
-    spv.add_decorate(ptr, kSpvDecNonUniform);
+    if (tb_slot_varies) spv.add_decorate(ptr, kSpvDecNonUniform);
     spv.emit_op(61 /* OpLoad */, {t_img, img, ptr});
-    spv.add_decorate(img, kSpvDecNonUniform);
+    if (tb_slot_varies) spv.add_decorate(img, kSpvDecNonUniform);
     const uint32_t c = spv.alloc_id();
     spv.emit_op(169 /* OpSelect */, {t_u32, c, inb, coord, spv.const_u32(0)});
     const uint32_t texel_t = k == 0 ? t_v4f32 : k == 1 ? t_v4u32 : spv.type_vector(t_i32, 4);
@@ -1982,9 +2051,9 @@ void AirLowering::emit_tb_view_write_fn(uint32_t k) {
     spv.add_label_id(l_do);
     const uint32_t ptr = spv.alloc_id(), img = spv.alloc_id();
     spv.emit_op(65 /* OpAccessChain */, {spv.type_pointer(kSpvStorageUniformConstant, t_sbuf[k]), ptr, var_sbuf[k], slot});
-    spv.add_decorate(ptr, kSpvDecNonUniform);
+    if (tb_slot_varies) spv.add_decorate(ptr, kSpvDecNonUniform);
     spv.emit_op(61 /* OpLoad */, {t_sbuf[k], img, ptr});
-    spv.add_decorate(img, kSpvDecNonUniform);
+    if (tb_slot_varies) spv.add_decorate(img, kSpvDecNonUniform);
     uint32_t texel = bits;
     if (k != 1) {
         texel = spv.alloc_id();
@@ -2033,10 +2102,10 @@ void AirLowering::emit_tb_fetch_fn(uint32_t k) {
     spv.add_label_id(l_nat);
     uint32_t ptr = spv.alloc_id();
     spv.emit_op(65 /* OpAccessChain */, {spv.type_pointer(kSpvStorageUniformConstant, t_tbuf[k]), ptr, var_tbuf[k], slot});
-    spv.add_decorate(ptr, kSpvDecNonUniform);
+    if (tb_slot_varies) spv.add_decorate(ptr, kSpvDecNonUniform);
     uint32_t img = spv.alloc_id();
     spv.emit_op(61 /* OpLoad */, {t_tbuf[k], img, ptr});
-    spv.add_decorate(img, kSpvDecNonUniform);
+    if (tb_slot_varies) spv.add_decorate(img, kSpvDecNonUniform);
     uint32_t c = spv.alloc_id();
     spv.emit_op(169 /* OpSelect */, {t_u32, c, inb, coord, spv.const_u32(0)});
     const uint32_t fetch_t = k == 0 ? t_v4f32 : k == 1 ? t_v4u32 : spv.type_vector(t_i32, 4);
@@ -2399,7 +2468,7 @@ void AirLowering::emit_tb_write_fn() {
 // writes and for reads of a texture it writes too.
 void AirLowering::declare_texture_buffers() {
     if (!texel_buffer_views()) return;
-    bool atomics = false;
+    bool atomics[2] = {false, false};  // on float, on integer texture buffers
     auto name_of = [&](const AirInst& ins) -> const std::string* {
         if (ins.rec_code != 34 /* CALL */ || ins.callee_val_idx >= mod.values.size() || ins.args.empty()) return nullptr;
         return &mod.values[ins.callee_val_idx].name;
@@ -2409,11 +2478,14 @@ void AirLowering::declare_texture_buffers() {
         if (!n) continue;
         const bool atomic = n->rfind("air.atomic_", 0) == 0 && n->find("_explicit_texture_buffer_1d") != std::string::npos;
         if (atomic || n->rfind("air.write_texture_buffer_1d", 0) == 0) tb_written.insert(ins.args[0]);
-        atomics |= atomic;
+        if (atomic) atomics[n->find(".u.") != std::string::npos || n->find(".s.") != std::string::npos ? 1 : 0] = true;
     }
     // Atomics stay on device addresses, so every other access of a texture the shader writes stays with them: the two
-    // ways are not ordered against each other within a dispatch.
-    const bool storage = texel_buffer_writes() && !atomics;
+    // ways are not ordered against each other within a dispatch. A texture has one component type, so this holds only for
+    // the accesses of the atomics' own kind: Niagara's simulations count their particles with one integer atomic and
+    // write the particles themselves as floats.
+    const bool storage[3] = {texel_buffer_writes() && !atomics[0], texel_buffer_writes() && !atomics[1],
+                             texel_buffer_writes() && !atomics[1]};
     bool want[3] = {false, false, false}, want_s[3] = {false, false, false}, rw_reads = false;
     for (const auto& ins : mod.insts) {
         const std::string* n = name_of(ins);
@@ -2431,8 +2503,9 @@ void AirLowering::declare_texture_buffers() {
     // use device addresses throughout, as they always did without complete views.
     if (!texel_views_complete() && !tb_written.empty()) return;
     const bool coherent = has_tex_fence || rw_reads;
-    if (!storage && tb_written.empty()) {
-        for (uint32_t k = 0; k < 3; ++k) want[k] |= want_s[k];
+    for (uint32_t k = 0; k < 3; ++k) {
+        if (!storage[k] && tb_written.empty()) want[k] |= want_s[k];
+        want_s[k] &= storage[k];
     }
     // access::read textures (want): Metal does not let the shader's own writes reach them, so the texture cache is
     // right for them in a shader that writes others, too. Niagara's kernels read that way 60 times for each read of
@@ -2457,7 +2530,7 @@ void AirLowering::declare_texture_buffers() {
             if (want[k]) declare(false, k);
         }
     }
-    if (storage && (want_s[0] || want_s[1] || want_s[2])) {
+    if (want_s[0] || want_s[1] || want_s[2]) {
         spv.add_capability(47 /* ImageBuffer */);
         spv.add_capability(55 /* StorageImageReadWithoutFormat */);
         spv.add_capability(56 /* StorageImageWriteWithoutFormat */);

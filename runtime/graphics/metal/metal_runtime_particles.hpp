@@ -75,7 +75,7 @@ enum class KernelKind : uint8_t {
     EffectStep,   // RE Engine: emits or moves the particles of one effect
 };
 // A change of what kernel_kind() answers: the function index (FunctionRecord::kind) is started anew.
-constexpr int kKernelKindVersion = 2;
+constexpr int kKernelKindVersion = 3;
 // RE Engine's kernels by their function's name.
 inline KernelKind effect_kernel_named(const std::string& name) {
     if (name == "InitializeParticleItemCS") return KernelKind::EffectStart;
@@ -96,6 +96,13 @@ inline KernelKind kernel_kind(const uint8_t* bitcode, size_t size) {
     }
     return KernelKind::None;
 }
+// With the function's name. Unreal Engine 5 can have its shaders made by Apple's Metal shader converter (RoboCop: Rogue City):
+// then no argument has a name, but the function keeps the one it had in HLSL, with its size and checksum behind it.
+inline KernelKind kernel_kind(const std::string& name, const uint8_t* bitcode, size_t size) {
+    return name.rfind("SimulateMainComputeCS", 0) == 0 ? KernelKind::Particles : kernel_kind(bitcode, size);
+}
+// The group size of an Unreal Engine simulation that tells none: the engine's constant on desktop GPUs.
+constexpr uint32_t kSimulationThreads = 64;
 inline const char* kernel_kind_name(KernelKind k) {
     switch (k) {
         case KernelKind::Sort: return "particle sorting";
@@ -225,12 +232,13 @@ public:
         return it != entries_.end() && it->second.bytes != 0 && it->second.size == s;
     }
 
-    // Nothing left to do for this kernel: it is built, cannot be, or was being built both times the process ended.
+    // Nothing left to do for this kernel: it is built, cannot be, its build does not end, or it was being built both times
+    // the process ended.
     bool settled(uint64_t fn) const {
         std::lock_guard lock(mtx_);
         const auto it = entries_.find(fn);
         return it != entries_.end() &&
-               (it->second.bytes != 0 || it->second.kept || it->second.unusable || it->second.begun >= 2);
+               (it->second.bytes != 0 || it->second.kept || it->second.unusable || it->second.endless || it->second.begun >= 2);
     }
     // Built, and the driver has it in files of its own.
     bool kept(uint64_t fn, Size s) const {
@@ -259,6 +267,13 @@ public:
     // A thread starts on the kernel: a driver whose compiler takes the process down does it only twice.
     void begin(uint64_t fn) { append(kBegun, fn, {}, nullptr, 0); }
     void unusable(uint64_t fn) { append(kUnusable, fn, {}, nullptr, 0); }
+    // Its build went on without an end, or (false) it did end after all.
+    void set_endless(uint64_t fn, bool yes) { append(kEndless, fn, {yes ? 1u : 0u, 0, 0}, nullptr, 0); }
+    bool endless(uint64_t fn) const {
+        std::lock_guard lock(mtx_);
+        const auto it = entries_.find(fn);
+        return it != entries_.end() && it->second.endless;
+    }
     bool add(uint64_t fn, Size s, const std::vector<uint8_t>& data) {
         return !data.empty() && append(kPipeline, fn, s, data.data(), data.size());
     }
@@ -287,7 +302,7 @@ public:
 private:
     static constexpr uint64_t kFileMagic = 0x3130'4B43'4150'4C4DULL;  // "MLPACK01"
     static constexpr uint32_t kRecordMagic = 0x4345524B;              // "KREC"
-    enum Kind : uint32_t { kPipeline = 1, kBegun = 2, kUnusable = 3, kFileDone = 4, kKept = 5 };
+    enum Kind : uint32_t { kPipeline = 1, kBegun = 2, kUnusable = 3, kFileDone = 4, kKept = 5, kEndless = 6 };
     struct Record {
         uint32_t magic = kRecordMagic;
         uint32_t kind = 0;
@@ -304,6 +319,7 @@ private:
         uint32_t begun = 0;
         bool unusable = false;
         bool kept = false;
+        bool endless = false;
         Size size;
     };
 
@@ -325,6 +341,7 @@ private:
         Entry& e = entries_[r.key];
         if (r.kind == kBegun) ++e.begun;
         if (r.kind == kUnusable) e.unusable = true;
+        if (r.kind == kEndless) e.endless = r.size.x != 0;
         if (r.kind == kKept) {
             e.kept = true;
             e.size = r.size;

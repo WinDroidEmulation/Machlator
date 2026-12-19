@@ -82,8 +82,9 @@ Other arm64 Mac games may or may not start: there is no general compatibility ye
   phone from Valve's servers (never shipped in the APK).
 - **Saves.** Export and import a game's saves as a `.zip`, and browse them in the system **Files** app (the
   "Machlator" location; read-only while a game is running).
-- **Upscaling and frame generation.** The game's own MetalFX upscaler runs as **AMD FSR 3.1** (the default) or
-  **Snapdragon GSR 2**; output upscaling (FSR 1 or Snapdragon GSR 1) for games without it, and a render-resolution
+- **Upscaling and frame generation.** The game's own MetalFX upscaler runs as **AMD FSR 3.1** (the default),
+  **Snapdragon GSR 2** or **AMD FSR 4 Lite** (on the GPU, or partly on the NPU of recent Snapdragon chips once you have
+  downloaded Qualcomm's files on the Components page); output upscaling (FSR 1 or Snapdragon GSR 1) for games without it, and a render-resolution
   setting; **LSFG** frame generation using the shaders from *your own* `Lossless.dll` (Lossless Scaling). FSR 4 is
   experimental (Debug tab).
 - **Per-game settings.** Graphics, upscaler, FPS limit, CPU cores, memory budget and controls are kept per game.
@@ -220,6 +221,10 @@ The APK is built with `python tools/build_apk.py` (or `build.bat` / `build.sh`).
 Kotlin compiler and the Android SDK / NDK are found on the machine or downloaded into `.deps/`. Every build increases
 `versionCode` / `versionName`. The result is `work/Machlator.apk`; `--ludashi` and `--pubg` also build the two variants
 under other package names.
+
+OpenGL for Android (Mesa's Zink) is built in its own repository,
+[Machlator-Zink](https://github.com/K1rAQu/Machlator-Zink). `tools/zink_libs.py` names the release the APK takes, with
+its SHA-256; `python tools/zink_libs.py --update` moves to the newest one.
 
 The Linux tool is built in Docker with `linux/build.sh --package` (the image in `linux/docker` cross-compiles and
 carries libc++ in the NDK's namespace, which the runtime binds to). The result is `linux/out/machlator-linux-arm64.tar.gz`.

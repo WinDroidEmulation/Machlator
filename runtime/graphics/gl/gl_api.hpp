@@ -9,8 +9,9 @@
 // through the window's Vulkan swapchain like a Metal game's.
 //
 // Linux: the system's GL. Android has no desktop GL of its own: the APK carries Mesa's Zink (libEGL_mesa.so, OpenGL over
-// the Vulkan driver the runtime loaded; tools/zink builds it), and frames reach the screen as dma-buf swapchain images
-// where the driver can export them (VkContext::dma_buf_export).
+// the Vulkan driver the runtime loaded; github.com/K1rAQu/Machlator-Zink builds it). Frames reach the screen as dma-buf
+// swapchain images where the driver can export them (VkContext::dma_buf_export), as linear ones elsewhere
+// (gl_frames.hpp).
 namespace machlator::gfx::gl {
 
 // MACHLATOR_GL_PROBE=1: makes a 4.1 core and a compatibility context once and logs what the GL says it is, for a

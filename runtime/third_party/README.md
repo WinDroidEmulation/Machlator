@@ -1,8 +1,8 @@
 # runtime/third_party: code from other projects
 
 The project rule is to write the runtime from scratch and not to pull in heavy dependencies.
-This folder holds the one exception, made at the project owner's explicit request: LSFG frame generation. To keep
-the exception contained, the LSFG code:
+This folder holds the exceptions, made at the project owner's explicit request: LSFG frame generation and the FSR 4 Lite
+engine (its section is below). To keep the first one contained, the LSFG code:
 
 - is built into a **separate** library, `libmlr_lsfg.so` (target `mlr_lsfg` in `android-app/CMakeLists.txt`,
   `build_lsfg` in `tools/build_apk.py`);
@@ -17,6 +17,12 @@ the exception contained, the LSFG code:
 | `lsfg/` | The frame-generation engine: the LSFG 3.1 shader chain (alpha / beta / gamma / delta / generate), the pacer, the `Lossless.dll` parser, the shader cache | An Android port of lsfg-vk by way of Eden and WinNative (the exact origin: `THIRD_PARTY_NOTICES.md`, "LSFG frame-generation engine"), taken from the project owner's nx2android port (`dm/third_party/lsfg`) | **GPL-3.0** (`lsfg/LICENSE`) |
 | `dxbc/` | DXVK's DXBC → SPIR-V translator (v2.6.2, split out into a standalone library) | The same port (`dm/third_party/dxbc`) | zlib (`dxbc/LICENSE.md`) |
 | `fsr3/` | AMD FSR 3.1 shaders (GLSL): the upscaler (the "FSR 3.1" choice of the game's MetalFX upscaler), frame interpolation and optical flow (the "FSR 3.1" frame generation). Shaders only: `tools/build_fsr3_shaders.py` compiles them to SPIR-V (`runtime/graphics/metal/shaders/fsr3_*.spv.inc`, `fsr3fi_*.spv.inc`, `fsr3of_*.spv.inc`), which is compiled into `libmachlator.so`; the host code is our own (`metal_runtime_mtlfx.inl`, `mtlfx::fsr3`; `metal_runtime_mtlfx_fsrfg.inl`, `mtlfx::fsrfg`) | AMD FidelityFX SDK 1.1.4 (FSR 3.1.4), `sdk/include/FidelityFX/gpu` and `sdk/src/backends/vk/shaders/{fsr3upscaler,frameinterpolation,opticalflow}` | MIT (`fsr3/LICENSE.txt`) |
+| `fsr4lite/` | The FSR 4 Lite engine: AMD's FSR 4.1.2 INT8 network as Vulkan compute passes, and the same network on Qualcomm's NPU through QNN (the "FSR 4 Lite" choice of the game's MetalFX upscaler) | `michaelisomer-cyber/Winlator-NeuralScale`, commit `6d102e3386093368311ae5a1592a44b04d535591`; `fsr4lite/data/`: AMD's shaders (SPIR-V) and weights | engine **GPL-3.0** (`fsr4lite/LICENSE`), AMD's data MIT (`fsr4lite/AMD-FidelityFX-SDK-MIT.txt`) |
+
+FSR 4 Lite is kept apart in the same way: its own library `libmlr_fsr4lite.so` (target `mlr_fsr4lite`, `build_fsr4lite`),
+opened by `runtime/graphics/fsr4lite/fsr4lite_host.cpp` with `dlopen` when the player chooses it, called only through the
+C functions of `fsr4lite/fsr4lite_bridge.h`. Qualcomm's QNN libraries are in neither the repository nor the APK: the
+player downloads them on the launcher's Components page (`NpuFiles.kt`) or installs a set from a file (`NpuPacks.kt`).
 
 ## Changes from the original sources
 
@@ -32,6 +38,12 @@ the exception contained, the LSFG code:
 - `lsfg/lsfg_bridge.cpp` also has `#undef __android_log_print` after its includes, so its own logcat fallback is the
   real function and not the redirect (which would call itself).
 - The other files in `lsfg/`, and all of `dxbc/`, are unchanged. Only a `.gitignore` was removed from `dxbc/`.
+- `fsr4lite/` (2026-12-19): only the Lite engine and its NPU part are taken. `fsr4lite_bridge.*` and `fsr4lite_port.h` are
+  ours. In the engine: it is called with the game's images and records into the runtime's command buffer instead of
+  being a Vulkan layer's pass; any output size (AMD's shaders take theirs from push data, rounded to four pixels);
+  reversed and standard depth; it works without `VK_KHR_compute_shader_derivatives`; the QNN libraries come from a folder
+  it is given; a failing NPU hands the network back to the GPU; messages go to the runtime's log.
+  `tests/test_fsr4lite/` checks the picture on a PC.
 - `fsr3/`: only shader files are taken (the GLSL ones of the upscaler, frame interpolation and optical flow; no HLSL,
   no debug view pass, no host library). Frame interpolation and optical flow (2026-12-08), changes marked "Machlator":
   - `fsr3/gpu/frameinterpolation/ffx_frameinterpolation_callbacks_glsl.h`: the game's depth and motion vectors are
@@ -80,17 +92,17 @@ the exception contained, the LSFG code:
 
 ## What this means for the licence
 
-The engine is under GPL-3.0. The APK built by `tools/build_apk.py` contains `libmlr_lsfg.so`, so anyone who
-distributes that APK must meet the GPL-3.0 terms for this library:
+The LSFG and FSR 4 Lite engines are under GPL-3.0. The APK built by `tools/build_apk.py` contains `libmlr_lsfg.so` and
+`libmlr_fsr4lite.so`, so anyone who distributes that APK must meet the GPL-3.0 terms for these libraries:
 
 - **licence text:** it travels inside the APK, in `assets/licenses/GPL-3.0.txt`;
-- **corresponding source:** the library's complete source, and the script that builds it, are in this repository.
+- **corresponding source:** the libraries' complete source, and the script that builds them, are in this repository.
 
 The rest of the project is MIT-licensed. MIT is compatible with GPL-3.0, so if the APK as a whole is treated as one
 combined work, it can be distributed under GPL-3.0 terms, and the MIT parts stay usable under MIT on their own.
 
-To distribute an APK without GPL code, leave the library out: remove the `build_lsfg` call from
-`tools/build_apk.py`. The runtime then writes `dlopen(libmlr_lsfg.so) failed` to the log and keeps working, without
+To distribute an APK without GPL code, leave the libraries out: remove the `build_lsfg` and `build_fsr4lite` calls from
+`tools/build_apk.py`. Without the second one the "FSR 4 Lite" choice runs FSR 3.1 and says so. Without the first one the runtime writes `dlopen(libmlr_lsfg.so) failed` to the log and keeps working, without
 LSFG frame generation (the game's MetalFX frame generation keeps its own generators, all but the LSFG one).
 
 `THIRD_PARTY_NOTICES.md` in the repository root lists every third-party component.

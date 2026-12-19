@@ -19,7 +19,7 @@ struct Slot {
     vk::VkAllocatedImage img{};          // the game's swapchain image, in the format it asked for
     MlrMTLTexture* tex = nullptr;        // what the present path reads: the same image, sRGB values as they are stored
     MlrCAMetalDrawable* drawable = nullptr;  // between acquire and present; retained
-    vk::VkContext::DmaBuf dmabuf{};          // a swapchain for the host's GL (SwapchainDmaBuf): the image's dma-buf
+    vk::VkContext::SharedImage shared{};     // a swapchain for the host's GL (SwapchainForHostGl): the image's memory
     bool taken = false;
 };
 
@@ -218,8 +218,8 @@ void destroy(Swapchain* sc) {
         }
         if (s.img.image != VK_NULL_HANDLE) g_vk->destroy_image(s.img);
         s.img = {};
-        if (s.dmabuf.fd >= 0) ::close(s.dmabuf.fd);
-        s.dmabuf = {};
+        if (s.shared.fd >= 0) ::close(s.shared.fd);
+        s.shared = {};
     }
     if (sc->layer) objc::release_object(sc->layer);
     delete sc;
@@ -252,21 +252,28 @@ VKAPI_ATTR VkResult VKAPI_CALL create_swapchain(VkDevice, const VkSwapchainCreat
         flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
         view_usage = usage & ~VkImageUsageFlags{VK_IMAGE_USAGE_STORAGE_BIT};
     }
-    // The host's GL draws into the images (graphics/gl): dma-bufs, plain UNORM.
-    bool dmabuf = false;
-    for (auto* p = static_cast<const VkBaseInStructure*>(ci->pNext); p; p = p->pNext) dmabuf |= p->sType == kSwapchainDmaBuf;
-    if (dmabuf && (srgb || flags != 0)) {
-        MLR_LOGE(kTag, "vkCreateSwapchainKHR: a dma-buf swapchain is plain UNORM (VkFormat %d asked)",
+    // The host's GL draws into the images (graphics/gl): shared ones, plain UNORM.
+    const SwapchainForHostGl* host_gl = nullptr;
+    for (auto* p = static_cast<const VkBaseInStructure*>(ci->pNext); p; p = p->pNext) {
+        if (p->sType == kSwapchainForHostGl) host_gl = reinterpret_cast<const SwapchainForHostGl*>(p);
+    }
+    if (host_gl && (srgb || flags != 0)) {
+        MLR_LOGE(kTag, "vkCreateSwapchainKHR: a swapchain for OpenGL is plain UNORM (VkFormat %d asked)",
                  static_cast<int>(ci->imageFormat));
         destroy(sc);
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
     for (uint32_t i = 0; i < count; ++i) {
         Slot& s = sc->slots[i];
-        const bool made = dmabuf ? g_vk->create_dmabuf_image(sc->ext.width, sc->ext.height, ci->imageFormat, usage, s.img,
-                                                             s.dmabuf)
-                                 : g_vk->create_image(sc->ext.width, sc->ext.height, 1, 1, ci->imageFormat, usage,
-                                                      VK_IMAGE_ASPECT_COLOR_BIT, s.img, 1, flags, view_usage);
+        bool made = false;
+        if (!host_gl) {
+            made = g_vk->create_image(sc->ext.width, sc->ext.height, 1, 1, ci->imageFormat, usage, VK_IMAGE_ASPECT_COLOR_BIT,
+                                      s.img, 1, flags, view_usage);
+        } else if (host_gl->dma_buf) {
+            made = g_vk->create_dmabuf_image(sc->ext.width, sc->ext.height, ci->imageFormat, usage, s.img, s.shared);
+        } else {
+            made = g_vk->create_linear_shared_image(sc->ext.width, sc->ext.height, ci->imageFormat, usage, s.img, s.shared);
+        }
         if (!made) {
             MLR_LOGE(kTag, "vkCreateSwapchainKHR: image %ux%u, VkFormat %d, usage 0x%x failed", sc->ext.width,
                      sc->ext.height, static_cast<int>(ci->imageFormat), ci->imageUsage);
@@ -478,10 +485,10 @@ VKAPI_ATTR VkResult VKAPI_CALL group_modes(VkDevice, VkSurfaceKHR, VkDeviceGroup
     return VK_SUCCESS;
 }
 
-bool dmabuf_of(VkSwapchainKHR handle, uint32_t index, vk::VkContext::DmaBuf& out) {
+bool shared_image_of(VkSwapchainKHR handle, uint32_t index, vk::VkContext::SharedImage& out) {
     const Swapchain* sc = swapchain_of(handle);
-    if (!sc || index >= sc->count || sc->slots[index].dmabuf.fd < 0) return false;
-    out = sc->slots[index].dmabuf;
+    if (!sc || index >= sc->count || sc->slots[index].shared.pitch == 0) return false;
+    out = sc->slots[index].shared;
     return true;
 }
 

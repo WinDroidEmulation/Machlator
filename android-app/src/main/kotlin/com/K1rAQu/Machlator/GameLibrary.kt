@@ -183,8 +183,9 @@ object GameLibrary {
      * 4: the reason a bundle cannot run is also kept in Russian (0.2.91). 5: and in Ukrainian (0.2.95).
      * 6: a small launcher that starts a program of a nested bundle: that program is the executable (Valheim, 2026-12-10).
      * 7: icons of the old packed types, and an .icns Info.plist does not name.
+     * 8: an eON port with its own translator for arm64 may be started ([WrapperCheck.translatesForArm]).
      */
-    const val CHECKS = 7
+    const val CHECKS = 8
 
     @Volatile
     var current: GameEntry? = null

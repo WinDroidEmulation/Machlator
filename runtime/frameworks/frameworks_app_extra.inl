@@ -403,6 +403,43 @@ public:
         size_t p = 0, n = 0;
         return head(i, p, n) == 8 && n < 8 ? be(p, n + 1) : UINT64_MAX;
     }
+    enum Kind { kOther, kBool, kInteger, kReal, kDate, kData, kText, kArray, kDict };
+    Kind kind(uint64_t i) const {
+        size_t p = 0, n = 0;
+        switch (head(i, p, n)) {
+            case 0: return n == 8 || n == 9 ? kBool : kOther;
+            case 1: return n <= 4 ? kInteger : kOther;
+            case 2: return n == 2 || n == 3 ? kReal : kOther;
+            case 3: return n == 3 ? kDate : kOther;
+            case 4: return kData;
+            case 5:
+            case 6: return kText;
+            case 10: return kArray;
+            case 13: return kDict;
+            default: return kOther;
+        }
+    }
+    // The value of an object of that kind.
+    bool boolean(uint64_t i) const {
+        size_t p = 0, n = 0;
+        return head(i, p, n) == 0 && n == 9;
+    }
+    int64_t integer(uint64_t i) const {  // 1, 2 and 4 bytes are unsigned, 8 signed; of 16 the low half
+        size_t p = 0, n = 0;
+        if (head(i, p, n) != 1 || n > 4) return 0;
+        return static_cast<int64_t>(n == 4 ? be(p + 8, 8) : be(p, size_t{1} << n));
+    }
+    double real(uint64_t i) const {  // a date: seconds since 2001
+        size_t p = 0, n = 0;
+        const int type = head(i, p, n);
+        if (type != 2 && type != 3) return 0.0;
+        if (n == 2) return std::bit_cast<float>(static_cast<uint32_t>(be(p, 4)));
+        return n == 3 ? std::bit_cast<double>(be(p, 8)) : 0.0;
+    }
+    std::string data(uint64_t i) const {
+        size_t p = 0, n = 0;
+        return head(i, p, n) == 4 && n <= b_.size() - p ? b_.substr(p, n) : std::string();
+    }
 
 private:
     uint8_t byte(size_t p) const { return p < b_.size() ? static_cast<uint8_t>(b_[p]) : 0; }

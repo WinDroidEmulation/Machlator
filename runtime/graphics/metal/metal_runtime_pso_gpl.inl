@@ -42,6 +42,7 @@ struct BgJob {
     std::function<void()> run;
     std::function<uint64_t()> uses = nullptr;  // kReplace: how often its linked pipeline was taken; null = not known
     UseHeat heat{};
+    std::shared_ptr<const GfxBuild> build = nullptr;  // kReplace with `uses`: what it compiles (bg_remember_hot)
 };
 constexpr size_t kBgRanks = static_cast<size_t>(BgRank::kCount);
 
@@ -107,6 +108,46 @@ BgNext bg_next_locked() MLR_REQUIRES(g_bg_mtx) {
     return {replace, hottest};
 }
 
+// The full compiles still to do of the pipelines drawn with most, for the next start (hot.txt). Every 30 s, as many games end
+// without an end, and at the end. At most 48: a few seconds of work for a cool phone before the game.
+constexpr size_t kBgHotKept = 48;
+constexpr int64_t kBgHotKeptNs = 30'000'000'000;
+int64_t g_bg_hot_kept_ns MLR_GUARDED_BY(g_bg_mtx) = 0;
+using HotBuilds = std::vector<std::pair<uint64_t, std::shared_ptr<const GfxBuild>>>;
+HotBuilds bg_hot_locked() MLR_REQUIRES(g_bg_mtx) {
+    HotBuilds hot;
+    for (const BgJob& j : g_bg_queues[static_cast<size_t>(BgRank::kReplace)]) {
+        if (j.uses && j.build) hot.emplace_back(j.uses(), j.build);
+    }
+    const size_t n = std::min(hot.size(), kBgHotKept);
+    std::partial_sort(hot.begin(), hot.begin() + static_cast<std::ptrdiff_t>(n), hot.end(),
+                      [](const auto& a, const auto& b) { return a.first > b.first; });
+    hot.resize(n);
+    return hot;
+}
+void bg_remember_hot(const HotBuilds& hot) {  // under no lock
+    if (g_debug_opts.pso_library_dir.empty()) return;
+    static std::mutex s_mtx;
+    static std::vector<std::string> s_kept;
+    static bool s_wrote = false;
+    std::vector<std::string> lines;
+    {
+        std::lock_guard lock(g_psolib_mtx);
+        if (!psolib_load_locked()) return;
+        for (const auto& [uses, b] : hot) {
+            if (uses == 0) continue;  // its pipeline state went away
+            std::string l = psolib_line_of_locked(b->vs.fn, b->fs.fn, b->raster, b->sig, b->blend, b->vin,
+                                                  b->clamp && g_vk->depth_clamp_enabled());
+            if (!l.empty()) lines.push_back(std::move(l));
+        }
+    }
+    std::lock_guard lock(s_mtx);
+    if (s_wrote && lines == s_kept) return;
+    psolib_write_hot(lines);
+    s_wrote = true;
+    s_kept = std::move(lines);
+}
+
 }  // namespace
 bool pso_pool_busy();  // metal_runtime_pso_compile_pool.inl
 namespace {
@@ -150,12 +191,25 @@ void bg_worker(uint32_t index) {
         // A slow one waits for the compile governor when the phone is hot (compile_governor.hpp). Compute jobs a dispatch
         // may wait for, and records, never do.
         std::optional<compile_gov::Slot> slot;
-        if (!quick) slot.emplace(/*beside_game=*/true);
+        if (!quick) slot.emplace(/*beside_game=*/true, /*drawn_now=*/job.heat.every_frame());
         const int64_t t0 = steady_now_ns();
         job.run();
         g_bg_busy_ns.fetch_add(static_cast<uint64_t>(steady_now_ns() - t0), std::memory_order_relaxed);
         g_bg_done[static_cast<size_t>(job.rank)].fetch_add(1, std::memory_order_relaxed);
         job.run = nullptr;  // what it holds goes here, under no lock, and before its owner may go on
+        job.build.reset();
+        HotBuilds hot;
+        bool remember = false;
+        {
+            std::lock_guard lock(g_bg_mtx);
+            if (const int64_t now = steady_now_ns(); job.rank == BgRank::kReplace && !g_bg_stopped && now - g_bg_hot_kept_ns >= kBgHotKeptNs) {
+                g_bg_hot_kept_ns = now;
+                hot = bg_hot_locked();
+                remember = true;
+            }
+        }
+        if (remember) bg_remember_hot(hot);
+        hot.clear();
         {
             std::lock_guard lock(g_bg_mtx);
             --g_bg_running;
@@ -173,7 +227,8 @@ void bg_worker(uint32_t index) {
 }  // namespace
 
 // Queues `run`; false = the queue is stopped (the caller does without). `uses`: BgJob::uses, called under g_bg_mtx.
-bool bg_submit(const void* owner, BgRank rank, std::function<void()> run, std::function<uint64_t()> uses = nullptr) {
+bool bg_submit(const void* owner, BgRank rank, std::function<void()> run, std::function<uint64_t()> uses = nullptr,
+               std::shared_ptr<const GfxBuild> build = nullptr) {
     const auto r = static_cast<size_t>(rank);
     size_t depth = 0;
     {
@@ -186,7 +241,7 @@ bool bg_submit(const void* owner, BgRank rank, std::function<void()> run, std::f
                      "dispatch; on the slowest cores, one at a time: full compiles that replace pipelines linked from "
                      "libraries, then what the start has left)");
         }
-        g_bg_queues[r].push_back(BgJob{owner, rank, std::move(run), std::move(uses)});
+        g_bg_queues[r].push_back(BgJob{owner, rank, std::move(run), std::move(uses), UseHeat{}, std::move(build)});
         bg_publish_sizes_locked();
         depth = g_hud_q_background.load(std::memory_order_relaxed);
     }
@@ -240,11 +295,15 @@ size_t bg_queued() {
 void bg_stop() {
     std::deque<BgJob> dropped;  // destroyed after the lock: they release what they hold
     std::deque<BgJob> records;  // written here, after the lock: a few lines and files, no compile
+    HotBuilds hot;
+    bool ran = false;
     {
         UniqueLock lock(g_bg_mtx);
         if (g_bg_stopped) return;
         g_bg_stopped = true;
         records.swap(g_bg_queues[static_cast<size_t>(BgRank::kRecord)]);
+        hot = bg_hot_locked();
+        ran = g_bg_done[static_cast<size_t>(BgRank::kReplace)].load() != 0 || !hot.empty();
         for (auto& q : g_bg_queues) {
             std::move(q.begin(), q.end(), std::back_inserter(dropped));
             q.clear();
@@ -262,6 +321,7 @@ void bg_stop() {
         }
     }
     for (BgJob& j : records) j.run();
+    if (ran) bg_remember_hot(hot);
 }
 
 // --- Pipeline libraries -----------------------------------------------------------------------------------------
@@ -658,9 +718,10 @@ void gpl_queue_full_compile(MlrMTLRenderPipelineState* pso, const GfxBuild& b) {
         ticket->pso = pso;
     }
     pso->full_compile = new std::shared_ptr<FullCompileTicket>(ticket);
-    bg_submit(ticket.get(), BgRank::kReplace, [ticket, b] {
+    auto build = std::make_shared<const GfxBuild>(b);
+    bg_submit(ticket.get(), BgRank::kReplace, [ticket, build] {
         const int64_t t0 = steady_now_ns();
-        const VkPipeline p = gfx_build_full(b, false, /*no_stub_retry=*/true);
+        const VkPipeline p = gfx_build_full(*build, false, /*no_stub_retry=*/true);
         g_gpl_opt_ns.fetch_add(static_cast<uint64_t>(steady_now_ns() - t0), std::memory_order_relaxed);
         if (p == VK_NULL_HANDLE) return;  // the linked pipeline stays
         {
@@ -675,7 +736,7 @@ void gpl_queue_full_compile(MlrMTLRenderPipelineState* pso, const GfxBuild& b) {
     }, [ticket]() -> uint64_t {
         std::lock_guard lock(ticket->mtx);
         return ticket->pso ? ticket->pso->linked_uses.load(std::memory_order_relaxed) : 0;
-    });
+    }, build);
 }
 
 // Linked pipelines whose full compile waits for their first draw ("Pipeline libraries" line).

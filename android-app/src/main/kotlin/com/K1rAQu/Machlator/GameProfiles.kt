@@ -10,6 +10,11 @@ object GameProfiles {
     const val PALWORLD = "palworld"
     const val POE = "pathofexile"
 
+    private val MEMORY_PROFILES = listOf(
+        "com.nacon.robocoproguecity",         // RoboCop: Rogue City
+        "com.ubisoft.assassinscreed.Red",     // Assassin's Creed Shadows
+    )
+
     /** A keyboard-and-mouse template of its own (ControlModel.KBM_CP2077), offered next to the general ones. */
     fun hasOwnKeyboardLayout(id: String?): Boolean = id == CP2077
 
@@ -36,6 +41,15 @@ object GameProfiles {
 
     /** The global "Memory for the game" of 0.4.12 and older was this profile's: carried over into its per-game setting. */
     fun inheritsGlobalMemorySetting(id: String?): Boolean = id == CP2077
+
+    /**
+     * Games that run out of memory on phones (by bundle id; owner, 2026-12-19): their page has a panel that saves some,
+     * textures of 256 pixels a side and heaps backed only where used (MACHLATOR_TEXTURE_MAX, MACHLATOR_SPARSE_HEAPS).
+     */
+    fun hasMemoryProfile(bundleId: String): Boolean = MEMORY_PROFILES.any { bundleId.startsWith(it, ignoreCase = true) }
+
+    /** Such a game saves memory without being asked: a phone sold with 12 GB or less ([ramMb] 0 = not known). */
+    fun savesMemoryByItself(bundleId: String, ramMb: Int): Boolean = hasMemoryProfile(bundleId) && ramMb in 1..12 * 1024
 
     /** Games whose hero walks after the cursor: the pad-as-mouse scheme starts as WALK (by bundle id). */
     fun walksAfterCursor(bundleId: String): Boolean = bundleId.startsWith("com.GGG.PathOfExile", ignoreCase = true)

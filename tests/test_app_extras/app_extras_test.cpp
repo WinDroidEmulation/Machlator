@@ -25,6 +25,7 @@
 #include "loader/macho_mapper.hpp"
 #include "loader/symbol_resolver.hpp"
 #include "objc/objc_runtime.hpp"
+#include "vfs/net_vfs.hpp"
 
 namespace machlator::frameworks {
 void register_extended_framework_shims(loader::SymbolResolver& resolver);
@@ -68,6 +69,12 @@ void log_msg(LogLevel, const char*, const char* fmt, ...) {
 }
 bool log_first_time(const char*) { return true; }
 void flush_log() {}
+LogLevel min_log_level() { return LogLevel::Info; }
+namespace vfs {
+bool ensure_file(const std::string&) { return true; }
+std::string map_path(const std::string& p) { return p; }
+OpenPlan plan_open(const std::string& p, int, bool) { return {.path = p}; }
+}  // namespace vfs
 namespace darwin {
 std::string remap_darwin_path(const char* p) { return p ? p : ""; }
 int* darwin_errno_ptr() { return &errno; }
@@ -253,6 +260,109 @@ static void test_json() {
     CHECK(!msg<bool>(cls("NSJSONSerialization"), "isValidJSONObject:", str("x")));
     std::string deep(600, '[');
     CHECK(!parse(deep + std::string(600, ']'), 0, &error));
+}
+
+static void* read_list(const std::string& s, uint64_t options = 0, uint64_t* format = nullptr, void** error = nullptr) {
+    return msg(cls("NSPropertyListSerialization"), "propertyListWithData:options:format:error:", data_of(s), options, format, error);
+}
+static std::string write_list(const void* obj, uint64_t format) {
+    void* error = nullptr;
+    void* d = msg(cls("NSPropertyListSerialization"), "dataWithPropertyList:format:options:error:", obj, format, uint64_t{0}, &error);
+    if (!d) return error ? "<error>" : "<nil>";
+    return std::string(msg<const char*>(d, "bytes"), msg<size_t>(d, "length"));
+}
+static std::string file_text(const std::string& path) {
+    std::string s;
+    if (FILE* f = std::fopen(path.c_str(), "rb")) {
+        char b[4096];
+        for (size_t n; (n = std::fread(b, 1, sizeof(b), f)) > 0;) s.append(b, n);
+        std::fclose(f);
+    }
+    return s;
+}
+// lists.plist and lists.bin are one list, written by Python's plistlib; what is written here goes to out.* for it to read.
+static void test_property_lists(const std::string& dir) {
+    uint64_t format = 0;
+    const std::string xml = file_text(dir + "/lists.plist"), bin = file_text(dir + "/lists.bin");
+    CHECK(!xml.empty() && !bin.empty());
+    void* from_xml = read_list(xml, 0, &format);
+    CHECK(from_xml && format == 100);
+    void* from_bin = read_list(bin, 0, &format);
+    CHECK(from_bin && format == 200);
+    CHECK_TEXT(write_list(from_bin, 100), write_list(from_xml, 100));
+    for (void* d : {from_xml, from_bin}) {
+        if (!d) continue;
+        const auto at = [&](const char* k) { return msg(d, "objectForKey:", str(k)); };
+        CHECK_TEXT(text(at("text")), "a <b> & \"c\" \xC3\xA9\xF0\x9F\x98\x80");
+        CHECK(msg<int64_t>(at("minus"), "longLongValue") == -5);
+        CHECK(msg<int64_t>(at("big"), "longLongValue") == 9007199254740993LL);
+        CHECK(msg<double>(at("real"), "doubleValue") == 0.1);
+        CHECK(at("yes") == constant("CoreFoundation", "_kCFBooleanTrue"));
+        CHECK(at("no") == constant("CoreFoundation", "_kCFBooleanFalse"));
+        CHECK(msg<size_t>(at("bytes"), "length") == 256 && msg<const uint8_t*>(at("bytes"), "bytes")[200] == 200);
+        CHECK(msg<double>(at("date"), "timeIntervalSince1970") == 1750000000.0);
+        CHECK(msg<uint64_t>(at("list"), "count") == 20);
+        CHECK(msg<uint64_t>(msg(at("nested"), "objectForKey:", str("empty")), "count") == 0);
+    }
+    for (const auto& [fmt, name] : {std::pair{uint64_t{100}, "/out.plist"}, std::pair{uint64_t{200}, "/out.bin"}}) {
+        const std::string out = write_list(from_bin, fmt);
+        CHECK_TEXT(write_list(read_list(out), 100), write_list(from_xml, 100));
+        if (FILE* f = std::fopen((dir + name).c_str(), "wb")) {
+            std::fwrite(out.data(), 1, out.size(), f);
+            std::fclose(f);
+        }
+    }
+    // What eON does with its registry: changeable containers, written back.
+    void* reg = read_list(R"(<?xml version="1.0"?><!-- x --><plist version="1.0"><dict><key>a</key><dict/><key>n</key><integer>0x10</integer></dict></plist>)", 2);
+    msg<void>(msg(reg, "objectForKey:", str("a")), "setObject:forKey:", str("v"), str("k"));
+    msg<void>(reg, "removeObjectForKey:", str("n"));
+    CHECK_TEXT(write_list(reg, 100),
+               "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+               "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>a</key>\n\t<dict>\n"
+               "\t\t<key>k</key>\n\t\t<string>v</string>\n\t</dict>\n</dict>\n</plist>\n");
+    CHECK(msg<bool>(cls("NSPropertyListSerialization"), "propertyList:isValidForFormat:", reg, uint64_t{200}));
+    CHECK_TEXT(write_list(msg(cls("NSNull"), "null"), 100), "<error>");
+    CHECK_TEXT(write_list(reg, 1), "<error>");
+    for (const std::string& bad : {std::string(), std::string("hello"), std::string("<plist><dict><key>a</key></dict></plist>"), std::string("<plist><dict><string>a</string></dict></plist>"),
+                                   std::string("<plist><array><string>a</array></plist>"), std::string("<plist><integer>x</integer></plist>"), std::string("<plist><what/></plist>"),
+                                   std::string("<plist><string>&nope;</string></plist>"), std::string("<plist><array><true/>"), xml.substr(0, xml.size() / 2), bin.substr(0, bin.size() / 2)}) {
+        void* error = nullptr;
+        ++g_checks;
+        if (read_list(bad, 0, nullptr, &error) || !error) {
+            ++g_failed;
+            std::printf("FAILED: taken as a property list: %s\n", bad.c_str());
+        }
+    }
+    for (size_t i = 8; i < bin.size(); ++i) {  // any damaged byte: read or refused, never a crash
+        std::string b = bin;
+        b[i] = static_cast<char>(b[i] ^ 0x5F);
+        read_list(b);
+    }
+    for (size_t i = 0; i < xml.size(); i += 3) {
+        std::string b = xml;
+        b[i] = static_cast<char>(b[i] ^ 0x1F);
+        read_list(b);
+    }
+}
+
+static void test_window_queries() {
+    struct Rect {
+        double x, y, w, h;
+    };
+    void* view = msg(msg(cls("NSView"), "alloc"), "init");
+    const SEL convert = objc::register_selector("convertRect:toView:");  // called straight: see the top of this file
+    const Rect r = reinterpret_cast<Rect (*)(void*, SEL, Rect, void*)>(mlr_objc_lookup_imp(view, convert))(view, convert, Rect{1, 2, 30, 40}, nullptr);
+    CHECK(r.x == 1 && r.y == 2 && r.w == 30 && r.h == 40);
+    void* window = msg(msg(cls("NSWindow"), "alloc"), "init");
+    CHECK(msg<Size>(window, "minSize").w == 0 && msg<Size>(window, "maxSize").h > 1e30);
+    void* app = msg(cls("NSApplication"), "sharedApplication");
+    const uint64_t before = msg<uint64_t>(msg(app, "orderedWindows"), "count");
+    msg<void>(window, "orderFront:", static_cast<void*>(nullptr));
+    msg<void>(window, "makeKeyWindow");
+    CHECK(msg<uint64_t>(msg(app, "orderedWindows"), "count") == before + 1);
+    CHECK(msg(msg(app, "orderedWindows"), "firstObject") == window);
+    msg<void>(window, "close");
+    CHECK(msg<uint64_t>(msg(app, "orderedWindows"), "count") == before);
 }
 
 static void test_sizes() {
@@ -724,12 +834,14 @@ int main(int argc, char** argv) {
     objc::AutoreleasePoolScope pool;
     test_literals();
     test_json();
+    test_property_lists(std::string(argv[1]) + "/..");
     test_sizes();
     test_tasks_and_pasteboard();
     test_core_functions();
     test_storyboard();
     test_code_storyboard();
     test_view_frames();
+    test_window_queries();
     g_log.clear();
     test_forms();
     std::printf("%d checks, %d failed\n", g_checks, g_failed);

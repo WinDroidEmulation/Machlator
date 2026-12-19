@@ -81,6 +81,15 @@ int darwin_how_to_linux(int dhow) {
 
 }  // namespace
 
+// sigsuspend(): always -1 with EINTR once a handler has run.
+extern "C" int darwin_sigsuspend(const uint32_t* set) {
+    sigset_t lset{};
+    darwin_sigset_to_linux(set ? *set : 0, &lset);
+    const int r = sigsuspend(&lset);
+    sync_darwin_errno_from_host();
+    return r;
+}
+
 extern "C" int darwin_sigprocmask(int how, const uint32_t* set, uint32_t* oset) {
     sigset_t lset{};
     sigset_t loset{};
@@ -526,6 +535,34 @@ void guest_fault_trace_thunk(int lsig, siginfo_t* info, void* uctx) {
 }
 }  // namespace
 
+namespace {
+struct FaultRange {
+    std::atomic<uintptr_t> start{0};  // 0 = free; written last
+    uintptr_t end = 0;
+};
+FaultRange g_fault_ranges[4];
+std::mutex g_fault_ranges_mtx;
+
+bool in_guest_fault_range(uintptr_t pc) {
+    for (const FaultRange& r : g_fault_ranges) {
+        const uintptr_t start = r.start.load(std::memory_order_acquire);
+        if (start != 0 && pc >= start && pc < r.end) return true;
+    }
+    return false;
+}
+}  // namespace
+
+void add_guest_fault_range(uintptr_t start, uintptr_t end) {
+    std::lock_guard lock(g_fault_ranges_mtx);
+    for (FaultRange& r : g_fault_ranges) {
+        if (r.start.load(std::memory_order_relaxed) != 0) continue;
+        r.end = end;
+        r.start.store(start, std::memory_order_release);
+        return;
+    }
+    MLR_LOGW(kTag, "No room for another guest fault range (%#lx)", static_cast<unsigned long>(start));
+}
+
 bool guest_fault_dispatch(int lsig, void* info_raw, void* uctx_raw) {
 #if defined(__aarch64__)
     if (!(lsig == SIGSEGV || lsig == SIGBUS || lsig == SIGILL || lsig == SIGFPE || lsig == SIGTRAP)) return false;
@@ -534,7 +571,8 @@ bool guest_fault_dispatch(int lsig, void* info_raw, void* uctx_raw) {
     if (!info || !uc || info->si_code <= 0) return false;  // sent by a thread (kill, abort): not a fault
     const DarwinSigaction act = g_guest_fatal_actions[lsig];
     if (reinterpret_cast<uintptr_t>(act.handler) <= 1 || !(act.sa_flags & 0x0040 /* SA_SIGINFO */)) return false;
-    if (!darwin_is_jit_address(static_cast<uintptr_t>(uc->uc_mcontext.pc))) return false;
+    const auto fault_pc = static_cast<uintptr_t>(uc->uc_mcontext.pc);
+    if (!darwin_is_jit_address(fault_pc) && !in_guest_fault_range(fault_pc)) return false;
 
     const int dsig = linux_sig_to_darwin(lsig);
     DarwinSiginfo dinfo{};
@@ -595,7 +633,7 @@ bool guest_fault_dispatch(int lsig, void* info_raw, void* uctx_raw) {
         std::memcpy(fpsimd + 16, mc.v, 512);
     }
     if (n < 4) {
-        MLR_LOGI(kTag, "Fault in JIT code (signal %d, Darwin %d, code %d, addr %p, pc %#llx) handled by the guest's "
+        MLR_LOGI(kTag, "Fault in JIT code or the guest's VM (signal %d, Darwin %d, code %d, addr %p, pc %#llx) handled by the guest's "
                  "handler %p: resumes at %#llx (first 4 logged)", lsig, dsig, info->si_code, info->si_addr,
                  static_cast<unsigned long long>(before.pc), act.handler, static_cast<unsigned long long>(mc.pc));
     }

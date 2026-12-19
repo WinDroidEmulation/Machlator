@@ -12,11 +12,65 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include "../../core/logger.hpp"
 #include "constexpr_sampler.hpp"
 #include "spirv_undef.hpp"
 
 namespace machlator::gfx::metal::air {
+
+// The long lists of a translation grow to megabytes by doubling; the next one takes the memory over instead. As many sets
+// are kept as translations ran side by side, at most kMaxSets, and none that one huge shader blew up.
+namespace {
+struct TranslationMemory {
+    std::vector<AirValue> values;
+    std::vector<AirInst> insts, spare_insts;
+    std::vector<AirMdNode> md_nodes;
+    SpirvBuilder::Buffers words;
+    size_t bytes() const {
+        return values.capacity() * sizeof(AirValue) + (insts.capacity() + spare_insts.capacity()) * sizeof(AirInst) +
+               md_nodes.capacity() * sizeof(AirMdNode) + words.bytes();
+    }
+};
+constexpr size_t kMaxSets = 6, kMaxSetBytes = 4u << 20;
+struct MemoryShelf {
+    std::mutex mtx;
+    std::vector<TranslationMemory> sets;
+};
+MemoryShelf& memory_shelf() {
+    static MemoryShelf* s = new MemoryShelf;  // never destroyed: a compile thread may outlive exit()
+    return *s;
+}
+}  // namespace
+
+void AirLowering::take_memory() {
+    TranslationMemory m;
+    {
+        MemoryShelf& s = memory_shelf();
+        std::lock_guard lock(s.mtx);
+        if (s.sets.empty()) return;
+        m = std::move(s.sets.back());
+        s.sets.pop_back();
+    }
+    mod.values = std::move(m.values);
+    mod.insts = std::move(m.insts);
+    mod.spare_insts = std::move(m.spare_insts);
+    mod.md_nodes = std::move(m.md_nodes);
+    spv.adopt(std::move(m.words));
+}
+
+void AirLowering::give_memory() {
+    TranslationMemory m{std::move(mod.values), std::move(mod.insts), std::move(mod.spare_insts), std::move(mod.md_nodes),
+                        spv.take_buffers()};
+    m.values.clear();
+    m.insts.clear();
+    m.spare_insts.clear();
+    m.md_nodes.clear();
+    if (m.bytes() > kMaxSetBytes) return;
+    MemoryShelf& s = memory_shelf();
+    std::lock_guard lock(s.mtx);
+    if (s.sets.size() < kMaxSets) s.sets.push_back(std::move(m));
+}
 
 bool AirLowering::run() {
     if (!begin()) return false;

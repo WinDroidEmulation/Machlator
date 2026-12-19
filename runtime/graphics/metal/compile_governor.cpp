@@ -159,7 +159,7 @@ int look() {
 
 uint32_t pool_threads() { return cap_threads(); }
 
-Slot::Slot(bool beside_game) : beside_game_(beside_game) {
+Slot::Slot(bool beside_game, bool drawn_now) : beside_game_(beside_game), drawn_now_(drawn_now) {
     const int64_t t = now_ns();
     std::unique_lock lk(g_mtx);
     for (;;) {
@@ -190,13 +190,14 @@ Slot::~Slot() {
                 g_unrested_ns += now - t0_;
                 if (g_unrested_ns >= kRestAfterNs) work = std::exchange(g_unrested_ns, 0);
             }
-            if (work > 0) rest = int64_t{table().rest_ms[g_level]} * 1'000'000;
+            const int level = beside_game_ && drawn_now_ ? std::min(g_level, 3) : g_level;
+            if (work > 0) rest = int64_t{table().rest_ms[level]} * 1'000'000;
             if (held && rested >= rest) {
                 held = false;
                 --g_active;
                 g_cv.notify_one();
             }
-            if (beside_game_) rest = std::max(rest, work * kRestPerWork[g_level]);
+            if (beside_game_) rest = std::max(rest, work * kRestPerWork[level]);
             if (!held && rested >= rest) break;
         }
         const int64_t step = std::min(rest - rested, kStepNs);

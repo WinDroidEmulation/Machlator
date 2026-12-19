@@ -230,6 +230,8 @@ int darwin_pthread_once(DarwinPthreadOnce*, void (*)());
 int darwin_pthread_attr_init(DarwinPthreadAttr*);
 int darwin_pthread_attr_destroy(DarwinPthreadAttr*);
 int darwin_pthread_attr_setstacksize(DarwinPthreadAttr*, size_t);
+int darwin_pthread_attr_setguardsize(DarwinPthreadAttr*, size_t);
+int darwin_pthread_attr_getguardsize(const DarwinPthreadAttr*, size_t*);
 int darwin_pthread_attr_setdetachstate(DarwinPthreadAttr*, int);
 int darwin_pthread_attr_setinheritsched(DarwinPthreadAttr*, int);
 int darwin_pthread_attr_getinheritsched(const DarwinPthreadAttr*, int*);
@@ -344,6 +346,7 @@ int darwin_getpwuid_r(uid_t, struct passwd*, char*, size_t, struct passwd**);
 const char* darwin_getlogin();
 
 int darwin_sigprocmask(int, const uint32_t*, uint32_t*);
+int darwin_sigsuspend(const uint32_t*);
 int darwin_pthread_sigmask(int, const uint32_t*, uint32_t*);
 int darwin_sigaction(int, const void*, void*);
 void* darwin_signal(int, void*);
@@ -1643,6 +1646,8 @@ void register_darwin_symbols(
     reg("__DefaultRuneLocale", &g_default_rune_locale);
     reg("__FE_DFL_ENV", &g_fe_dfl_env);
     reg("_mach_task_self_", &g_mach_task_self);
+    // Function wrapper alongside the global variable (dlsym("mach_task_self") from JNA/OSHI).
+    reg("_mach_task_self", +[]() -> uint32_t { return g_mach_task_self; });
     // Host and task statistics (darwin_mach_host.cpp): Unreal Engine's memory figures.
     reg("_mach_host_self", &darwin_mach_host_self);
     reg("_host_statistics", &darwin_host_statistics);
@@ -1664,6 +1669,11 @@ void register_darwin_symbols(
     reg("_calloc", &std::calloc);
     reg("_realloc", &realloc_keeping_readable);
     reg("_free", &free_keeping_readable);
+    reg("_reallocf", +[](void* p, size_t n) -> void* {  // realloc that frees the old block when it fails
+        void* const r = realloc_keeping_readable(p, n);
+        if (!r && n != 0) free_keeping_readable(p);
+        return r;
+    });
     reg("_posix_memalign", &posix_memalign);
     reg("_aligned_alloc", &darwin_aligned_alloc);
     reg("_memset_pattern16", &darwin_memset_pattern16);
@@ -1792,6 +1802,10 @@ void register_darwin_symbols(
     reg("_fopen", &darwin_fopen);
     reg("_freopen", errno_synced<&std::freopen, Fails::kNull>);
     reg("_fdopen", &darwin_fdopen);
+    reg("_fdopen$DARWIN_EXTSN", &darwin_fdopen);
+    reg("_flockfile", &::flockfile);
+    reg("_funlockfile", &::funlockfile);
+    reg("_ftrylockfile", &::ftrylockfile);
     reg("_fclose", &darwin_fclose);
     reg("_fread", &darwin_fread);
     reg("_fwrite", &darwin_fwrite);
@@ -2036,6 +2050,7 @@ void register_darwin_symbols(
     reg("_getpid", &getpid);
     reg("_getuid", &getuid);
     reg("_geteuid", &geteuid);
+    reg("_issetugid", +[]() -> int { return 0; });  // an app process changes neither id
     reg("_getgid", &getgid);
     reg("_getegid", &getegid);
     reg("_getpwuid_r", &darwin_getpwuid_r);
@@ -2292,6 +2307,12 @@ void register_darwin_symbols(
     reg("_pthread_mutexattr_destroy", &darwin_pthread_mutexattr_destroy);
     reg("_pthread_mutexattr_settype", &darwin_pthread_mutexattr_settype);
     reg("_pthread_mutexattr_setprotocol", &darwin_pthread_mutexattr_setprotocol);
+    // PTHREAD_PROCESS_PRIVATE 2 is what every mutex here is; a shared one (1) lies in memory of two processes, which
+    // an app does not have. The ceiling belongs to PRIO_PROTECT, which is not applied either.
+    reg("_pthread_mutexattr_setpshared", +[](DarwinPthreadMutexAttr* attr, int shared) -> int {
+        return attr && (shared == 1 || shared == 2) ? 0 : 22;  // EINVAL
+    });
+    reg("_pthread_mutexattr_setprioceiling", +[](DarwinPthreadMutexAttr* attr, int) -> int { return attr ? 0 : 22; });
     reg("_pthread_mutex_init", &darwin_pthread_mutex_init);
     reg("_pthread_mutex_destroy", &darwin_pthread_mutex_destroy);
     reg("_pthread_mutex_lock", &darwin_pthread_mutex_lock);
@@ -2318,6 +2339,8 @@ void register_darwin_symbols(
     reg("_pthread_attr_init", &darwin_pthread_attr_init);
     reg("_pthread_attr_destroy", &darwin_pthread_attr_destroy);
     reg("_pthread_attr_setstacksize", &darwin_pthread_attr_setstacksize);
+    reg("_pthread_attr_setguardsize", &darwin_pthread_attr_setguardsize);
+    reg("_pthread_attr_getguardsize", &darwin_pthread_attr_getguardsize);
     reg("_pthread_attr_setdetachstate", &darwin_pthread_attr_setdetachstate);
     reg("_pthread_attr_setinheritsched", &darwin_pthread_attr_setinheritsched);
     reg("_pthread_attr_getinheritsched", &darwin_pthread_attr_getinheritsched);
@@ -2580,6 +2603,7 @@ void register_darwin_symbols(
 
     // Signals & setjmp/longjmp
     reg("_sigprocmask", &darwin_sigprocmask);
+    reg("_sigsuspend", &darwin_sigsuspend);
     reg("_pthread_sigmask", &darwin_pthread_sigmask);
     reg("_sigaction", &darwin_sigaction);
     reg("_signal", &darwin_signal);

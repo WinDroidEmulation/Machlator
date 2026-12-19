@@ -238,6 +238,8 @@ namespace {
 struct JitRegion {
     std::atomic<uintptr_t> start{0};  // 0 = free slot
     std::atomic<uintptr_t> end{0};
+    std::atomic<bool> rwx_active{false};  // true once committed RWX (so toggle mode does not unguard PROT_NONE reserves)
+    bool part = false;  // a committed stretch of a reservation that has its own entry (g_jit_mtx); not counted in bytes
 };
 constexpr int kMaxJitRegions = 1024;
 JitRegion g_jit_regions[kMaxJitRegions];
@@ -248,17 +250,53 @@ std::atomic<uint32_t> g_jit_maps{0};
 std::atomic<uint64_t> g_jit_switches{0};
 thread_local bool t_jit_write_protected = true;  // macOS: a thread starts with MAP_JIT memory executable
 
-void jit_region_add(uintptr_t start, size_t len) {
-    std::lock_guard lock(g_jit_mtx);
+void jit_region_add_locked(uintptr_t start, size_t len, bool rwx_active, bool part) {
     for (auto& r : g_jit_regions) {
         if (r.start.load(std::memory_order_relaxed) == 0) {
             r.end.store(start + len, std::memory_order_relaxed);
+            r.rwx_active.store(rwx_active, std::memory_order_relaxed);
+            r.part = part;
             r.start.store(start, std::memory_order_release);
             return;
         }
     }
     MLR_LOGW(kTag, "MAP_JIT region table full (%d): %#lx + 0x%zx is not tracked (fault dispatch to the guest's "
              "handler will not see it)", kMaxJitRegions, static_cast<unsigned long>(start), len);
+}
+
+void jit_region_add(uintptr_t start, size_t len, bool rwx_active) {
+    std::lock_guard lock(g_jit_mtx);
+    jit_region_add_locked(start, len, rwx_active, false);
+}
+
+// mprotect made [start, start + len) RWX: an active entry for it, if it is part of a reservation. One entry per
+// stretch: HotSpot commits its code cache in many small steps, and an entry for each filled the table.
+void jit_region_commit(uintptr_t start, size_t len) {
+    uintptr_t end = start + len;
+    std::lock_guard lock(g_jit_mtx);
+    bool reserved = false;
+    for (auto& r : g_jit_regions) {
+        const uintptr_t rs = r.start.load(std::memory_order_relaxed), re = r.end.load(std::memory_order_relaxed);
+        if (rs == 0 || start < rs || end > re) continue;
+        if (r.rwx_active.load(std::memory_order_relaxed)) return;  // known already
+        reserved = true;
+    }
+    if (!reserved) return;
+    JitRegion* kept = nullptr;
+    for (auto& r : g_jit_regions) {
+        const uintptr_t rs = r.start.load(std::memory_order_relaxed), re = r.end.load(std::memory_order_relaxed);
+        if (rs == 0 || !r.part || re < start || rs > end) continue;  // not touching it
+        start = std::min(start, rs);
+        end = std::max(end, re);
+        if (kept) r.start.store(0, std::memory_order_release);
+        else kept = &r;
+    }
+    if (!kept) {
+        jit_region_add_locked(start, end - start, true, true);
+        return;
+    }
+    kept->end.store(end, std::memory_order_relaxed);
+    kept->start.store(start, std::memory_order_release);
 }
 
 // munmap of [start, start + len): regions inside it are forgotten, a region cut at one end is shortened. A hole in the
@@ -273,11 +311,13 @@ void jit_region_remove(uintptr_t start, size_t len) {
         if (end <= rs || start >= re) continue;
         if (start <= rs && end >= re) {
             r.start.store(0, std::memory_order_release);
-            g_jit_bytes.fetch_sub(re - rs, std::memory_order_relaxed);
+            if (!r.part) g_jit_bytes.fetch_sub(re - rs, std::memory_order_relaxed);
         } else if (start <= rs) {
             r.start.store(end, std::memory_order_release);
+            if (!r.part) g_jit_bytes.fetch_sub(end - rs, std::memory_order_relaxed);
         } else if (end >= re) {
             r.end.store(start, std::memory_order_release);
+            if (!r.part) g_jit_bytes.fetch_sub(re - start, std::memory_order_relaxed);
         }
     }
 }
@@ -286,7 +326,7 @@ void jit_regions_protect(int prot) {
     std::lock_guard lock(g_jit_mtx);
     for (auto& r : g_jit_regions) {
         const uintptr_t rs = r.start.load(std::memory_order_relaxed);
-        if (rs == 0) continue;
+        if (rs == 0 || !r.rwx_active.load(std::memory_order_relaxed)) continue;
         const uintptr_t re = r.end.load(std::memory_order_relaxed);
         ::mprotect(reinterpret_cast<void*>(rs), re - rs, prot);
         if (prot & PROT_EXEC) __builtin___clear_cache(reinterpret_cast<char*>(rs), reinterpret_cast<char*>(re));
@@ -315,7 +355,7 @@ void* jit_mmap(void* addr, size_t len, int prot, int lflags, int fd, off_t offse
         return MAP_FAILED;
     }
     if (lflags & MAP_ANONYMOUS) ::prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, p, len, "mlr_jit");
-    jit_region_add(reinterpret_cast<uintptr_t>(p), len);
+    jit_region_add(reinterpret_cast<uintptr_t>(p), len, true);
     const uint64_t total = g_jit_bytes.fetch_add(len, std::memory_order_relaxed) + len;
     if (n < 8 || (n & (n - 1)) == 0) {
         MLR_LOGI(kTag, "mmap MAP_JIT #%u: %p len=0x%zx %s, caller=%p (JIT memory now %.1f MiB)", n + 1, p, len,
@@ -405,13 +445,27 @@ extern "C" void* darwin_mmap(void* addr, size_t len, int prot, int flags, int fd
                  addr, len, len, prot, flags, fd, errno);
     } else {
         // A name for the memory statistics only; a kernel without anonymous VMA names refuses it and nothing changes.
-        if (lflags & MAP_ANONYMOUS) ::prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, p, len, kGuestVmaName);
-        if (lflags & (MAP_ANONYMOUS | MAP_FIXED)) {
+        const bool jit = (flags & kDarwinMapJit) != 0;
+        if (lflags & MAP_ANONYMOUS) ::prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, p, len, jit ? "mlr_jit" : kGuestVmaName);
+        if (jit) {
+            // A JIT (HotSpot) that reserves its code cache with mmap(PROT_NONE, MAP_JIT) and commits parts of it later
+            // with mprotect(RWX): known from here on, so darwin_mprotect() takes it as MAP_JIT memory and
+            // guest_fault_dispatch() hands faults in its code to the game's own signal handler.
+            jit_region_add(reinterpret_cast<uintptr_t>(p), len, false);
+            g_jit_bytes.fetch_add(len, std::memory_order_relaxed);
+        } else if (lflags & (MAP_ANONYMOUS | MAP_FIXED)) {
             // This function's own frame record holds the return address already taken: the walk starts at its caller's.
             const auto* fp = static_cast<const uintptr_t*>(__builtin_frame_address(0));
             note_guest_map(p, len, (lflags & MAP_ANONYMOUS) != 0, map_caller(__builtin_return_address(0), fp[0]));
         }
-        if (len >= (64ULL << 20)) MLR_LOGI(kTag, "mmap(len=%zu [0x%zx], prot=0x%x) -> %p", len, len, prot, p);
+        if (len >= (64ULL << 20)) {
+            // A program may look for a free address by trying thousands of them (19000 lines of the 0.4.96 Java log).
+            static std::atomic<uint32_t> s_large{0};
+            const uint32_t n = s_large.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 256 || (n & (n - 1)) == 0) {
+                MLR_LOGI(kTag, "mmap #%u (addr=%p, len=%zu [0x%zx], prot=0x%x) -> %p", n, addr, len, len, prot, p);
+            }
+        }
     }
     return p;
 }
@@ -457,9 +511,25 @@ extern "C" int darwin_mprotect(void* addr, size_t len, int prot) {
                      "MAP_JIT memory; passed through", addr, len, prot, __builtin_return_address(0));
         }
     }
-    int r = ::mprotect(addr, len, prot);
+    int eff_prot = prot;
+    const bool rwx = (prot & PROT_WRITE) && (prot & PROT_EXEC);
+    if (rwx && g_jit_toggle_mode.load(std::memory_order_relaxed) &&
+        darwin_is_jit_address(reinterpret_cast<uintptr_t>(addr))) {
+        eff_prot = t_jit_write_protected ? (PROT_READ | PROT_EXEC) : (PROT_READ | PROT_WRITE);
+    }
+    int r = ::mprotect(addr, len, eff_prot);
+    if (r < 0 && rwx && (errno == EACCES || errno == EPERM) &&
+        darwin_is_jit_address(reinterpret_cast<uintptr_t>(addr))) {
+        g_jit_toggle_mode.store(true, std::memory_order_relaxed);
+        eff_prot = t_jit_write_protected ? (PROT_READ | PROT_EXEC) : (PROT_READ | PROT_WRITE);
+        r = ::mprotect(addr, len, eff_prot);
+    }
     if (r < 0) sync_darwin_errno_from_host();
-    if (r == 0 && (prot & PROT_EXEC)) {
+    if (r == 0 && rwx && darwin_is_jit_address(reinterpret_cast<uintptr_t>(addr))) {
+        // Track committed sub-range as active for toggle mode without unguarding surrounding PROT_NONE pages.
+        jit_region_commit(reinterpret_cast<uintptr_t>(addr), len);
+    }
+    if (r == 0 && (eff_prot & PROT_EXEC)) {
         __builtin___clear_cache(static_cast<char*>(addr), static_cast<char*>(addr) + len);
     }
     return r;

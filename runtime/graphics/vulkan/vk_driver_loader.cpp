@@ -23,6 +23,7 @@
 #include <cerrno>
 #include <cinttypes>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -54,6 +55,7 @@ struct LinkerApi {
 LinkerApi g_api;
 MlrVkHookStatusFn g_hook_status = nullptr;
 MlrVkHookKgslContextsFn g_hook_contexts = nullptr;
+MlrVkHookHeapStatsFn g_hook_heap_stats = nullptr;
 
 // Readable mapping check (/proc/self/maps) before decoding code bytes of libdl.
 bool address_readable(uintptr_t addr) {
@@ -246,6 +248,7 @@ void* open_custom_vulkan_loader(const VkDriverConfig& cfg) {
         return nullptr;
     }
     g_hook_contexts = reinterpret_cast<MlrVkHookKgslContextsFn>(dlsym(hook, "mlr_vkhook_kgsl_contexts"));
+    g_hook_heap_stats = reinterpret_cast<MlrVkHookHeapStatsFn>(dlsym(hook, "mlr_vkhook_heap_stats"));
     VkHookParams params{};
     params.abi_version = kVkHookAbiVersion;
     params.driver_dir = cfg.driver_dir.c_str();
@@ -256,6 +259,8 @@ void* open_custom_vulkan_loader(const VkDriverConfig& cfg) {
     params.get_exported_namespace = g_api.get_exported_namespace;
     params.link_namespaces = g_api.link_namespaces;
     params.caller_addr = g_api.caller;
+    const char* own_heap = std::getenv("MACHLATOR_DRIVER_HEAP");  // "0": the player turned it off (launcher: Debug)
+    params.driver_heap = own_heap && std::strcmp(own_heap, "0") == 0 ? 0u : 1u;
     if (init(&params) != 0) {
         MLR_LOGE(kTag, "mlr_vkhook_init rejected the parameters");
         return nullptr;
@@ -283,6 +288,13 @@ bool custom_driver_hal_loaded() {
     int loaded = 0;
     g_hook_status(&loaded);
     return loaded != 0;
+}
+
+bool custom_driver_heap_stats(DriverHeapStats* out) {
+    VkHookHeapStats s{};
+    if (!g_hook_heap_stats || !out || !g_hook_heap_stats(&s)) return false;
+    *out = {s.live_bytes, s.peak_bytes, s.reach_bytes, s.thread_heaps};
+    return true;
 }
 
 namespace {

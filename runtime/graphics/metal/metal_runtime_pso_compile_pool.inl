@@ -23,6 +23,8 @@
 //   5. The same for the pipelines made at a draw: other pass formats, static depth clamp. Points and lines are not put off:
 //      their draws are left out or wait.
 //   6. Releasing a pipeline state never waits for a build.
+//   7. A pipeline the game has not drawn with in any earlier run, of a game that makes many more than it draws, is set
+//      aside (AsideRule): the game's call returns at once, and it is built when a draw asks for it.
 // Compute pipelines are not part of this: what a skipped dispatch would have computed may be needed for good.
 // Off: every pipeline is finished when newRenderPipelineState returns, built on the calling thread.
 
@@ -65,6 +67,7 @@ namespace {
 uint32_t g_pso_pool_threads = 0;  // written once, before the threads start
 std::atomic<uint64_t> g_pso_released_early{0}, g_pso_create_waits{0}, g_pso_create_wait_ns{0};
 std::atomic<uint64_t> g_pso_released_loading{0};  // of those released early: while the game loads
+std::atomic<int64_t> g_pso_unknown{0};            // pipeline states made that no earlier run has drawn with (aside_now)
 
 void pso_pool_start(PsoPool& pool) {
     // The cores the process may use, two left for the game's render thread and the rest of the app; at most 4: more
@@ -73,6 +76,7 @@ void pso_pool_start(PsoPool& pool) {
     const unsigned usual = std::clamp<unsigned>(hc > 2 ? hc - 2 : 1, 2u, 4u);
     g_pso_pool_threads = std::max(usual, std::min(hc > 1 ? hc - 1 : 1u, 6u));
     pool.set_limits(usual, g_pso_pool_threads);
+    pool.set_ahead_of_need(128);
     for (uint32_t i = 0; i < g_pso_pool_threads; ++i) {
         std::thread([&pool, i, extra = i >= usual] {
             char name[16];
@@ -129,7 +133,42 @@ void gfx_build_discard(VkPipeline p) {
     if (p != VK_NULL_HANDLE && g_vk && g_vk->device() != VK_NULL_HANDLE) vkDestroyPipeline(g_vk->device(), p, nullptr);
 }
 
-PsoPool g_pso_pool{PsoPool::Hooks{&gfx_build_compile, &gfx_build_published, &gfx_build_discard, &pso_pool_start}};
+// Not on a hot phone: nobody has asked for these.
+bool pso_spare_time() { return compile_gov::look() < kBgHotLevel; }
+
+PsoPool g_pso_pool{PsoPool::Hooks{&gfx_build_compile, &gfx_build_published, &gfx_build_discard, &pso_pool_start, &pso_spare_time}};
+
+// Is this pipeline to be set aside (AsideRule)? MACHLATOR_BUILD_ALL_PIPELINES=1: none is, as up to 0.5.3.
+bool pso_set_aside(const GfxBuild& b) {
+    static const bool s_off = [] {
+        const char* v = std::getenv("MACHLATOR_BUILD_ALL_PIPELINES");
+        const bool off = v && v[0] == '1';
+        if (off) MLR_LOGI(kTag, "Render pipelines: all the game makes are built at once (MACHLATOR_BUILD_ALL_PIPELINES=1)");
+        return off;
+    }();
+    if (s_off || b.tess || b.debug_vs || g_debug_opts.pso_library_dir.empty()) return false;
+    size_t recorded = 0;
+    {
+        std::lock_guard lock(g_psolib_mtx);
+        bool known = false;
+        if (!psolib_load_locked()) return false;
+        if (psolib_drawn_before_locked(b.vs.fn, b.fs.fn, b.raster, b.sig, b.blend, b.vin, b.clamp && g_vk->depth_clamp_enabled(),
+                                       known) || !known) {
+            return false;
+        }
+        recorded = g_psolib_drawn_before;
+    }
+    const int64_t unknown = g_pso_unknown.fetch_add(1, std::memory_order_relaxed) + 1;
+    const auto drawn = static_cast<int64_t>(g_bg_jobs[static_cast<size_t>(BgRank::kRecord)].load(std::memory_order_relaxed));
+    if (!AsideRule::set_aside(recorded, unknown, drawn, g_pso_pool.stats.aside_gone.load(std::memory_order_relaxed))) return false;
+    static std::atomic<bool> s_said{false};
+    if (!s_said.exchange(true, std::memory_order_relaxed)) {
+        MLR_LOGI(kTag, "Render pipelines: the game has made %lld this run that it drew with in no earlier one (%zu recorded), and "
+                 "%lld were drawn with since: more of them are built only when a draw asks for them",
+                 static_cast<long long>(unknown), recorded, static_cast<long long>(drawn));
+    }
+    return true;
+}
 // Is a pipeline being built that the game has asked for?
 bool pso_pool_busy() {
     return g_pso_pool.busy() || g_cs_game_waits.load(std::memory_order_relaxed) > 0 || mvk::late::busy();
@@ -137,6 +176,8 @@ bool pso_pool_busy() {
 
 // newRenderPipelineState with background builds on.
 void pso_create_in_background(MlrMTLRenderPipelineState* pso, GfxBuild&& b) {
+    const bool draws = t_pass_frame != 0 && g_present_count.load(std::memory_order_relaxed) + 1 - t_pass_frame <= 1;
+    if (!draws && pso_set_aside(b) && g_pso_pool.submit(pso->main, GfxBuild(b), pso, /*background=*/true, BuildRank::kAside)) return;
     if (const VkPipeline p = gfx_build_from_cache(b)) {
         pso->main.value = p;
         return;
@@ -144,7 +185,7 @@ void pso_create_in_background(MlrMTLRenderPipelineState* pso, GfxBuild&& b) {
     PsoCreateWait w;
     w.start = steady_now_ns();
     w.not_cached = b.not_cached;
-    w.draws = t_pass_frame != 0 && g_present_count.load(std::memory_order_relaxed) + 1 - t_pass_frame <= 1;
+    w.draws = draws;
     if (!g_pso_pool.submit(pso->main, std::move(b), pso, /*background=*/true)) {
         g_pso_pool.wait(pso->main);  // the app is closing: no more threads
         return;
@@ -206,15 +247,23 @@ void note_skipped_draw(const MlrMTLRenderPipelineState* pso) {
 // away. At most 5 s: the Vulkan context is never destroyed (game_runner keeps it until the process ends), and the
 // launcher kills the process 6 s after nativeShutdown, so a longer wait would only lose the pipeline cache save.
 void pso_pool_stop() {
+    const size_t aside = g_pso_pool.stats.aside_now.load(std::memory_order_relaxed);
     const size_t dropped = g_pso_pool.stop(std::chrono::seconds(5));
     const auto& s = g_pso_pool.stats;
+    if (s.aside.load() != 0) {
+        MLR_LOGI(kTag, "Render pipelines set aside (not drawn with in earlier runs): %llu, a draw asked for %llu of them, %llu built "
+                 "in spare time, %llu released by the game before, %zu never built",
+                 static_cast<unsigned long long>(s.aside.load()), static_cast<unsigned long long>(s.aside_wanted.load()),
+                 static_cast<unsigned long long>(s.aside_built.load()), static_cast<unsigned long long>(s.aside_gone.load()), aside);
+    }
     if (s.submitted.load() == 0) return;
     MLR_LOGI(kTag, "Render pipeline builds stopped: %llu builds, %llu by the background threads, %llu by the thread that "
              "needed them, %llu outlived their pipeline state, %zu queued ones dropped; %llu creating calls returned "
              "early (%llu while the game loaded), %llu draws left out, %llu put off to the end of their %llu passes, %llu "
              "waits for another thread's build (%.0f ms)",
              static_cast<unsigned long long>(s.submitted.load()), static_cast<unsigned long long>(s.by_pool.load()),
-             static_cast<unsigned long long>(s.by_caller.load()), static_cast<unsigned long long>(s.orphaned.load()), dropped,
+             static_cast<unsigned long long>(s.by_caller.load()), static_cast<unsigned long long>(s.orphaned.load()),
+             dropped > aside ? dropped - aside : 0,
              static_cast<unsigned long long>(g_pso_released_early.load()),
              static_cast<unsigned long long>(g_pso_released_loading.load()),
              static_cast<unsigned long long>(g_gfx_skipped_draws.load()),
@@ -226,17 +275,23 @@ void pso_pool_stop() {
 // "Render pipelines" line of the perf log (10 s windows), for windows with new builds or draws left out.
 void log_pso_pool_window(double secs) {
     struct Snap {
-        uint64_t jobs, pool, caller, waits, wait_ns, early, create_ns, skipped, put_off, passes;
+        uint64_t jobs, pool, caller, waits, wait_ns, early, create_ns, skipped, put_off, passes, aside, aside_wanted, aside_built;
     };
     static Snap prev{};
     const auto& s = g_pso_pool.stats;
     const Snap cur{s.submitted.load(),  s.by_pool.load(), s.by_caller.load(),           s.waits.load(),
                    s.wait_ns.load(), g_pso_released_early.load(), g_pso_create_wait_ns.load(), g_gfx_skipped_draws.load(),
-                   g_put_off_draws.load(), g_put_off_passes.load()};
+                   g_put_off_draws.load(), g_put_off_passes.load(), s.aside.load(), s.aside_wanted.load(), s.aside_built.load()};
     const Snap d{cur.jobs - prev.jobs,       cur.pool - prev.pool,   cur.caller - prev.caller,       cur.waits - prev.waits,
                  cur.wait_ns - prev.wait_ns, cur.early - prev.early, cur.create_ns - prev.create_ns, cur.skipped - prev.skipped,
-                 cur.put_off - prev.put_off, cur.passes - prev.passes};
+                 cur.put_off - prev.put_off, cur.passes - prev.passes, cur.aside - prev.aside,
+                 cur.aside_wanted - prev.aside_wanted, cur.aside_built - prev.aside_built};
     prev = cur;
+    if (d.aside + d.aside_wanted + d.aside_built != 0) {
+        MLR_LOGI(kTag, "Render pipelines set aside %.1fs: %llu more (not drawn with in earlier runs), a draw asked for %llu, %llu "
+                 "built in spare time | now %u", secs, static_cast<unsigned long long>(d.aside),
+                 static_cast<unsigned long long>(d.aside_wanted), static_cast<unsigned long long>(d.aside_built), s.aside_now.load());
+    }
     if (d.jobs + d.skipped + d.waits == 0) return;
     MLR_LOGI(kTag, "Render pipelines %.1fs: %llu to build, %llu built by %u background threads, %llu by the thread that needed "
              "them | creating calls: %llu returned early, waited %.0f ms in all | draws: %llu left out, %llu put off to the "

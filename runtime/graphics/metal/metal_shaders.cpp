@@ -2172,13 +2172,33 @@ PretranslateStats pretranslate_metallib_files(const std::vector<std::string>& fi
 SpirvBuilder::SpirvBuilder(uint32_t addressing_model, uint32_t version)
     : version_(version), addr_model_(addressing_model) {}
 
+void SpirvBuilder::adopt(Buffers&& b) {
+    functions_ = std::move(b.functions);
+    types_consts_ = std::move(b.types_consts);
+    annotations_ = std::move(b.annotations);
+    fn_result_types_ = std::move(b.result_types);
+    for (auto* v : {&functions_, &types_consts_, &annotations_, &fn_result_types_}) v->clear();
+}
+
+SpirvBuilder::Buffers SpirvBuilder::take_buffers() {
+    return {std::move(functions_), std::move(types_consts_), std::move(annotations_), std::move(fn_result_types_)};
+}
+
 void SpirvBuilder::push_words(std::vector<uint32_t>& out, uint16_t opcode, const uint32_t* words, size_t count) {
     uint32_t wc = static_cast<uint32_t>(1 + count);
     out.push_back((wc << 16) | opcode);
     out.insert(out.end(), words, words + count);
 }
 
-void SpirvBuilder::push_word(std::vector<uint32_t>& out, uint16_t opcode, const std::vector<uint32_t>& words) {
+// One instruction whose operands come in two pieces.
+void SpirvBuilder::push_joined(std::vector<uint32_t>& out, uint16_t opcode, std::initializer_list<uint32_t> head,
+                               std::span<const uint32_t> tail) {
+    out.push_back((static_cast<uint32_t>(1 + head.size() + tail.size()) << 16) | opcode);
+    out.insert(out.end(), head.begin(), head.end());
+    out.insert(out.end(), tail.begin(), tail.end());
+}
+
+void SpirvBuilder::push_word(std::vector<uint32_t>& out, uint16_t opcode, std::span<const uint32_t> words) {
     push_words(out, opcode, words.data(), words.size());
 }
 
@@ -2234,22 +2254,16 @@ void SpirvBuilder::add_entry_point(uint32_t exec_model, uint32_t fn_id, const ch
     push_word(entry_points_, 15 /* OpEntryPoint */, w);
 }
 
-void SpirvBuilder::add_execution_mode(uint32_t fn_id, uint32_t mode, const std::vector<uint32_t>& params) {
-    std::vector<uint32_t> w{fn_id, mode};
-    w.insert(w.end(), params.begin(), params.end());
-    push_word(exec_modes_, 16 /* OpExecutionMode */, w);
+void SpirvBuilder::add_execution_mode(uint32_t fn_id, uint32_t mode, std::initializer_list<uint32_t> params) {
+    push_joined(exec_modes_, 16 /* OpExecutionMode */, {fn_id, mode}, params);
 }
 
-void SpirvBuilder::add_decorate(uint32_t target, uint32_t decoration, const std::vector<uint32_t>& params) {
-    std::vector<uint32_t> w{target, decoration};
-    w.insert(w.end(), params.begin(), params.end());
-    push_word(annotations_, 71 /* OpDecorate */, w);
+void SpirvBuilder::add_decorate(uint32_t target, uint32_t decoration, std::initializer_list<uint32_t> params) {
+    push_joined(annotations_, 71 /* OpDecorate */, {target, decoration}, params);
 }
 
-void SpirvBuilder::add_member_decorate(uint32_t struct_type, uint32_t member, uint32_t decoration, const std::vector<uint32_t>& params) {
-    std::vector<uint32_t> w{struct_type, member, decoration};
-    w.insert(w.end(), params.begin(), params.end());
-    push_word(annotations_, 72 /* OpMemberDecorate */, w);
+void SpirvBuilder::add_member_decorate(uint32_t struct_type, uint32_t member, uint32_t decoration, std::initializer_list<uint32_t> params) {
+    push_joined(annotations_, 72 /* OpMemberDecorate */, {struct_type, member, decoration}, params);
 }
 
 uint32_t SpirvBuilder::type_void() {
@@ -2347,18 +2361,14 @@ uint32_t SpirvBuilder::type_struct(const std::vector<uint32_t>& members) {
     }
     if (auto it = t_structs_.find(key); it != t_structs_.end()) return it->second;
     uint32_t id = alloc_id();
-    std::vector<uint32_t> w{id};
-    w.insert(w.end(), members.begin(), members.end());
-    push_word(types_consts_, 30 /* OpTypeStruct */, w);
+    push_joined(types_consts_, 30 /* OpTypeStruct */, {id}, members);
     t_structs_[key] = id;
     return id;
 }
 
 uint32_t SpirvBuilder::type_struct_unique(const std::vector<uint32_t>& members) {
     uint32_t id = alloc_id();
-    std::vector<uint32_t> w{id};
-    w.insert(w.end(), members.begin(), members.end());
-    push_word(types_consts_, 30 /* OpTypeStruct */, w);
+    push_joined(types_consts_, 30 /* OpTypeStruct */, {id}, members);
     return id;
 }
 
@@ -2376,9 +2386,7 @@ uint32_t SpirvBuilder::type_function(uint32_t ret_type, const std::vector<uint32
     for (uint32_t p : params) key.append(reinterpret_cast<const char*>(&p), sizeof(p));
     if (auto it = t_funcs_.find(key); it != t_funcs_.end()) return it->second;
     uint32_t id = alloc_id();
-    std::vector<uint32_t> w{id, ret_type};
-    w.insert(w.end(), params.begin(), params.end());
-    push_word(types_consts_, 33 /* OpTypeFunction */, w);
+    push_joined(types_consts_, 33 /* OpTypeFunction */, {id, ret_type}, params);
     t_funcs_[key] = id;
     return id;
 }
@@ -2516,9 +2524,7 @@ uint32_t SpirvBuilder::const_undef(uint32_t type_id) {
 
 uint32_t SpirvBuilder::const_composite(uint32_t type_id, const std::vector<uint32_t>& constituents) {
     uint32_t id = alloc_id();
-    std::vector<uint32_t> w{type_id, id};
-    w.insert(w.end(), constituents.begin(), constituents.end());
-    push_word(types_consts_, 44 /* OpConstantComposite */, w);
+    push_joined(types_consts_, 44 /* OpConstantComposite */, {type_id, id}, constituents);
     return id;
 }
 
@@ -2531,9 +2537,7 @@ uint32_t SpirvBuilder::spec_const_u32(uint32_t type_id, uint32_t default_value, 
 
 uint32_t SpirvBuilder::spec_const_composite(uint32_t type_id, const std::vector<uint32_t>& constituents) {
     uint32_t id = alloc_id();
-    std::vector<uint32_t> w{type_id, id};
-    w.insert(w.end(), constituents.begin(), constituents.end());
-    push_word(types_consts_, 51 /* OpSpecConstantComposite */, w);
+    push_joined(types_consts_, 51 /* OpSpecConstantComposite */, {type_id, id}, constituents);
     return id;
 }
 
@@ -2548,16 +2552,18 @@ uint32_t SpirvBuilder::add_variable(uint32_t ptr_type_id, uint32_t storage_class
 }
 
 void SpirvBuilder::begin_function(uint32_t ret_type_id, uint32_t fn_id, uint32_t fn_type_id) {
+    ++blocks_begun_;
     push_word(functions_, 54 /* OpFunction */, {ret_type_id, fn_id, 0, fn_type_id});
 }
 
 uint32_t SpirvBuilder::add_label() {
     uint32_t id = alloc_id();
-    push_word(functions_, 248 /* OpLabel */, {id});
+    add_label_id(id);
     return id;
 }
 
 void SpirvBuilder::add_label_id(uint32_t id) {
+    ++blocks_begun_;
     push_word(functions_, 248 /* OpLabel */, {id});
 }
 
@@ -2589,7 +2595,7 @@ void SpirvBuilder::note_result_type(uint16_t opcode, const uint32_t* operands, s
     fn_result_types_[id] = operands[0];
 }
 
-void SpirvBuilder::emit_op(uint16_t opcode, const std::vector<uint32_t>& operands) {
+void SpirvBuilder::emit_op(uint16_t opcode, std::span<const uint32_t> operands) {
     note_result_type(opcode, operands.data(), operands.size());
     push_words(functions_, opcode, operands.data(), operands.size());
 }
@@ -2626,6 +2632,8 @@ void SpirvBuilder::end_function() {
 
 std::vector<uint32_t> SpirvBuilder::finalize() const {
     std::vector<uint32_t> out;
+    out.reserve(8 + caps_.size() + exts_.size() + ext_imports_.size() + entry_points_.size() + exec_modes_.size() +
+                annotations_.size() + types_consts_.size() + functions_.size());
     out.push_back(kSpirvMagic);
     out.push_back(version_);
     out.push_back(0u);           // generator

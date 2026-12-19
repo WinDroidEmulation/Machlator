@@ -1,0 +1,145 @@
+#pragma once
+
+#include <unistd.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <initializer_list>
+
+#include "gl_host.hpp"
+
+// A finished OpenGL frame into a swapchain image of the runtime's Vulkan device where the driver has no dma-bufs
+// (Qualcomm's own driver; Turnip and the desktop drivers have them, gl_context.cpp). The image is in LINEAR tiling, so
+// its rows are where vkGetImageSubresourceLayout says, and there are two ways to it:
+//  - its memory, exported as an opaque file descriptor, is the storage of a GL texture (GL_EXT_memory_object_fd). Vulkan
+//    promises the same layout on both sides only for images created alike, which another API's are not quite: so the
+//    layout is checked once, with a pattern the CPU reads through its own mapping of the image;
+//  - glReadPixels straight into that mapping. Slower (the GPU's copy is waited for, then the CPU's), needs nothing.
+// All of it on the thread that has the context current. Header only: tests/test_gl_frames builds it against a PC's Zink.
+namespace machlator::gfx::gl {
+
+// VkContext::SharedImage without Vulkan.
+struct LinearImage {
+    int fd = -1;               // its memory as an opaque fd, or -1
+    uint64_t memory_size = 0;  // of the whole allocation the fd stands for
+    bool dedicated = false;
+    uint8_t* pixels = nullptr;  // the first row, mapped; nullptr: not visible to the CPU
+    uint64_t pitch = 0;         // bytes between rows
+};
+
+// The extension, asked of the current context of the host itself (not what the game is told).
+inline bool host_has_extension(const Egl* e, const char* name) {
+    GLint n = 0;
+    e->GetIntegerv(GL_NUM_EXTENSIONS, &n);
+    for (GLint i = 0; e->GetStringi && i < n; ++i) {
+        const auto* s = reinterpret_cast<const char*>(e->GetStringi(GL_EXTENSIONS, static_cast<GLuint>(i)));
+        if (s && std::strcmp(s, name) == 0) return true;
+    }
+    return false;
+}
+
+inline bool can_import_memory_fd(const Egl* e) {
+    return e->CreateMemoryObjectsEXT && e->DeleteMemoryObjectsEXT && e->MemoryObjectParameterivEXT &&
+           e->ImportMemoryFdEXT && e->TexStorageMem2DEXT && e->TexParameteri && e->GetIntegeri_v && e->ColorMaski &&
+           e->ScissorIndexed && e->ClearBufferfv && e->GlGetError && host_has_extension(e, "GL_EXT_memory_object_fd");
+}
+inline bool can_read_back(const Egl* e) {
+    return e->ReadPixels && e->PixelStorei && e->BindBuffer && host_has_extension(e, "GL_MESA_pack_invert");
+}
+
+// The image's memory as the storage of the texture bound to GL_TEXTURE_2D. False: refused (GL's errors of it are taken).
+inline bool import_memory_fd(const Egl* e, const LinearImage& image, uint32_t w, uint32_t h) {
+    const int fd = image.fd >= 0 ? ::dup(image.fd) : -1;  // a successful import takes it
+    if (fd < 0) return false;
+    while (e->GlGetError() != 0) {  // the game's own, so that the ones below are ours
+    }
+    GLuint memory = 0;
+    e->CreateMemoryObjectsEXT(1, &memory);
+    const GLint dedicated = image.dedicated ? 1 : 0;
+    e->MemoryObjectParameterivEXT(memory, GL_DEDICATED_MEMORY_OBJECT_EXT, &dedicated);
+    e->ImportMemoryFdEXT(memory, image.memory_size, GL_HANDLE_TYPE_OPAQUE_FD_EXT, fd);
+    bool ok = e->GlGetError() == 0;
+    if (!ok) ::close(fd);
+    if (ok) {
+        e->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_TILING_EXT, GL_LINEAR_TILING_EXT);
+        e->TexStorageMem2DEXT(GL_TEXTURE_2D, 1, GL_RGBA8, static_cast<GLsizei>(w), static_cast<GLsizei>(h), memory, 0);
+        ok = e->GlGetError() == 0;
+    }
+    e->DeleteMemoryObjectsEXT(1, &memory);  // the texture keeps the memory
+    while (e->GlGetError() != 0) {
+    }
+    return ok;
+}
+
+// Whether what GL writes into the image arrives at the rows and columns Vulkan sees. The framebuffer over the texture is
+// bound to GL_DRAW_FRAMEBUFFER; the game's state that a clear obeys is put back.
+inline bool layout_matches(const Egl* e, const LinearImage& image, uint32_t w, uint32_t h) {
+    if (!image.pixels || w < 8 || h < 8) return false;
+    static constexpr uint8_t kGround[4] = {0x21, 0x43, 0x65, 0xff}, kCorner[4] = {0xfe, 0x01, 0x80, 0xff},
+                             kMiddle[4] = {0x10, 0xe0, 0x35, 0xff};
+    const uint32_t bw = w / 8, bh = h / 8, mx = w / 4, my = h / 2;
+    GLint box[4] = {}, mask[4] = {1, 1, 1, 1};
+    const bool scissor = e->IsEnabled(GL_SCISSOR_TEST);
+    const bool discard = e->IsEnabled(GL_RASTERIZER_DISCARD);
+    e->GetIntegeri_v(GL_SCISSOR_BOX, 0, box);
+    e->GetIntegeri_v(GL_COLOR_WRITEMASK, 0, mask);
+    e->Enable(GL_SCISSOR_TEST);
+    if (discard) e->Disable(GL_RASTERIZER_DISCARD);
+    e->ColorMaski(0, 1, 1, 1, 1);
+    auto fill = [&](uint32_t x, uint32_t y, uint32_t fw, uint32_t fh, const uint8_t (&c)[4]) {
+        const float value[4] = {c[0] / 255.0f, c[1] / 255.0f, c[2] / 255.0f, c[3] / 255.0f};
+        e->ScissorIndexed(0, static_cast<GLint>(x), static_cast<GLint>(y), static_cast<GLsizei>(fw), static_cast<GLsizei>(fh));
+        e->ClearBufferfv(GL_COLOR, 0, value);
+    };
+    fill(0, 0, w, h, kGround);
+    fill(w - bw, h - bh, bw, bh, kCorner);
+    fill(mx, my, bw, bh, kMiddle);
+    e->ScissorIndexed(0, box[0], box[1], box[2], box[3]);
+    e->ColorMaski(0, mask[0] != 0, mask[1] != 0, mask[2] != 0, mask[3] != 0);
+    if (discard) e->Enable(GL_RASTERIZER_DISCARD);
+    if (!scissor) e->Disable(GL_SCISSOR_TEST);
+    e->Finish();
+    if (e->GlGetError() != 0) {
+        while (e->GlGetError() != 0) {
+        }
+        return false;
+    }
+    auto is = [&](uint32_t x, uint32_t y, const uint8_t (&want)[4]) {
+        const volatile uint8_t* p = image.pixels + uint64_t{y} * image.pitch + uint64_t{x} * 4;
+        for (int i = 0; i < 4; ++i) {
+            if (std::abs(int{p[i]} - int{want[i]}) > 1) return false;
+        }
+        return true;
+    };
+    return is(0, 0, kGround) && is(w - 1, 0, kGround) && is(0, h - 1, kGround) && is(w - 1, h - 1, kCorner) &&
+           is(w - bw, h - bh, kCorner) && is(w - bw - 1, h - 1, kGround) && is(w - 1, h - bh - 1, kGround) &&
+           is(mx, my, kMiddle) && is(mx + bw - 1, my + bh - 1, kMiddle) && is(mx - 1, my, kGround) &&
+           is(mx + bw, my + bh - 1, kGround) && is(mx, my - 1, kGround);
+}
+
+// The back buffer of framebuffer 0 into the mapped image, its top row first. The game's pixel store state is put back; its
+// framebuffer binding and read buffer are the caller's.
+inline void read_back_frame(const Egl* e, const LinearImage& image, uint32_t w, uint32_t h) {
+    struct State {
+        GLenum name;
+        GLint value, old;
+    } state[] = {{GL_PACK_SWAP_BYTES, 0, 0}, {GL_PACK_LSB_FIRST, 0, 0}, {GL_PACK_SKIP_ROWS, 0, 0},
+                 {GL_PACK_SKIP_PIXELS, 0, 0}, {GL_PACK_ALIGNMENT, 4, 0}, {GL_PACK_INVERT_MESA, 1, 0},
+                 {GL_PACK_ROW_LENGTH, static_cast<GLint>(image.pitch / 4), 0}};
+    GLint buffer = 0;
+    e->GetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &buffer);
+    if (buffer) e->BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    for (State& s : state) {
+        e->GetIntegerv(s.name, &s.old);
+        if (s.old != s.value) e->PixelStorei(s.name, s.value);
+    }
+    e->ReadPixels(0, 0, static_cast<GLsizei>(w), static_cast<GLsizei>(h), GL_RGBA, GL_UNSIGNED_BYTE, image.pixels);
+    for (const State& s : state) {
+        if (s.old != s.value) e->PixelStorei(s.name, s.old);
+    }
+    if (buffer) e->BindBuffer(GL_PIXEL_PACK_BUFFER, static_cast<GLuint>(buffer));
+}
+
+}  // namespace machlator::gfx::gl

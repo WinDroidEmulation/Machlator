@@ -111,7 +111,7 @@ void* egl_library() {
 // libvulkan.so: Machlator's patch to zink_screen.c reads these two addresses at eglInitialize.
 void hand_vulkan_to_zink() {
     // EGL's surfaceless platform takes Zink without a DRM device (an app has none) only when asked for it by name
-    // (tools/zink/patch_zink.py).
+    // (github.com/K1rAQu/Machlator-Zink, patches/).
     setenv("MESA_LOADER_DRIVER_OVERRIDE", "zink", 1);
     char gipa[32], gdpa[32];
     if (!vkGetInstanceProcAddr || !vkGetDeviceProcAddr) {
@@ -189,6 +189,20 @@ void init_egl() {
          load_gl(e.EGLImageTargetTexture2DOES, "glEGLImageTargetTexture2DOES") && load_gl(e.Finish, "glFinish") &&
          load_gl(e.Flush, "glFlush") && load_gl(e.GetString, "glGetString");
     e.GetStringi = reinterpret_cast<decltype(e.GetStringi)>(e.GetProcAddress("glGetStringi"));  // GL 3.0
+    load_gl(e.GlGetError, "glGetError");
+    load_gl(e.TexParameteri, "glTexParameteri");
+    load_gl(e.CreateMemoryObjectsEXT, "glCreateMemoryObjectsEXT");
+    load_gl(e.DeleteMemoryObjectsEXT, "glDeleteMemoryObjectsEXT");
+    load_gl(e.MemoryObjectParameterivEXT, "glMemoryObjectParameterivEXT");
+    load_gl(e.ImportMemoryFdEXT, "glImportMemoryFdEXT");
+    load_gl(e.TexStorageMem2DEXT, "glTexStorageMem2DEXT");
+    load_gl(e.GetIntegeri_v, "glGetIntegeri_v");
+    load_gl(e.ColorMaski, "glColorMaski");
+    load_gl(e.ScissorIndexed, "glScissorIndexed");
+    load_gl(e.ClearBufferfv, "glClearBufferfv");
+    load_gl(e.BindBuffer, "glBindBuffer");
+    load_gl(e.PixelStorei, "glPixelStorei");
+    load_gl(e.ReadPixels, "glReadPixels");
     if (!ok) {
         MLR_LOGE(kTag, "EGL: the host GL lacks a function the runtime calls: no OpenGL");
         return;
@@ -196,7 +210,6 @@ void init_egl() {
     MLR_LOGI(kTag, "EGL %d.%d (%s, %s): surfaceless contexts %s, sRGB pbuffers %s, dma-buf import %s", major, minor,
              e.QueryString(e.dpy, EGL_VENDOR), e.QueryString(e.dpy, EGL_VERSION), e.surfaceless ? "yes" : "no",
              e.colorspace ? "yes" : "no", e.dma_buf ? "yes" : "no");
-    if (!e.dma_buf) MLR_LOGE(kTag, "EGL: no dma-buf import: frames cannot reach the screen");
     g_egl_ok = true;
 }
 

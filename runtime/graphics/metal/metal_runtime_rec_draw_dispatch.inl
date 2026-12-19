@@ -1213,11 +1213,30 @@ void enc_end_encoding(MlrMTLRenderCommandEncoder* enc, objc::SEL) {
     }
 }
 
-void* cb_compute_encoder(MlrMTLCommandBuffer* cb, objc::SEL) {
+// MACHLATOR_SERIAL_COMPUTE=1: every compute encoder is a serial one, as up to 0.5.3 (to compare).
+bool concurrent_compute() {
+    static const bool s_on = [] {
+        const char* v = std::getenv("MACHLATOR_SERIAL_COMPUTE");
+        const bool on = !(v && v[0] == '1');
+        MLR_LOGI(kTag, "Concurrent compute encoders: %s",
+                 on ? "their dispatches overlap, as on a Mac" : "treated as serial ones (MACHLATOR_SERIAL_COMPUTE=1)");
+        return on;
+    }();
+    return s_on;
+}
+void* make_compute_encoder(MlrMTLCommandBuffer* cb, uint64_t dispatch_type) {
     auto* enc = static_cast<MlrMTLComputeCommandEncoder*>(objc::alloc_object(g_cls_compute_enc, sizeof(MlrMTLComputeCommandEncoder)));
     enc->cmd_buf = cb;
+    enc->concurrent = dispatch_type == 1 && concurrent_compute();
+    enc->barrier_due = true;  // the object is calloc'ed
+    hot_add(dispatch_type == 1 ? kHotComputeEncConcurrent : kHotComputeEncSerial);
     if (cb) ++cb->enc_since_rp;  // render pass statistics
     return adopt_cb_transient(cb, enc);
+}
+void* cb_compute_encoder(MlrMTLCommandBuffer* cb, objc::SEL) { return make_compute_encoder(cb, 0); }
+void* cb_compute_encoder_type(MlrMTLCommandBuffer* cb, objc::SEL, uint64_t type) { return make_compute_encoder(cb, type); }
+void* cb_compute_encoder_desc(MlrMTLCommandBuffer* cb, objc::SEL, ComputePassDesc* d) {
+    return make_compute_encoder(cb, d ? d->dispatch_type : 0);
 }
 void cenc_set_pso(MlrMTLComputeCommandEncoder* enc, objc::SEL, MlrMTLComputePipelineState* pso) {
     if (!enc || !enc->cmd_buf || !pso) return;
@@ -1260,7 +1279,9 @@ VkPipeline cenc_prepare_dispatch_args(MlrMTLComputeCommandEncoder* enc, MTLSize 
         enc->cmd_buf->last_traced_pso.exchange(enc->active_pso, std::memory_order_relaxed) != enc->active_pso) {
         trace_cb(enc->cmd_buf, trace_fn_tag(enc->active_pso->fn));
     }
-    VkPipeline pipe = compute_variant(enc->active_pso, tg);
+    bool left_out = false;
+    VkPipeline pipe = compute_variant(enc->active_pso, tg, &left_out);
+    if (left_out) return VK_NULL_HANDLE;
     if (pipe == VK_NULL_HANDLE) {
         if (s_drop_warn.fetch_add(1, std::memory_order_relaxed) < 32) {
             MLR_LOGE(kTag, "Dispatch DROPPED at frame %llu: no pipeline for %s tg=%llux%llux%llu",
@@ -1346,6 +1367,19 @@ bool cenc_dispatch_prologue_locked(MlrMTLComputeCommandEncoder* enc, VkPipeline 
     // dispatch reads or overwrites what the previous one wrote, and which dispatches do is not known here. Measured
     // in 0.1.128 with an experiment that dropped 94 of 148 of them per frame: GPU time moved by at most 0.5 ms of
     // 78 (docs/optimization-audit-3.md), so there is nothing to gain from tracking dispatch dependencies.
+    //
+    // An encoder the game made concurrent says it itself: its dispatches are independent of each other until the next
+    // memoryBarrier... (Metal tracks nothing inside such an encoder). The barrier of its first dispatch holds for all of
+    // them: what they were recorded after is the same. Only indirect arguments need one more when that barrier left
+    // them out.
+    MlrMTLCommandBuffer* const cb = enc->cmd_buf;
+    sync_test::full_barrier(cmd, sync_test::kDispatch);
+    if (enc->concurrent && !enc->barrier_due && cb->compute_finish_pending && (!indirect || enc->indirect_ready)) {
+        hot_add(kHotCcBarriersSkipped);
+        return true;
+    }
+    enc->barrier_due = false;
+    enc->indirect_ready = indirect;
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     VkPipelineStageFlags src_stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -1368,7 +1402,6 @@ bool cenc_dispatch_prologue_locked(MlrMTLComputeCommandEncoder* enc, VkPipeline 
         dst_stages |= VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
         mb.dstAccessMask |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
     }
-    sync_test::full_barrier(cmd, sync_test::kDispatch);
     vkCmdPipelineBarrier(cmd, src_stages, dst_stages, 0, 1, &mb, 0, nullptr, 0, nullptr);
     count_barrier(enc->cmd_buf->compute_finish_pending ? kBarDispatchCc : kBarDispatchFull);
     return true;

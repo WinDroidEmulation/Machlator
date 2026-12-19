@@ -60,10 +60,18 @@ constexpr uint32_t kCollectionApplication = 1;
 constexpr uint32_t kReportInput = 0, kReportOutput = 1;
 constexpr uint32_t kScaleCalibrated = 0, kScalePhysical = 1;
 
-constexpr uint32_t kVendorId = 0x045E, kProductId = 0x028E, kVersion = 0x0114;
+// Java games (LWJGL's GLFW) get version 0 and a hat switch, all others the pad as it always was: Rewired (Unity) knows
+// it by these numbers and by its list of elements.
+// Version 0 matches the canonical macOS 360Controller SDL/GLFW GameControllerDB GUID
+// (030000005e0400008e02000000000000: a:b0..dpright:b14, a0..a5 with +Y down).
+// Version 0x0114 only exists as a Linux xpad entry (POV hat), leaving GLFW's
+// glfwJoystickIsGamepad() / glfwGetGamepadState() returning false on macOS, while
+// 0x0110 has inverted Y axes (a1~/a4~).
+constexpr uint32_t kVendorId = 0x045E, kProductId = 0x028E, kVersion = 0x0114, kVersionJava = 0;
 constexpr const char* kProductName = "Xbox 360 Wired Controller";
 constexpr const char* kManufacturer = "Microsoft";
 constexpr uint32_t kUsagePageDesktop = 0x01, kUsageGamePad = 0x05, kUsageJoystick = 0x04, kUsageMultiAxis = 0x08;
+constexpr uint32_t kUsageHatSwitch = 0x39;
 constexpr uint32_t kUsagePageButton = 0x09;
 constexpr size_t kReportSize = 20;
 constexpr uint32_t kLocationId = 0x14200000;
@@ -309,6 +317,23 @@ constexpr AxisDef kAxes[kAxisCount] = {
     {0x33, 80, 16, -32768, 32767}, {0x34, 96, 16, -32768, 32767},
 };
 
+// Standard HID Hat Switch value (0=N, 1=NE, 2=E, 3=SE, 4=S, 5=SW, 6=W, 7=NW, 8=centered/null).
+int64_t hat_value(uint32_t buttons) {
+    const bool u = ((buttons >> kVgpDpadUp) & 1u) != 0;
+    const bool d = ((buttons >> kVgpDpadDown) & 1u) != 0;
+    const bool l = ((buttons >> kVgpDpadLeft) & 1u) != 0;
+    const bool r = ((buttons >> kVgpDpadRight) & 1u) != 0;
+    const int y = (u ? -1 : 0) + (d ? 1 : 0);
+    const int x = (l ? -1 : 0) + (r ? 1 : 0);
+    if (y < 0) return x > 0 ? 1 : (x < 0 ? 7 : 0);
+    if (y > 0) return x > 0 ? 3 : (x < 0 ? 5 : 4);
+    if (x > 0) return 2;
+    if (x < 0) return 6;
+    return 8;  // centered (out of logical 0..7 range -> GLFW_HAT_CENTERED)
+}
+constexpr size_t kHatElementOffset = 1 + kButtonCount + kAxisCount;
+bool java_game() { return guest_image_loaded("/libjli.dylib") || guest_image_loaded("/libjvm.dylib"); }
+
 // The report descriptor of that layout (kIOHIDReportDescriptorKey).
 constexpr uint8_t kDescriptor[] = {
     0x05, 0x01, 0x09, 0x05, 0xA1, 0x01,              // Generic Desktop, Game Pad, Collection (Application)
@@ -369,6 +394,10 @@ DeviceObj* device_locked() {
     for (const AxisDef& a : kAxes) {
         d->elements.push_back(new_element(cookie++, kTypeMisc, kUsagePageDesktop, a.usage, a.lmin, a.lmax, a.size, a.bit));
     }
+    // Mirror the D-pad as a standard HID Hat Switch (usage 0x39, logical 0..7, null=8) so callers
+    // that poll glfwGetJoystickHats() (e.g. Project Zomboid's LWJGLx Controller) see D-pad presses too.
+    const bool java = java_game();
+    if (java) d->elements.push_back(new_element(cookie++, kTypeMisc, kUsagePageDesktop, kUsageHatSwitch, 0, 7, 8, 0));
     std::vector<void*> kids;
     for (size_t i = 1; i < d->elements.size(); ++i) {
         d->elements[i]->parent = app;
@@ -377,7 +406,11 @@ DeviceObj* device_locked() {
     app->children = cf_array(kids);
     const uint64_t ts = darwin_mach_absolute_time();
     for (ElementObj* e : d->elements) {
-        if (e->type != kTypeCollection) e->value_obj = new_value(e, 0, ts);
+        if (e->type != kTypeCollection) {
+            const int64_t init_v = (e->page == kUsagePageDesktop && e->usage == kUsageHatSwitch) ? 8 : 0;
+            e->value = init_v;
+            e->value_obj = new_value(e, init_v, ts);
+        }
     }
     d->report[1] = static_cast<uint8_t>(kReportSize);
 
@@ -386,7 +419,7 @@ DeviceObj* device_locked() {
     d->props["VendorID"] = num(kVendorId);
     d->props["VendorIDSource"] = num(0);
     d->props["ProductID"] = num(kProductId);
-    d->props["VersionNumber"] = num(kVersion);
+    d->props["VersionNumber"] = num(java ? kVersionJava : kVersion);
     d->props["Manufacturer"] = cf_make_string(kManufacturer);
     d->props["Product"] = cf_make_string(kProductName);
     d->props["SerialNumber"] = cf_make_string("MLR0000001");
@@ -614,17 +647,17 @@ void put_bits(Report& r, uint32_t bit, uint32_t size, int64_t v) {
 void hid_gamepad_feed(const VirtualGamepadState& st) {
     if (!g_cls_device) return;  // not registered (Cyberpunk's set)
     // Element values of this state.
-    int64_t nv[kButtonCount + kAxisCount];
+    int64_t nv[kButtonCount + kAxisCount + 1];
     for (size_t i = 0; i < kButtonCount; ++i) nv[i] = (st.buttons >> kButtons[i].vgp) & 1u;
     const float axes[kAxisCount] = {st.lt, st.rt, st.lx, -st.ly, st.rx, -st.ry};  // HID: +Y down
     for (int a = 0; a < kAxisCount; ++a) nv[kButtonCount + a] = axis_value(kAxes[a], axes[a]);
+    nv[kButtonCount + kAxisCount] = hat_value(st.buttons);
     bool any = st.buttons != 0;
     for (int a = 0; a < kAxisCount; ++a) any = any || std::llabs(nv[kButtonCount + a]) > (kAxes[a].lmin < 0 ? 8000 : 30);
 
     std::vector<const Scheduled*> to_signal;
     {
         std::lock_guard lock(g_mtx);
-        DeviceObj* d = device_locked();
         if (!g_attached) {
             if (!any) return;
             bool wanted = false;
@@ -636,6 +669,7 @@ void hid_gamepad_feed(const VirtualGamepadState& st) {
                 }
                 return;
             }
+            device_locked();  // made no sooner than it is wanted: what it looks like depends on the game (java_game)
             g_attached = true;
             MLR_LOGI(kTag, "Virtual pad attached as a HID game pad: %s (VID 0x%04X PID 0x%04X), %zu manager(s)",
                      kProductName, kVendorId, kProductId, g_managers.size());
@@ -643,14 +677,17 @@ void hid_gamepad_feed(const VirtualGamepadState& st) {
                 if (manager_matches(m)) to_signal.push_back(&m->sched);
             }
         }
+        DeviceObj* d = device_locked();
         const uint64_t ts = darwin_mach_absolute_time();
         bool changed = false;
-        for (size_t i = 0; i < kButtonCount + kAxisCount; ++i) {
+        for (size_t i = 0; i < kButtonCount + kAxisCount + 1 && 1 + i < d->elements.size(); ++i) {
             ElementObj* e = d->elements[1 + i];
             if (e->value == nv[i]) continue;
             changed = true;
             e->value = nv[i];
-            put_bits(d->report, e->bit_offset, e->report_size, nv[i]);
+            if (1 + i != kHatElementOffset) {
+                put_bits(d->report, e->bit_offset, e->report_size, nv[i]);
+            }
             release(e->value_obj_old);
             e->value_obj_old = e->value_obj;
             e->value_obj = new_value(e, nv[i], ts);

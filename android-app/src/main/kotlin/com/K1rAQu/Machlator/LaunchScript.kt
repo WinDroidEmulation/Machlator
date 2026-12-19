@@ -123,6 +123,36 @@ object LaunchScript {
         return Parsed(exec?.first, exec?.second ?: emptyList(), execDir ?: st.cwd, execEnv ?: st.env(), st.notes)
     }
 
+    /** What the player typed as a game's launch options: arguments, and "NAME=value" variables in front of %command%. */
+    class LaunchOptions(val args: List<String>, val env: List<String>)
+
+    /**
+     * Launch options as Steam takes them: words split at spaces and line breaks, quotes (' or ") keep a word together,
+     * a backslash takes the next character as it is outside of single quotes. With a %command% among them, the
+     * NAME=value words before it are environment variables and the words after it arguments; without one, all are arguments.
+     */
+    fun launchOptions(text: String): LaunchOptions {
+        val words = ArrayList<String>()
+        val word = StringBuilder()
+        var open = false  // inside a word, also an empty quoted one
+        var quote = '\u0000'
+        var i = 0
+        while (i < text.length) {
+            val c = text[i++]
+            when {
+                c == '\\' && quote != '\'' && i < text.length && (text[i] in "\\\"'" || quote == '\u0000') -> { word.append(text[i++]); open = true }
+                quote != '\u0000' -> if (c == quote) quote = '\u0000' else word.append(c)
+                c == '"' || c == '\'' -> { quote = c; open = true }
+                c.isWhitespace() -> if (open) { words += word.toString(); word.setLength(0); open = false }
+                else -> { word.append(c); open = true }
+            }
+        }
+        if (open) words += word.toString()
+        val command = words.indexOf("%command%")
+        if (command < 0) return LaunchOptions(words, emptyList())
+        return LaunchOptions(words.drop(command + 1), words.take(command).filter { ASSIGN.matches(it) })
+    }
+
     private class Cond(var active: Boolean, var taken: Boolean, val parentActive: Boolean)
 
     private val ASSIGN = Regex("^[A-Za-z_][A-Za-z0-9_]*=.*", RegexOption.DOT_MATCHES_ALL)

@@ -266,7 +266,9 @@ extern "C" int darwin_sysctlbyname(
     // Once per name: the game polls vm.swapusage ~37 times a second.
     if (log_first_time(("sysctlbyname:" + k).c_str())) MLR_LOGI(kTag, "sysctlbyname('%s') (logged once per name)", name);
     if (k == "hw.ncpu" || k == "hw.physicalcpu" || k == "hw.physicalcpu_max" ||
-        k == "hw.logicalcpu" || k == "hw.logicalcpu_max" || k == "hw.activecpu") {
+        k == "hw.logicalcpu" || k == "hw.logicalcpu_max" || k == "hw.activecpu" ||
+        k == "machdep.cpu.core_count" || k == "machdep.cpu.thread_count" || k == "machdep.cpu.cores_per_package" ||
+        k == "machdep.cpu.logical_per_package") {
         return write_sysctl_val<int32_t>(oldp, oldlenp, cpu_count_answer(name));
     }
     if (k == "hw.memsize") {
@@ -462,6 +464,7 @@ extern "C" long darwin_sysconf(int name) {
         case 29: r = getpagesize(); break;
         case 57: r = cpu_count_answer("sysconf(_SC_NPROCESSORS_CONF)"); break;
         case 58: r = cpu_count_answer("sysconf(_SC_NPROCESSORS_ONLN)"); break;
+        case 70: case 71: r = 4096; break;         // _SC_GETGR_R_SIZE_MAX, _SC_GETPW_R_SIZE_MAX
         case 200: r = static_cast<long>(get_safe_memsize_bytes() / static_cast<uint64_t>(getpagesize())); break;
         default:
             MLR_LOGW(kTag, "Unhandled Darwin sysconf(%d)", name);
@@ -967,7 +970,38 @@ extern "C" const char* darwin_dlerror() {
     return t_dl_error_out.c_str();
 }
 
-extern "C" int darwin_dladdr(const void* /*addr*/, void* /*info*/) {
+// dladdr(addr, &info): fill the guest's Dl_info (same four pointers in the same order as glibc's) from the loader's
+// lock-free image-range table, falling back to host dladdr for runtime/host addresses. dli_sname stays null (valid
+// "no symbol" answer on macOS).
+extern "C" int darwin_dladdr(const void* addr, void* info) {
+    if (!addr || !info) return 0;
+    auto* di = static_cast<Dl_info*>(info);
+    uintptr_t base = 0;
+    const char* name = nullptr;
+    if (g_dyld && g_dyld->find_image_for_address(reinterpret_cast<uintptr_t>(addr), base, name) && name) {
+        di->dli_fname = name;
+        di->dli_fbase = reinterpret_cast<void*>(base);
+        di->dli_sname = nullptr;
+        di->dli_saddr = nullptr;
+        static std::atomic<int> s_logged{0};
+        if (s_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+            MLR_LOGI(kTag, "dladdr(%p) -> %s + 0x%lx", addr, name,
+                     static_cast<unsigned long>(reinterpret_cast<uintptr_t>(addr) - base));
+        }
+        return 1;
+    }
+    Dl_info host{};
+    if (::dladdr(addr, &host) && host.dli_fname) {
+        di->dli_fname = host.dli_fname;
+        di->dli_fbase = host.dli_fbase;
+        di->dli_sname = nullptr;
+        di->dli_saddr = nullptr;
+        static std::atomic<int> s_logged_host{0};
+        if (s_logged_host.fetch_add(1, std::memory_order_relaxed) < 4) {
+            MLR_LOGI(kTag, "dladdr(%p) -> host %s", addr, host.dli_fname);
+        }
+        return 1;
+    }
     return 0;
 }
 

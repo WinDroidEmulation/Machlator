@@ -1221,6 +1221,49 @@ int compat_mach_vm_read_overwrite(uint32_t, uint64_t addr, uint64_t size, uint64
     if (outsize) *outsize = size;
     return kKernSuccess;
 }
+// mach_vm_region(task, *addr, *size, flavor, info, *count, *object): the region that holds *addr, or the first one past
+// it. Below 4 GiB is nothing on macOS (__PAGEZERO) and ART's heap here: passed over, as vm_alloc refuses it.
+int compat_mach_vm_region(uint32_t, uint64_t* addr, uint64_t* size, int flavor, void* info, uint32_t* count,
+                       uint32_t* object) {
+    // vm_region_basic_info_data_64_t, in which the offset lies at 20 (packed to 4).
+    struct BasicInfo64 {
+        int32_t protection, max_protection;
+        uint32_t inheritance, shared, reserved, offset[2];
+        int32_t behavior;
+        uint16_t user_wired_count, pad;
+    };
+    static_assert(sizeof(BasicInfo64) == 36);
+    constexpr int kBasicInfo64 = 9, kBasicInfo = 10;  // a 64-bit task gets the 64-bit record for both
+    if (!addr || !size || !info || !count || (flavor != kBasicInfo64 && flavor != kBasicInfo)) return kKernInvalidArgument;
+    if (*count < sizeof(BasicInfo64) / 4) return kKernInvalidArgument;
+    if (object) *object = 0;
+    const uint64_t asked = std::max(*addr, uint64_t{1} << 32);
+    FILE* f = std::fopen("/proc/self/maps", "re");
+    if (!f) return kKernFailure;
+    char line[512];
+    bool found = false;
+    for (bool line_start = true; !found && std::fgets(line, sizeof(line), f);) {
+        const bool first_part = line_start;
+        line_start = std::strchr(line, '\n') != nullptr;  // the rest of a long path comes as lines of its own
+        unsigned long long lo = 0, hi = 0, offset = 0;
+        char prot[5] = {};
+        if (!first_part || std::sscanf(line, "%llx-%llx %4s %llx", &lo, &hi, prot, &offset) != 4 || hi <= asked) continue;
+        BasicInfo64 out{};
+        out.protection = (prot[0] == 'r' ? 1 : 0) | (prot[1] == 'w' ? 2 : 0) | (prot[2] == 'x' ? 4 : 0);
+        out.max_protection = 7;
+        out.inheritance = 1;  // VM_INHERIT_COPY
+        out.shared = prot[3] == 's' ? 1 : 0;
+        out.offset[0] = static_cast<uint32_t>(offset);
+        out.offset[1] = static_cast<uint32_t>(offset >> 32);
+        std::memcpy(info, &out, sizeof(out));
+        *count = sizeof(out) / 4;
+        *addr = lo;
+        *size = hi - lo;
+        found = true;
+    }
+    std::fclose(f);
+    return found ? kKernSuccess : kKernInvalidAddress;
+}
 int compat_vm_allocate(uint32_t t, uint64_t* addr, uint64_t size, int flags) { return compat_mach_vm_allocate(t, addr, size, flags); }
 
 // --- malloc zones: one zone record whose functions are the process heap ---------------------------------------------------
@@ -1705,6 +1748,81 @@ void cf_runloop_stop(void* rl_raw) {
     }
 }
 
+// CFRunLoopTimer. Java's launcher (libjli.dylib, ParkEventLoop) gives the main run loop a timer due in 10^20 seconds
+// only to keep the loop from ending, then sits in CFRunLoopRunInMode for the life of the game. Such a timer is an object
+// and nothing else; one that is due some day runs through an NSTimer of the main run loop.
+struct CfTimerContext {
+    long version;
+    void* info;
+    const void* (*retain)(const void*);
+    void (*release)(const void*);
+    void* (*copy_description)(const void*);
+};
+struct CfTimerObj : objc::ObjcObject {
+    double fire_at, interval;  // CFAbsoluteTime, seconds (0: once)
+    void (*callout)(void*, void*);
+    void* info;
+    void (*info_release)(const void*);
+    void* ns_timer;  // not owned: the run loop keeps it while it is valid
+    bool valid;
+};
+objc::ObjcClass* cf_timer_class() {
+    static objc::ObjcClass* const s_cls = [] {
+        objc::ObjcClass* c = objc::register_class("__NSCFTimer", objc::lookup_class("NSObject"), sizeof(CfTimerObj));
+        objc::register_method(c, "mlrTimerFired:", reinterpret_cast<objc::IMP>(+[](CfTimerObj* t, objc::SEL, void*) {
+            if (!t->valid) return;
+            if (t->interval <= 0.0) {
+                t->valid = false;
+                t->ns_timer = nullptr;
+            }
+            if (t->callout) t->callout(t, t->info);
+        }));
+        return c;
+    }();
+    return s_cls;
+}
+double cf_absolute_now();
+void* compat_cf_runloop_timer_create(void*, double fire_at, double interval, uint64_t, long, void (*callout)(void*, void*),
+                                     const CfTimerContext* ctx) {
+    auto* t = static_cast<CfTimerObj*>(objc::alloc_object(cf_timer_class(), sizeof(CfTimerObj)));
+    t->fire_at = fire_at;
+    t->interval = interval;
+    t->callout = callout;
+    t->info = ctx ? (ctx->retain ? const_cast<void*>(ctx->retain(ctx->info)) : ctx->info) : nullptr;
+    t->info_release = ctx ? ctx->release : nullptr;
+    t->ns_timer = nullptr;
+    t->valid = true;
+    objc::set_object_dtor(t, +[](objc::ObjcObject* o) {
+        auto* self = static_cast<CfTimerObj*>(o);
+        if (self->info_release && self->info) self->info_release(self->info);
+    });
+    return t;
+}
+void compat_cf_runloop_add_timer(void* rl_raw, void* timer, void*) {
+    auto* t = static_cast<CfTimerObj*>(timer);
+    if (!t || objc::object_class(t) != cf_timer_class() || !t->valid || t->ns_timer) return;
+    const double left = t->fire_at - cf_absolute_now();
+    if (left > 1.0e9) return;  // 30 years and more: never
+    const RunLoopObj* rl = as_run_loop(rl_raw);
+    if (!rl || !rl->is_main) {
+        static std::atomic<int> s_logged{0};
+        if (s_logged.fetch_add(1, std::memory_order_relaxed) < 4) {
+            MLR_LOGW(kTag, "CFRunLoopAddTimer on a run loop other than the main one: the timer does not fire");
+        }
+        return;
+    }
+    const bool repeats = t->interval > 0.0;
+    t->ns_timer = msg(objc::lookup_class("NSTimer"), "scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:",
+                      repeats ? t->interval : std::max(0.0, left), static_cast<void*>(t),
+                      objc::register_selector("mlrTimerFired:"), static_cast<void*>(nullptr), repeats);
+}
+void compat_cf_runloop_timer_invalidate(void* timer) {
+    auto* t = static_cast<CfTimerObj*>(timer);
+    if (!t || objc::object_class(t) != cf_timer_class() || !t->valid) return;
+    t->valid = false;
+    if (void* ns = std::exchange(t->ns_timer, nullptr)) msg<void>(ns, "invalidate");
+}
+
 // NSRunLoop: the CFRunLoop objects are of class NSRunLoop (-getCFRunLoop answers self).
 void* nsrl_current(objc::ObjcClass*, objc::SEL) { return current_run_loop(); }
 void* nsrl_main(objc::ObjcClass*, objc::SEL) { return g_main_rl; }
@@ -1959,11 +2077,52 @@ const std::unordered_map<std::string, std::string>& info_plist() {
         return m;
     }()).first->second;
 }
+// Top-level <key>/<array> string-array values of Contents/Info.plist (e.g. CFBundleLocalizations,
+// CFBundleSupportedPlatforms, UIRequiredDeviceCapabilities, launcher option arrays).
+const std::unordered_map<std::string, std::vector<std::string>>& info_plist_arrays() {
+    static std::mutex s_mtx;
+    static std::map<std::string, const std::unordered_map<std::string, std::vector<std::string>>> s_maps;
+    const std::string bundle = bundle_dir();
+    std::lock_guard lock(s_mtx);
+    if (auto it = s_maps.find(bundle); it != s_maps.end()) return it->second;
+    return s_maps.emplace(bundle, [&bundle] {
+        std::unordered_map<std::string, std::vector<std::string>> m;
+        const std::string path = bundle + "/Contents/Info.plist";
+        vfs::ensure_file(path);
+        std::ifstream f(path);
+        if (!f) return m;
+        std::stringstream ss;
+        ss << f.rdbuf();
+        const std::string text = ss.str();
+        static const std::regex re_arr(R"(<key>([^<]*)</key>\s*<array>([\s\S]*?)</array>)");
+        static const std::regex re_str(R"(<string>([^<]*)</string>)");
+        for (auto a = std::sregex_iterator(text.begin(), text.end(), re_arr); a != std::sregex_iterator(); ++a) {
+            std::vector<std::string> v;
+            const std::string body = (*a)[2].str();
+            // Arrays of strings only: one of dictionaries (CFBundleURLTypes, CFBundleDocumentTypes) would come out as the
+            // strings found anywhere inside them, and the game sends -objectForKey: to its items.
+            if (body.find("<dict") != std::string::npos || body.find("<array") != std::string::npos) continue;
+            for (auto s = std::sregex_iterator(body.begin(), body.end(), re_str); s != std::sregex_iterator(); ++s) {
+                v.push_back((*s)[1].str());
+            }
+            if (!v.empty()) m.emplace((*a)[1].str(), std::move(v));
+        }
+        return m;
+    }()).first->second;
+}
 void* info_value(void* key) {
     if (!key) return nullptr;
+    const std::string k = cf_string_utf8(key);
     const auto& m = info_plist();
-    auto it = m.find(cf_string_utf8(key));
-    return it == m.end() ? nullptr : cf_make_string(it->second);
+    if (auto it = m.find(k); it != m.end()) return cf_make_string(it->second);
+    const auto& a = info_plist_arrays();
+    if (auto it = a.find(k); it != a.end()) {
+        std::vector<void*> vals;
+        vals.reserve(it->second.size());
+        for (const auto& s : it->second) vals.push_back(cf_make_string(s));
+        return make_array(vals);
+    }
+    return nullptr;
 }
 void* nsbundle_object_for_info_key(objc::ObjcObject*, objc::SEL, void* key) { return info_value(key); }
 void* nsbundle_info_dictionary(objc::ObjcObject*, objc::SEL) {
@@ -1977,6 +2136,13 @@ void* nsbundle_info_dictionary(objc::ObjcObject*, objc::SEL) {
         for (const auto& [k, v] : info) {
             keys.push_back(cf_make_string(k));
             vals.push_back(cf_make_string(v));
+        }
+        for (const auto& [k, v] : info_plist_arrays()) {
+            std::vector<void*> items;
+            items.reserve(v.size());
+            for (const auto& s : v) items.push_back(cf_make_string(s));
+            keys.push_back(cf_make_string(k));
+            vals.push_back(make_array(items));
         }
         return g_cf_dict_create ? g_cf_dict_create(nullptr, keys.data(), vals.data(), static_cast<long>(keys.size()),
                                                    nullptr, nullptr)
@@ -2051,10 +2217,11 @@ void* compat_cf_bundle_copy_resource_url(void*, void* name, void* type, void* su
 // life of the process as CFBundle does (CFBundleCreate on the same path answers the same bundle, +1). A folder that
 // is not there or has no executable answers NULL, logged once per path.
 struct PluginBundle {
-    std::string path;        // the .bundle folder
+    std::string path;        // the .bundle / .framework folder (or identifier for system frameworks)
     std::string executable;  // Contents/MacOS/<CFBundleExecutable>
-    void* handle = nullptr;  // the runtime's dlopen handle once loaded
+    void* handle = nullptr;  // the runtime's dlopen handle once loaded (or (void*)1 for system frameworks)
     bool load_failed = false;
+    bool system_framework = false;
 };
 std::recursive_mutex g_plugin_mtx;  // recursive: a plugin's initializers may ask CFBundle again while it loads
 std::unordered_map<std::string, objc::ObjcObject*> g_plugin_by_path;
@@ -2109,6 +2276,21 @@ void* compat_cf_bundle_create(void*, void* url) {
         return it->second;
     }
     objc::ObjcObject* obj = nullptr;
+    // System frameworks (/System/Library/Frameworks/<Name>.framework): LWJGL's MacOSXLibraryBundle and GLFW open
+    // OpenGL.framework / CoreFoundation.framework / Cocoa.framework via CFBundleCreate + CFBundleGetFunctionPointerForName.
+    // Backing them with the runtime's pseudo-handle (void*)1 routes lookups straight through darwin_dlsym (including gl*).
+    if (dir.rfind("/System/Library/Frameworks/", 0) == 0 || dir.rfind("/System/Library/PrivateFrameworks/", 0) == 0) {
+        obj = objc::alloc_object(plugin_bundle_class(), sizeof(objc::ObjcObject));
+        PluginBundle& p = g_plugins[obj];
+        p.path = dir;
+        p.handle = reinterpret_cast<void*>(1);
+        p.system_framework = true;
+        MLR_LOGI(kTag, "CFBundleCreate(%s) from %s: system framework bundle -> runtime shims", dir.c_str(),
+                 caller_text(__builtin_return_address(0)).c_str());
+        g_plugin_by_path[dir] = obj;
+        objc::retain_object(obj);
+        return obj;
+    }
     struct stat st{};
     if (!dir.empty() && ::stat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
         const std::string exe = dir + "/Contents/MacOS/" + plugin_executable_name(dir);
@@ -2155,6 +2337,34 @@ void* cf_bundle_lookup(void* bundle, void* name, const char* what) {
     if (handle && !n.empty()) return darwin_dlsym(handle, n.c_str());  // dlsym logs the result
     MLR_LOGW(kTag, "%s('%s') on bundle %p from %s: not a loaded plugin bundle (NULL)", what, n.c_str(), bundle,
              caller_text(__builtin_return_address(0)).c_str());
+    return nullptr;
+}
+// CFBundleGetBundleWithIdentifier(bundleID): GLFW asks for "com.apple.opengl" and "com.apple.HIToolbox", and LWJGL's
+// MacOSXLibraryBundle asks for framework identifiers like "org.lwjgl.*" / "com.apple.opengl" before calling
+// CFBundleGetFunctionPointerForName / CFBundleGetDataPointerForName.
+void* compat_cf_bundle_get_with_identifier(void* ident) {
+    const std::string id = ident ? cf_string_utf8(ident) : std::string();
+    if (id.empty()) return nullptr;
+    const auto& info = info_plist();
+    if (auto it = info.find("CFBundleIdentifier"); it != info.end() && it->second == id) {
+        return main_bundle();
+    }
+    if (id.rfind("com.apple.", 0) == 0) {
+        const std::string key = "id:" + id;
+        std::lock_guard lock(g_plugin_mtx);
+        if (auto it = g_plugin_by_path.find(key); it != g_plugin_by_path.end()) {
+            return it->second;  // Get rule: caller does not own
+        }
+        objc::ObjcObject* obj = objc::alloc_object(plugin_bundle_class(), sizeof(objc::ObjcObject));
+        PluginBundle& p = g_plugins[obj];
+        p.path = id;
+        p.handle = reinterpret_cast<void*>(1);
+        p.system_framework = true;
+        g_plugin_by_path[key] = obj;
+        MLR_LOGI(kTag, "CFBundleGetBundleWithIdentifier('%s') -> system framework bundle %p", id.c_str(),
+                 static_cast<void*>(obj));
+        return obj;
+    }
     return nullptr;
 }
 void* compat_cf_bundle_get_function(void* bundle, void* name) {
@@ -2279,6 +2489,11 @@ std::string home_dir() {
 void* compat_ns_home_directory() { return cf_make_string(home_dir()); }
 void* compat_ns_user_name() { return cf_make_string("player"); }
 void* compat_ns_string_from_selector(objc::SEL sel) { return sel ? cf_make_string(sel) : nullptr; }
+objc::SEL compat_ns_selector_from_string(void* str) {
+    if (!str) return nullptr;
+    const std::string name = cf_string_utf8(str);
+    return name.empty() ? nullptr : objc::register_selector(name.c_str());
+}
 void (*g_uncaught_handler)(void*) = nullptr;
 void compat_ns_set_uncaught_exception_handler(void (*fn)(void*)) { g_uncaught_handler = fn; }
 // NSSearchPathForDirectoriesInDomains(directory, domainMask, expandTilde): the user domain under HOME.
@@ -2917,6 +3132,10 @@ void* compat_tis_get_property(void* source, void* key) {
     else if (k == "TISPropertyInputSourceType") v = cf_make_string("TISTypeKeyboardLayout");
     else if (k == "TISPropertyInputSourceCategory") v = cf_make_string("TISCategoryKeyboardInputSource");
     else if (k == "TISPropertyInputSourceLanguages") v = make_array({cf_make_string("en")});
+    else if (k == "TISPropertyInputSourceIsSelectCapable") {
+        auto** yes = g_resolver ? static_cast<void**>(g_resolver->resolve("CoreFoundation", "_kCFBooleanTrue", true)) : nullptr;
+        v = yes ? *yes : nullptr;
+    }
     else MLR_LOGW(kTag, "TISGetInputSourceProperty('%s'): not a property of this input source (NULL)", k.c_str());
     return v;
 }
@@ -3577,6 +3796,9 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg_str("Carbon", "_kTISPropertyInputSourceType", "TISPropertyInputSourceType");
     reg_str("Carbon", "_kTISPropertyInputSourceCategory", "TISPropertyInputSourceCategory");
     reg_str("Carbon", "_kTISPropertyInputSourceLanguages", "TISPropertyInputSourceLanguages");
+    reg_str("Carbon", "_kTISCategoryKeyboardInputSource", "TISCategoryKeyboardInputSource");
+    reg_str("Carbon", "_kTISPropertyInputSourceIsSelectCapable", "TISPropertyInputSourceIsSelectCapable");
+    reg_str("Carbon", "_kTISTypeKeyboardInputMethodModeEnabled", "TISTypeKeyboardInputMethodModeEnabled");
     reg_str("Security", "_kSecAttrKeyType", "type");
     reg_str("Security", "_kSecAttrKeySizeInBits", "bsiz");
     reg_str("Security", "_kSecAttrKeyTypeRSA", "42");
@@ -4608,6 +4830,8 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(sys, "_vm_allocate", &compat_vm_allocate);
     reg(sys, "_vm_deallocate", &compat_mach_vm_deallocate);
     reg(sys, "_mach_vm_map", &compat_mach_vm_map);
+    reg(sys, "_mach_vm_region", &compat_mach_vm_region);
+    reg(sys, "_vm_region_64", &compat_mach_vm_region);
     reg(sys, "_mach_make_memory_entry_64", &compat_mach_make_memory_entry_64);
     reg(sys, "_mach_vm_read_overwrite", &compat_mach_vm_read_overwrite);
     // malloc zones
@@ -4660,10 +4884,14 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(cf, "_CFRunLoopRunInMode", &compat_cf_runloop_run_in_mode);
     reg(cf, "_CFRunLoopRun", &cf_runloop_run);
     reg(cf, "_CFRunLoopStop", &cf_runloop_stop);
+    reg(cf, "_CFRunLoopTimerCreate", &compat_cf_runloop_timer_create);
+    reg(cf, "_CFRunLoopAddTimer", &compat_cf_runloop_add_timer);
+    reg(cf, "_CFRunLoopTimerInvalidate", &compat_cf_runloop_timer_invalidate);
     reg(cf, "_CFBundleGetMainBundle", &compat_cf_bundle_get_main);
     reg(cf, "_CFBundleGetValueForInfoDictionaryKey", &compat_cf_bundle_get_info_value);
     reg(cf, "_CFBundleCopyResourceURL", &compat_cf_bundle_copy_resource_url);
     reg(cf, "_CFBundleCreate", &compat_cf_bundle_create);
+    reg(cf, "_CFBundleGetBundleWithIdentifier", &compat_cf_bundle_get_with_identifier);
     reg(cf, "_CFBundleGetFunctionPointerForName", &compat_cf_bundle_get_function);
     reg(cf, "_CFBundleGetDataPointerForName", &cf_bundle_get_data);
     reg(cf, "_CFBundleLoadExecutable", &cf_bundle_load_executable);
@@ -4770,7 +4998,12 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(fnd, "_NSUnionRect", &compat_ns_union_rect);
     reg(fnd, "_NSHomeDirectory", &compat_ns_home_directory);
     reg(fnd, "_NSUserName", &compat_ns_user_name);
+    reg(fnd, "_NSFullUserName", &compat_ns_user_name);
+    reg("CoreFoundation", "_CFStringCreateCopy", +[](void*, const void* s) -> void* {
+        return s ? cf_make_string(cf_string_utf8(s)) : nullptr;
+    });
     reg(fnd, "_NSStringFromSelector", &compat_ns_string_from_selector);
+    reg(fnd, "_NSSelectorFromString", &compat_ns_selector_from_string);
     reg(fnd, "_NSSetUncaughtExceptionHandler", &compat_ns_set_uncaught_exception_handler);
     reg(fnd, "_NSSearchPathForDirectoriesInDomains", &compat_ns_search_path);
     const char* ak = "AppKit";
@@ -4957,8 +5190,30 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg("Carbon", "_TISCopyCurrentKeyboardLayoutInputSource", &compat_tis_copy_current_layout);
     reg("Carbon", "_TISCopyCurrentKeyboardInputSource", &compat_tis_copy_current_layout);
     reg("Carbon", "_TISCopyCurrentASCIICapableKeyboardLayoutInputSource", &compat_tis_copy_current_layout);
+    reg("Carbon", "_TISCopyCurrentASCIICapableKeyboardInputSource", &compat_tis_copy_current_layout);
+    reg("Carbon", "_TISCopyInputSourceForLanguage", +[](void*) -> void* { return compat_tis_copy_current_layout(); });
+    reg("Carbon", "_TISCreateInputSourceList", +[](void*, bool) -> void* { return make_array({tis_source()}); });
+    reg("Carbon", "_TISCreateASCIICapableInputSourceList", +[]() -> void* { return make_array({tis_source()}); });
+    reg("Carbon", "_TISSelectInputSource", +[](void*) -> int32_t { return 0; });
     reg("Carbon", "_TISGetInputSourceProperty", &compat_tis_get_property);
     reg("Carbon", "_LMGetKbdType", &compat_lm_get_kbd_type);
+    reg("Carbon", "_LMGetKbdLast", &compat_lm_get_kbd_type);
+    // GetKeys(KeyMap): one bit for each of the 128 key codes, held now.
+    reg("Carbon", "_GetKeys", +[](uint8_t* map) {
+        if (!map) return;
+        std::memset(map, 0, 16);
+        for (uint16_t key = 0; key < 128; ++key) {
+            if (key_held(key)) map[key >> 3] |= static_cast<uint8_t>(1u << (key & 7));
+        }
+    });
+    reg("Carbon", "_GetCurrentKeyModifiers", +[]() -> uint32_t {
+        uint32_t m = 0;
+        if (key_held(55) || key_held(54)) m |= 1u << 8;   // cmdKey
+        if (key_held(56) || key_held(60)) m |= 1u << 9;   // shiftKey
+        if (key_held(58) || key_held(61)) m |= 1u << 11;  // optionKey
+        if (key_held(59) || key_held(62)) m |= 1u << 12;  // controlKey
+        return m;
+    });
     reg("Carbon", "_KBGetLayoutType", +[](int16_t) -> uint32_t { return 0x414E5349u; });  // kKeyboardANSI 'ANSI'
     reg("CoreServices", "_LSOpenCFURLRef", +[](void*, void** launched) -> int32_t {
         UE4_ONCE("LSOpenCFURLRef", "no other application can be opened from here: kLSApplicationNotFoundErr");

@@ -13,6 +13,7 @@ import com.K1rAQu.Machlator.SteamRuntimePackage
 import com.K1rAQu.Machlator.StoreListing
 import com.K1rAQu.Machlator.StoreListing.State
 import com.K1rAQu.Machlator.TlsNames
+import com.K1rAQu.Machlator.WrapperCheck
 import java.io.File
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
@@ -235,6 +236,16 @@ fun storeListingTests() {
     eq("Intel only", state(StoreListing.INTEL_ONLY), State.INTEL)
     eq("Intel only though sold as Apple silicon", state(StoreListing.INTEL_ONLY, declared = true), State.CONFLICT)
     eq("a wrapper with an arm64 program", state(StoreListing.ARM64, wrapper = "eON"), State.WRAPPER)
+    val eonFiles = listOf("Game.app/Contents/Resources/eonJitIntel64.cache", "Game.app/Contents/Resources/eonJitArm64.cache", "game.vpfs",
+        "Game.app/Contents/Frameworks/libxed.dylib")
+    val eon = WrapperCheck.check(eonFiles)!!
+    val oldEon = WrapperCheck.check(eonFiles.filter { "Arm64" !in it })!!
+    eq("eON with its own arm64 translator", eon.kind to eon.translatesForArm, "eON" to true)
+    eq("eON without it", oldEon.kind to oldEon.translatesForArm, "eON" to false)
+    eq("... may be tried with an arm64 program", state(StoreListing.ARM64, wrapper = "eON", reason = eon.evidence.joinToString("; ")), State.ARM)
+    eq("... not with an Intel one", state(StoreListing.INTEL_ONLY, wrapper = "eON", reason = eon.evidence.joinToString("; ")), State.WRAPPER)
+    eq("... an older port stays marked", state(StoreListing.ARM64, wrapper = "eON", reason = oldEon.evidence.joinToString("; ")), State.WRAPPER)
+    eq("... another wrapper too", WrapperCheck.translatesForArm("Wine", "eonJitArm64.cache"), false)
     eq("not owned", state(StoreListing.NOTHING, reason = "no .app among the files; 2694493: Steam gave no key (not owned)"), State.NOT_OWNED)
     eq("names that differ in case", state(StoreListing.NOTHING, reason = "two files differ only in case: a/B and a/b"), State.CASE_CLASH)
     eq("no depot", state(StoreListing.NOTHING, reason = "no macOS depot to download for X"), State.NO_FILES)

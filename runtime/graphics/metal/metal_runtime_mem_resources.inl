@@ -1560,7 +1560,7 @@ thread_local uint64_t t_tbuf_backing_bpr = 0;  // bytesPerRow of a 2D texture ov
 // GPU writes never reached the buffer). Where the device cannot, the reason is logged and it keeps an image of its own.
 std::atomic<bool> g_linear_alias{true};
 
-// The texture size limit (launcher runtime switch MACHLATOR_TEXTURE_MAX=256 / 512 / 1024; 2026-12-19, for games whose
+// The texture size limit (the launcher's texture quality, MACHLATOR_TEXTURE_MAX=256 / 512 / 1024; 2026-12-19, for games whose
 // textures do not fit the phone's memory): how many of its first mip levels a texture goes without, so that no side of
 // the image is longer than that. Only for textures the GPU just samples (block-compressed, 2D, with levels), as streamed
 // ones are: their levels are found by size on the screen, so the picture is the same with less detail close by. The limit

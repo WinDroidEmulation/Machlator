@@ -6,10 +6,14 @@
 // bootstraps take (a .NET / FNA one like ScourgeBringer's, a Unity-style one, a Godot-style one); no game file is used.
 
 import com.K1rAQu.Machlator.AppRelease
+import com.K1rAQu.Machlator.GameProfiles
 import com.K1rAQu.Machlator.LaunchScript
 import com.K1rAQu.Machlator.LibraryIds
+import com.K1rAQu.Machlator.NpuFiles
+import com.K1rAQu.Machlator.NpuPacks
 import com.K1rAQu.Machlator.StoreInstalls
 import com.K1rAQu.Machlator.RunningGameNotice
+import com.K1rAQu.Machlator.RuntimeVars
 
 private var failures = 0
 private var checks = 0
@@ -25,6 +29,39 @@ private val APP = "/storage/emulated/0/Games/Demo/Demo.app"
 private val MACOS = "$APP/Contents/MacOS"
 
 private fun parse(text: String, script: String = "$MACOS/Launch.sh") = LaunchScript.parse(text, script)
+
+fun launchOptionsTests() {
+    fun args(text: String) = LaunchScript.launchOptions(text).args
+    eq("options: none", args("  \n "), emptyList<String>())
+    eq("options: words", args("-windowed  -w 1280\n-nosound"), listOf("-windowed", "-w", "1280", "-nosound"))
+    eq("options: quotes", args("-name \"My World\" -x='a b' \"\""), listOf("-name", "My World", "-x=a b", ""))
+    eq("options: backslashes", args("a\\ b \"c\\\"d\" 'e\\f' \"g\\h\""), listOf("a b", "c\"d", "e\\f", "g\\h"))
+    eq("options: an unclosed quote", args("-a \"b c"), listOf("-a", "b c"))
+    val steam = LaunchScript.launchOptions("A=1 B=\"x y\" wrapper %command% -novid C=2")
+    eq("options: %command% variables", steam.env, listOf("A=1", "B=x y"))
+    eq("options: %command% arguments", steam.args, listOf("-novid", "C=2"))
+    eq("options: NAME=value alone is an argument", args("C=2"), listOf("C=2"))
+}
+
+fun runtimeVarsTests() {
+    eq("vars: a line added", RuntimeVars.with("A=1", "B", "2"), "A=1\nB=2")
+    eq("vars: a line replaced", RuntimeVars.with("export B = 5\n\nA=1\nBB=3", "B", "2"), "A=1\nBB=3\nB=2")
+    eq("vars: a line removed", RuntimeVars.with("A=1\nB=2\n# B=3\nword", "B", null), "A=1\n# B=3\nword")
+    fun moved(text: String, profile: Boolean = false) = RuntimeVars.moveOut(text, profile).let { it.text to it.textureSide }
+    eq("vars: the old switches leave the field",
+        moved("MACHLATOR_TEXTURE_MAX=256\nMACHLATOR_SPARSE_HEAPS=1\nMACHLATOR_DRIVER_HEAP=1"), "MACHLATOR_SPARSE_HEAPS=1" to 256)
+    eq("vars: the last of two lines counts", moved("MACHLATOR_TEXTURE_MAX=256\nexport MACHLATOR_TEXTURE_MAX=\"512\""), "" to 512)
+    eq("vars: a size the setting lacks stays", moved("MACHLATOR_TEXTURE_MAX=128"), "MACHLATOR_TEXTURE_MAX=128" to 0)
+    eq("vars: the heap turned off stays", moved("MACHLATOR_DRIVER_HEAP=0"), "MACHLATOR_DRIVER_HEAP=0" to 0)
+    eq("vars: an empty field", moved(""), "" to 0)
+    eq("vars: a memory profile has its own heap switch",
+        moved("A=1\nMACHLATOR_SPARSE_HEAPS=1\nMACHLATOR_SPARSE_SYNC=1", true), "A=1\nMACHLATOR_SPARSE_SYNC=1" to 0)
+    val robocop = "com.nacon.robocoproguecitysteam"
+    eq("memory profile: phones of 8, 12, 16 GB, unknown",
+        listOf(7400, 11170, 15100, 0).map { GameProfiles.savesMemoryByItself(robocop, it) }, listOf(true, true, false, false))
+    eq("memory profile: Assassin's Creed Shadows", GameProfiles.savesMemoryByItself("com.ubisoft.assassinscreed.Red.mobile", 11170), true)
+    eq("memory profile: no other game", GameProfiles.savesMemoryByItself("com.aspyr.civ6.steam", 7400), false)
+}
 
 fun launchScriptTests() {
     // 1. The .NET Core bootstrap shape (backquoted dirname, uname test, export into DYLD_LIBRARY_PATH, a test on an
@@ -293,7 +330,164 @@ fun appReleaseTests() {
     check("notes: cut at a word with an ellipsis", long.length <= 281 && long.endsWith("…") && !long.contains("wor…"))
 }
 
+// --- the files for the NPU ---------------------------------------------------------------------------------------------
+
+/** An archive with the parts' names at the parts' places; the contents are not Qualcomm's, so the check must refuse them. */
+private fun npuFilesTests() {
+    eq("npu: the owner's kind of phone", NpuFiles.archOf("SM8735"), "73")
+    eq("npu: 8 Gen 2, 8 Elite, 8 Elite Gen 5", listOf("SM8550", "SM8750-AC", "SM8850").map { NpuFiles.archOf(it) }, listOf("73", "79", "81"))
+    eq("npu: no other chip", listOf("", "MT6991", "SM8475", "SM7675", "s5e9945").map { NpuFiles.archOf(it) }, listOf(null, null, null, null, null))
+    for (arch in listOf("73", "75", "79", "81")) {
+        val p = NpuFiles.parts(arch)
+        eq("npu v$arch: seven files", p.size, 7)
+        val sorted = p.sortedBy { it.offset }
+        check("npu v$arch: no two overlap in the archive", sorted.zipWithNext().all { (a, b) -> a.offset + 30 + a.entry.length + a.packed <= b.offset })
+        check("npu v$arch: the skel goes to adsp, the libraries to lib", p.all { it.target.startsWith("adsp/") == it.name.endsWith("Skel.so") && (it.name.endsWith(".so") || '/' !in it.target) })
+    }
+    val root = java.io.File(System.getProperty("java.io.tmpdir"), "mlr_npu_${System.nanoTime()}")
+    val dir = java.io.File(root, "qnn")
+    dir.mkdirs()
+    java.io.File(dir, "old").writeText("kept")
+    fun answer(name: String, body: ByteArray): java.io.InputStream {
+        val packed = java.io.ByteArrayOutputStream()
+        java.util.zip.DeflaterOutputStream(packed, java.util.zip.Deflater(9, true)).use { it.write(body) }
+        val head = ByteArray(30)
+        head[0] = 'P'.code.toByte(); head[1] = 'K'.code.toByte(); head[2] = 3; head[3] = 4; head[8] = 8
+        head[26] = name.length.toByte(); head[28] = 5
+        // Followed by the next entry, as in the archive: the reader must stop at the end of its own.
+        return (head + name.toByteArray() + ByteArray(5) + packed.toByteArray() + ByteArray(300) { 7 }).inputStream()
+    }
+    fun attempt(source: NpuFiles.Source, cancelled: () -> Boolean = { false }) =
+        runCatching { NpuFiles.install(dir, "75", source, cancelled) {} }.exceptionOrNull()?.message ?: "done"
+    val first = NpuFiles.parts("75")[0]
+    eq("npu: wrong contents are refused", attempt({ _, _ -> answer(first.entry, ByteArray(5000)) }), "${first.name}: damaged on the way")
+    eq("npu: another file in its place", attempt({ _, _ -> answer("x", ByteArray(5000)) }), "${first.name}: not where it was")
+    eq("npu: something that is no archive", attempt({ _, _ -> ByteArray(9000).inputStream() }), "${first.name}: not where it was")
+    eq("npu: the connection ends early", attempt({ _, _ -> ByteArray(9).inputStream() }), "the answer ends too early")
+    eq("npu: cancelled", attempt({ _, _ -> answer(first.entry, ByteArray(5000)) }, { true }), "cancelled")
+    check("npu: after a failure the old folder is as it was", java.io.File(dir, "old").readText() == "kept" && root.list()!!.toList() == listOf("qnn"))
+    check("npu: and does not count as installed", !NpuFiles.installed(dir, "75") && !NpuFiles.installed(dir, null))
+    root.deleteRecursively()
+}
+
+/** An ELF header of [machine] and [text] after it: what a library of a set looks like to NpuPacks. */
+private fun elf(machine: Int, text: String): ByteArray {
+    val h = ByteArray(64)
+    h[0] = 0x7F; h[1] = 'E'.code.toByte(); h[2] = 'L'.code.toByte(); h[3] = 'F'.code.toByte()
+    h[18] = machine.toByte()
+    return h + text.toByteArray()
+}
+
+private fun tarOf(files: Map<String, ByteArray>, longNames: Boolean = false): ByteArray {
+    val out = java.io.ByteArrayOutputStream()
+    fun entry(name: String, type: Char, body: ByteArray) {
+        val h = ByteArray(512)
+        name.toByteArray().take(100).toByteArray().copyInto(h, 0)
+        "%011o".format(body.size).toByteArray().copyInto(h, 124)
+        h[156] = type.code.toByte()
+        "ustar".toByteArray().copyInto(h, 257)
+        for (i in 148..155) h[i] = 32
+        "%06o".format(h.sumOf { it.toInt() and 0xFF }).toByteArray().copyInto(h, 148)
+        h[154] = 0
+        out.write(h); out.write(body); out.write(ByteArray((512 - body.size % 512) % 512))
+    }
+    entry("pack/", '5', ByteArray(0))
+    for ((name, body) in files) {
+        if (longNames) entry("././@LongLink", 'L', (name + "\u0000").toByteArray())
+        entry(if (longNames) "cut" else name, '0', body)
+    }
+    out.write(ByteArray(1024))
+    return out.toByteArray()
+}
+
+private fun zipOf(files: Map<String, ByteArray>): ByteArray {
+    val out = java.io.ByteArrayOutputStream()
+    java.util.zip.ZipOutputStream(out).use { z ->
+        for ((name, body) in files) { z.putNextEntry(java.util.zip.ZipEntry(name)); z.write(body); z.closeEntry() }
+    }
+    return out.toByteArray()
+}
+
+private fun npuPacksTests() {
+    val files = java.io.File(System.getProperty("java.io.tmpdir"), "mlr_packs_${System.nanoTime()}").apply { mkdirs() }
+    val arm = 183
+    val dsp = 164
+    fun set(vararg archs: String) = linkedMapOf(
+        "lib/libQnnHtp.so" to elf(arm, "htp"), "lib/libQnnHtpPrepare.so" to elf(arm, "prepare"),
+        "lib/libQnnSystem.so" to elf(arm, "system v2.48.40.260702112233_1 2.48.40")).apply {
+        for (a in archs) {
+            put("lib/libQnnHtpV${a}Stub.so", elf(arm, "stub $a"))
+            put("adsp/libQnnHtpV${a}Skel.so", elf(dsp, "skel $a"))
+        }
+    }
+    fun install(name: String, data: ByteArray, chip: String? = "73", cancelled: Boolean = false) =
+        NpuPacks.install(files, name, data.inputStream(), data.size.toLong(), chip, { cancelled }) {}
+    fun refusal(data: ByteArray, cancelled: Boolean = false) =
+        (runCatching { install("x.tar", data, cancelled = cancelled) }.exceptionOrNull() as? NpuPacks.Refused)?.let { (it.why.name + " " + it.what).trim() } ?: "installed"
+    fun zstd(d: ByteArray) = com.github.luben.zstd.Zstd.compress(d)
+    fun gz(d: ByteArray) = java.io.ByteArrayOutputStream().also { o -> java.util.zip.GZIPOutputStream(o).use { it.write(d) } }.toByteArray()
+    fun xz(d: ByteArray) = java.io.ByteArrayOutputStream().also { o -> org.tukaani.xz.XZOutputStream(o, org.tukaani.xz.LZMA2Options(1)).use { it.write(d) } }.toByteArray()
+    fun sum(b: ByteArray) = java.security.MessageDigest.getInstance("SHA-256").digest(b).joinToString("") { "%02x".format(it) }
+
+    check("packs: none at first", NpuPacks.list(files).isEmpty() && NpuPacks.active(files, "73") == null)
+    val p = install("neuralscale-npu-v73.tzst", zstd(tarOf(set("73") + mapOf("LICENSES/LICENSE.pdf" to ByteArray(9), "other.bin" to ByteArray(700)))))
+    eq("packs: its name", p.title, "QNN 2.48.40.260702 · Hexagon V73")
+    eq("packs: the files are where the engine looks", p.dir.walkTopDown().filter { it.isFile }.map { it.relativeTo(p.dir).path.replace('\\', '/') }.toSet(),
+        set("73").keys + setOf("LICENSES/LICENSE.pdf", "pack.txt"))
+    check("packs: and whole", java.io.File(p.dir, "lib/libQnnHtp.so").readBytes().contentEquals(set("73").getValue("lib/libQnnHtp.so")))
+    eq("packs: used without a choice on its chip", NpuPacks.active(files, "73")?.id, p.id)
+    check("packs: not on another", NpuPacks.active(files, "79") == null && NpuPacks.active(files, null) == null)
+
+    val both = set("79", "81") + mapOf("adsp/libQnnHtpV81.so" to elf(dsp, "more"), "adsp/libqnnhtpv81.cat" to ByteArray(5))
+    eq("packs: of several, the chip's", install("two.tar.gz", gz(tarOf(both)), "79").let { q -> q.arch to java.io.File(q.dir, "adsp").list()!!.toList() }, "79" to listOf("libQnnHtpV79Skel.so"))
+    eq("packs: else the newest, with all its files", install("two.tar.xz", xz(tarOf(both))).let { q -> q.arch to java.io.File(q.dir, "adsp").list()!!.toSet() },
+        "81" to setOf("libQnnHtpV81Skel.so", "libQnnHtpV81.so", "libqnnhtpv81.cat"))
+    eq("packs: three now", NpuPacks.list(files).size, 3)
+    NpuPacks.choose(files, "file-2.48.40.260702-v81")
+    eq("packs: the player's choice", NpuPacks.active(files, "73")?.arch, "81")
+    check("packs: deleted", NpuPacks.delete(files, "file-2.48.40.260702-v81"))
+    eq("packs: then the chip's again", NpuPacks.active(files, "73")?.arch, "73")
+    eq("packs: the same one again takes its place", install("again.tar", tarOf(set("73"), longNames = true)).id to NpuPacks.list(files).size, p.id to 2)
+
+    val sdk = LinkedHashMap<String, ByteArray>()
+    for ((n, b) in set("73")) if (n.startsWith("lib/")) {
+        sdk["sdk/lib/x86_64-linux-clang/" + n.substring(4)] = elf(62, "pc")
+        sdk["sdk/lib/aarch64-oe-linux-gcc11.2/" + n.substring(4)] = elf(arm, "linux")
+        sdk["sdk/lib/aarch64-android/" + n.substring(4)] = b
+    } else sdk["sdk/lib/hexagon-v73/unsigned/" + n.substring(5)] = b
+    check("packs: from a whole SDK, Android's", install("sdk.zip", zipOf(sdk)).let { String(java.io.File(it.dir, "lib/libQnnHtp.so").readBytes()).endsWith("htp") })
+    val old = set("75").mapValues { (n, b) -> if (n.endsWith("System.so")) elf(arm, "no version") else b }
+    eq("packs: the version from the file's name", install("qnn-runtime-2.31.0.aar", zipOf(old.mapKeys { "jni/arm64-v8a/" + it.key.substringAfter('/') })).title, "QNN 2.31.0 · Hexagon V75")
+
+    val before = NpuPacks.list(files).map { it.id }
+    eq("packs: no skel", refusal(tarOf(set("73") - "adsp/libQnnHtpV73Skel.so")), "MISSING libQnnHtpV73Skel.so")
+    eq("packs: no compiler", refusal(tarOf(set("73") - "lib/libQnnHtpPrepare.so")), "MISSING libQnnHtpPrepare.so")
+    eq("packs: a PC's library", refusal(tarOf(set("73") + mapOf("lib/libQnnHtp.so" to elf(62, "pc")))), "WRONG_FILE libQnnHtp.so")
+    eq("packs: not an archive", refusal(ByteArray(5000) { 65 }), "NOT_ARCHIVE")
+    eq("packs: an empty file", refusal(ByteArray(0)), "NOT_ARCHIVE")
+    eq("packs: cut short", refusal(tarOf(set("73")).copyOf(2000)), "DAMAGED")
+    for ((how, pack) in listOf("zstd" to ::zstd, "gz" to ::gz, "xz" to ::xz))
+        eq("packs: cut short inside $how", refusal(pack(tarOf(set("73"))).let { it.copyOf(it.size / 2) }), "DAMAGED")
+    eq("packs: cancelled", refusal(tarOf(set("73")), cancelled = true), "CANCELLED")
+    val list = set("73").entries.joinToString(",", "{\"files\":{", "}}") { "\"${it.key}\":\"${sum(it.value)}\"" }
+    eq("packs: the manifest's sums are right", refusal(tarOf(set("73") + mapOf("manifest.json" to list.toByteArray()))), "installed")
+    eq("packs: and one is not", refusal(tarOf(set("73") + mapOf("manifest.json" to list.replace(sum(set("73").getValue("adsp/libQnnHtpV73Skel.so")), "0".repeat(64)).toByteArray()))), "DAMAGED libQnnHtpV73Skel.so")
+    eq("packs: a path that leads out writes nothing there", install("out.tar", tarOf(set("73").mapKeys { "../../../" + it.key })).id, p.id)
+    eq("packs: what was refused changed nothing", NpuPacks.list(files).map { it.id } to files.list()!!.toList(), before to listOf("npu"))
+    java.io.File(p.dir, "lib/libQnnSystem.so").apply { setWritable(true); appendText("x") }
+    check("packs: one with a changed file is not offered", NpuPacks.list(files).none { it.id == p.id })
+    java.io.File(files, "qnn").mkdirs()
+    java.io.File(files, "qnn/version").writeText("2.48.0 v73")
+    NpuPacks.list(files)
+    check("packs: what is left of the old folder goes", !java.io.File(files, "qnn").exists())
+    files.deleteRecursively()
+}
+
 fun main() {
+    npuFilesTests()
+    npuPacksTests()
+    launchOptionsTests()
+    runtimeVarsTests()
     launchScriptTests()
     storeInstallsTests()
     libraryIdsTests()

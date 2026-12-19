@@ -55,6 +55,7 @@ class LibraryActivity : Activity() {
         private const val REQ_PICK_LSFG = 2004
         private const val REQ_PICK_DMG = 2005
         private const val REQ_PICK_INSTALL_DIR = 2006
+        private const val REQ_PICK_NPU = 2008
         private const val REQ_EXPORT_LAUNCHER_LOG = 2007
         /** How often the removable drives that hold games are looked at while the library is on screen (driveWatch). */
         private const val DRIVE_WATCH_MS = 2500L
@@ -1282,6 +1283,7 @@ class LibraryActivity : Activity() {
             REQ_EXPORT_LAUNCHER_LOG -> launcherLog.exportTo(uri)
             REQ_PICK_DRIVER -> Components.installDriver(this, uri) { showComponents() }
             REQ_PICK_LSFG -> Components.installLsfgDll(this, uri) { showComponents() }
+            REQ_PICK_NPU -> Components.installNpuPack(this, uri) { showComponents() }
             REQ_PICK_INSTALL_DIR -> {
                 val onPicked = pendingFolderPick
                 pendingFolderPick = null
@@ -1489,7 +1491,7 @@ class LibraryActivity : Activity() {
             else tr("Not installed: LSFG frame generation is unavailable", "Не установлен — генерация кадров LSFG недоступна",
                 "Не встановлено — генерація кадрів LSFG недоступна"),
             null,
-            if (dll.exists()) ({ Components.confirmDeleteLsfg(this) { showComponents() } }) else null))
+            onDelete = if (dll.exists()) ({ Components.confirmDeleteLsfg(this) { showComponents() } }) else null))
         fg.addView(ui.ghost(tr("Choose Lossless.dll", "Выбрать Lossless.dll", "Вибрати Lossless.dll")) {
             startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE)
@@ -1506,11 +1508,63 @@ class LibraryActivity : Activity() {
             Ui.DIM, 12f))
         col.addView(fg, ui.panelLp())
 
+        val npu = ui.panel()
+        npu.addView(ui.header("", tr("NPU for FSR 4 Lite", "NPU для FSR 4 Lite", "NPU для FSR 4 Lite"), "QNN"))
+        val npuArch = Components.npuArch()
+        val packs = Components.npuPacks(this)
+        val inUse = Components.npuPack(this)?.id
+        if (packs.isEmpty()) npu.addView(ui.body(
+            if (!Components.npuPossible()) tr("Not for this phone: ", "Не для этого телефона: ", "Не для цього телефона: ") + SocNames.display()
+            else tr("Not installed: FSR 4 Lite runs on the GPU.", "Не установлены: FSR 4 Lite работает на видеоядре.",
+                "Не встановлено: FSR 4 Lite працює на відеоядрі."), Ui.MUTED, 13.5f))
+        for ((n, p) in packs.withIndex()) {
+            if (n > 0) npu.addView(ui.divider())
+            val meta = listOf(
+                if (p.id == inUse) tr("In use", "Используется", "Використовується") else "",
+                if (p.downloaded) "Maven Central" else p.source,
+                sizeText(p.size)).filter { it.isNotEmpty() }.joinToString(" · ")
+            npu.addView(componentRow(p.title, meta, Components.npuWarning(p.arch),
+                if (p.id == inUse) null else ({ NpuPacks.choose(filesDir, p.id); showComponents() })) {
+                Components.confirmDeleteNpu(this, p) { showComponents() }
+            })
+        }
+        if (npuArch != null && packs.none { it.downloaded && it.arch == npuArch }) npu.addView(ui.ghost(
+            tr("Download", "Скачать", "Завантажити") + " · V$npuArch · " + sizeText(NpuFiles.downloadBytes(npuArch))) {
+            Components.downloadNpu(this, npuArch) { showComponents() }
+        }, ui.full(View(this), 14))
+        if (Components.npuPossible()) {
+            npu.addView(ui.ghost(tr("Download for another version of the NPU", "Скачать для другой версии NPU", "Завантажити для іншої версії NPU")) {
+                Components.chooseNpuArch(this) { showComponents() }
+            }, ui.full(View(this), 8))
+            npu.addView(ui.ghost(tr("Install from a file", "Установить из файла", "Встановити з файлу")) {
+                startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                }, REQ_PICK_NPU)
+            }, ui.full(View(this), 8))
+        }
+        npu.addView(ui.body(tr("FSR 4 Lite is an upscaler for games that use MetalFX. With these files its neural network runs on " +
+            "the phone's NPU instead of the GPU; turn that on on the game's Graphics page or in the game. The files are " +
+            "Qualcomm's and are not part of the app. Several versions can be installed, one is in use. From a file: an archive " +
+            "with the QNN libraries (.tzst, .tar, .zip, .aar) for your chip's version of the NPU; take it only from a source you " +
+            "trust, its code runs inside the app.",
+            "FSR 4 Lite — апскейлер для игр с MetalFX. С этими файлами его нейросеть работает на NPU телефона, а не на " +
+                "видеоядре; включается на странице «Графика» игры или в самой игре. Файлы принадлежат Qualcomm, в приложение " +
+                "они не входят. Можно установить несколько версий, используется одна. Из файла: архив с библиотеками QNN (.tzst, " +
+                ".tar, .zip, .aar) под версию NPU вашего процессора; берите его только из источника, которому доверяете, его код " +
+                "работает внутри приложения.",
+            "FSR 4 Lite — апскейлер для ігор із MetalFX. З цими файлами його нейромережа працює на NPU телефона, а не на " +
+                "відеоядрі; вмикається на сторінці «Графіка» гри або в самій грі. Файли належать Qualcomm, до застосунку вони не " +
+                "входять. Можна встановити кілька версій, використовується одна. З файлу: архів із бібліотеками QNN (.tzst, .tar, " +
+                ".zip, .aar) під версію NPU вашого процесора; беріть його лише з джерела, якому довіряєте, його код працює " +
+                "всередині застосунку."), Ui.DIM, 12f))
+        col.addView(npu, ui.panelLp())
+
         if (ui.landscape) ui.twoColumns(col, 2, contentWidth())
     }
 
-    /** A component in a list: name, a quiet line, an optional warning, and a delete button when it can be removed. */
-    private fun componentRow(name: String, meta: String, warning: String?, onDelete: (() -> Unit)?): View =
+    /** A component in a list: name, a quiet line, an optional warning, "Use" when it can be chosen, and a delete button. */
+    private fun componentRow(name: String, meta: String, warning: String?, onUse: (() -> Unit)? = null, onDelete: (() -> Unit)?): View =
         LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1536,6 +1590,8 @@ class LibraryActivity : Activity() {
                     setPadding(0, dp(2), 0, 0)
                 })
             }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            if (onUse != null) addView(ui.ghost(tr("Use", "Выбрать", "Вибрати")) { onUse() },
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(8) })
             if (onDelete != null) addView(ui.iconButton(Icon.TRASH, Ui.DANGER) { onDelete() })
         }
 

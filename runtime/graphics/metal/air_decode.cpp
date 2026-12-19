@@ -608,7 +608,17 @@ void run_static_init(AirModule& mod, const std::string& fn_name, const std::vect
 }  // namespace
 
 bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::string& out_error, uint32_t body_fn) {
-    mod = AirModule{};
+    {
+        AirModule fresh;  // keeps the memory of the long lists (AirLowering::take_memory)
+        fresh.values = std::move(mod.values);
+        fresh.insts = std::move(mod.insts);
+        fresh.spare_insts = std::move(mod.spare_insts);
+        fresh.md_nodes = std::move(mod.md_nodes);
+        fresh.values.clear();
+        fresh.insts.clear();
+        fresh.md_nodes.clear();
+        mod = std::move(fresh);
+    }
     mod.stage = fn_in.stage;
     // A function specialised with function constant values: the values, then the library's bitcode.
     MetallibFunction spec_inner;
@@ -808,7 +818,7 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                             }
                             if (is_internal_twin) {
                                 inline_callee = callee;
-                                inline_args = call.args;
+                                inline_args.assign(call.args.begin(), call.args.end());
                                 inline_bb = call.bb_idx;
                                 inline_bb_base = mod.num_bbs;
                                 mod.insts.pop_back();
@@ -1076,6 +1086,7 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                     mod.md_nodes.push_back(std::move(mn));
                 } else if (rc == 3 /* NODE */ || rc == 5 /* DISTINCT_NODE */) {
                     AirMdNode mn;
+                    mn.elems.reserve(ops.size());
                     for (uint64_t e : ops) mn.elems.push_back(static_cast<uint32_t>(e));
                     mod.md_nodes.push_back(std::move(mn));
                 } else if (rc == 4 /* NAME */) {
@@ -1257,6 +1268,7 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                     case 16: /* PHI */ {
                         if (!ops.empty()) {
                             inst.explicit_type = static_cast<uint32_t>(ops[0]);
+                            inst.phi_incoming.reserve(ops.size() / 2);
                             for (size_t i = 1; i + 1 < ops.size(); i += 2) {
                                 int64_t rel = static_cast<int64_t>(decode_signed_vbr(ops[i]));
                                 int64_t target = static_cast<int64_t>(cur_id) - rel;

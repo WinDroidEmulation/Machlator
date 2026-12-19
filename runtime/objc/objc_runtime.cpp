@@ -11,6 +11,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <map>
 #include <unordered_map>
 #include <shared_mutex>
 #include <string_view>
@@ -19,6 +20,7 @@
 
 #include "../core/controller_use.hpp"
 #include "../core/logger.hpp"
+#include "objc_ivars.hpp"
 
 // Fallback IMP for unimplemented selectors (assembly below): logs, then returns nil / 0 in x0, x1 and d0-d3.
 extern "C" void mlr_objc_unimplemented_sel();
@@ -2768,6 +2770,35 @@ void register_macho_objc_metadata(const loader::LoadedImage& img) {
         }
     }
 
+    // Pass 1b: instances of a class whose superclass is larger than the compiler took it for (objc_ivars.hpp). The superclass
+    // first, for it may grow as well; one of another image has its size already.
+    {
+        std::unordered_map<const void*, size_t> of_image;
+        for (size_t i = 0; i < pending.size(); ++i) of_image.emplace(pending[i].raw, i);
+        std::vector<bool> laid_out(pending.size());
+        uint32_t moved = 0;
+        auto lay_out = [&](auto&& self, size_t i) -> void {
+            if (laid_out[i]) return;
+            laid_out[i] = true;
+            const PendingClass& pc = pending[i];
+            const auto* raw_super = reinterpret_cast<void*>(pc.raw->superclass);
+            if (!raw_super) return;
+            if (const auto s = of_image.find(raw_super); s != of_image.end()) self(self, s->second);
+            const ObjcClass* super = normalize_class(const_cast<void*>(raw_super));
+            if (!super || super == pc.host) return;
+            const uint32_t by = move_ivars(pc.ro->instance_start, super->instance_size,
+                                           reinterpret_cast<const RawObjcIvarList*>(pc.ro->ivars));
+            if (by == 0) return;
+            pc.host->instance_size = std::max<size_t>(pc.host->instance_size, size_t{pc.ro->instance_size} + by);
+            if (++moved <= 32) {
+                MLR_LOGI(kTag, "Guest class %s lies behind %s, which has %zu bytes where the compiler expected %u: its variables "
+                         "move by %u bytes, an instance has %zu", pc.host->name, super->name ? super->name : "?",
+                         super->instance_size, pc.ro->instance_start, by, pc.host->instance_size);
+            }
+        };
+        for (size_t i = 0; i < pending.size(); ++i) lay_out(lay_out, i);
+    }
+
     // Pass 2: link superclasses (including guest-to-guest) & load instance + class methods
     for (const auto& pc : pending) {
         ObjcClass* super_cls = g_ns_object_class;
@@ -2948,6 +2979,214 @@ void set_legacy_paths(bool legacy_on) {
 
 bool legacy_paths() { return legacy(); }
 
+// --- ObjC runtime reflection API (objc/runtime.h) -------------------------------------------------------------------
+// Resolved eagerly by LWJGL's org.lwjgl.system.macosx.ObjCRuntime$Functions.<clinit> (99 symbols) and used by Cocoa
+// bridges / GLFW. Everything backed by Machlator's real tables (g_classes, g_selectors, g_objc_mtx, g_assoc_objects)
+// answers honestly; unmodelled metadata (ivars, properties, protocols, block-IMP trampolines) answers empty / nullptr
+// rather than failing dlsym. Existing rt_* functions (rt_objc_setAssociatedObject, rt_class_addMethod, etc.) are kept
+// untouched.
+namespace {
+struct ReflMethod {
+    ObjcClass* cls;
+    SEL sel;  // interned selector string (lives for the process)
+};
+std::mutex g_refl_mtx;
+
+ReflMethod* refl_method_handle(ObjcClass* cls, SEL sel) {
+    if (!cls || !sel) return nullptr;
+    SEL interned = register_selector(sel);
+    std::lock_guard lock(g_refl_mtx);
+    static std::map<std::pair<ObjcClass*, const char*>, ReflMethod*> cache;
+    const auto key = std::make_pair(cls, interned);
+    auto it = cache.find(key);
+    if (it == cache.end()) it = cache.emplace(key, new ReflMethod{cls, interned}).first;
+    return it->second;
+}
+
+IMP refl_lookup_imp(ObjcClass* cls, SEL sel) {
+    if (!cls || !sel) return nullptr;
+    std::lock_guard lock(g_objc_mtx);
+    for (ObjcClass* c = cls; c; c = superclass_of(c)) {
+        if (!is_host_class(c)) break;
+        if (auto it = c->methods.find(std::string_view(sel)); it != c->methods.end()) return it->second;
+    }
+    return nullptr;
+}
+
+const char* refl_class_getName(ObjcClass* cls) {
+    ObjcClass* c = cls ? normalize_class(cls) : nullptr;
+    return (c && c->name) ? c->name : "nil";
+}
+ObjcClass* refl_class_getSuperclass(ObjcClass* cls) {
+    ObjcClass* c = cls ? normalize_class(cls) : nullptr;
+    return c ? superclass_of(c) : nullptr;
+}
+bool refl_class_isMetaClass(ObjcClass* cls) {
+    ObjcClass* c = cls ? normalize_class(cls) : nullptr;
+    return c && c->is_metaclass;
+}
+ObjcClass* refl_objc_getMetaClass(const char* name) {
+    ObjcClass* c = name ? lookup_class(name) : nullptr;
+    return c ? c->isa : nullptr;
+}
+bool refl_class_respondsToSelector(ObjcClass* cls, SEL sel) {
+    ObjcClass* c = cls ? normalize_class(cls) : nullptr;
+    return c && sel && refl_lookup_imp(c, sel) != nullptr;
+}
+IMP refl_class_replaceMethod(ObjcClass* cls, SEL sel, IMP imp, const char*) {
+    ObjcClass* c = cls ? normalize_class(cls) : nullptr;
+    if (!c || !sel || !imp) return nullptr;
+    SEL interned = register_selector(sel);
+    IMP prev = nullptr;
+    {
+        std::lock_guard lock(g_objc_mtx);
+        if (auto it = c->methods.find(std::string_view(interned)); it != c->methods.end()) prev = it->second;
+        c->methods[interned] = imp;
+    }
+    imp_cache_invalidate();
+    return prev;
+}
+void* refl_class_getInstanceMethod(ObjcClass* cls, SEL sel) {
+    ObjcClass* c = cls ? normalize_class(cls) : nullptr;
+    return (c && sel && refl_lookup_imp(c, sel)) ? refl_method_handle(c, sel) : nullptr;
+}
+void* refl_class_getClassMethod(ObjcClass* cls, SEL sel) {
+    ObjcClass* c = cls ? normalize_class(cls) : nullptr;
+    ObjcClass* meta = c ? c->isa : nullptr;
+    return (meta && sel && refl_lookup_imp(meta, sel)) ? refl_method_handle(meta, sel) : nullptr;
+}
+void* refl_class_copyMethodList(ObjcClass* cls, unsigned int* out_count) {
+    ObjcClass* c = cls ? normalize_class(cls) : nullptr;
+    std::vector<std::string> names;  // the selectors are made after the lock: register_selector takes it too
+    if (c) {
+        std::lock_guard lock(g_objc_mtx);
+        names.reserve(c->methods.size());
+        for (const auto& entry : c->methods) names.emplace_back(entry.first);
+    }
+    std::vector<SEL> sels;
+    sels.reserve(names.size());
+    for (const std::string& name : names) sels.push_back(register_selector(name.c_str()));
+    if (out_count) *out_count = static_cast<unsigned int>(sels.size());
+    if (sels.empty()) return nullptr;
+    auto** list = static_cast<ReflMethod**>(std::calloc(sels.size() + 1, sizeof(ReflMethod*)));
+    for (size_t i = 0; i < sels.size(); ++i) list[i] = refl_method_handle(c, sels[i]);
+    return list;
+}
+SEL refl_method_getName(const ReflMethod* m) { return m ? m->sel : nullptr; }
+IMP refl_method_getImplementation(const ReflMethod* m) { return m ? refl_lookup_imp(m->cls, m->sel) : nullptr; }
+IMP refl_method_setImplementation(ReflMethod* m, IMP imp) {
+    return (m && imp) ? refl_class_replaceMethod(m->cls, m->sel, imp, nullptr) : nullptr;
+}
+void refl_method_exchangeImplementations(ReflMethod* a, ReflMethod* b) {
+    if (!a || !b) return;
+    IMP ia = refl_lookup_imp(a->cls, a->sel);
+    IMP ib = refl_lookup_imp(b->cls, b->sel);
+    {
+        std::lock_guard lock(g_objc_mtx);
+        if (ib) a->cls->methods[a->sel] = ib;
+        if (ia) b->cls->methods[b->sel] = ia;
+    }
+    imp_cache_invalidate();
+}
+const char* refl_method_getTypeEncoding(const ReflMethod*) { return "v@:"; }
+unsigned int refl_method_getNumberOfArguments(const ReflMethod*) { return 2; }
+void refl_method_getReturnType(const ReflMethod*, char* dst, size_t dst_len) {
+    if (dst && dst_len) std::snprintf(dst, dst_len, "v");
+}
+char* refl_method_copyReturnType(const ReflMethod*) { return strdup("v"); }
+void refl_method_getArgumentType(const ReflMethod*, unsigned int idx, char* dst, size_t dst_len) {
+    if (!dst || !dst_len) return;
+    const char* t = idx == 0 ? "@" : (idx == 1 ? ":" : "");
+    std::snprintf(dst, dst_len, "%s", t);
+}
+char* refl_method_copyArgumentType(const ReflMethod*, unsigned int idx) {
+    const char* t = idx == 0 ? "@" : (idx == 1 ? ":" : nullptr);
+    return t ? strdup(t) : nullptr;
+}
+const char* refl_sel_getName(SEL sel) { return sel ? sel : "<null selector>"; }
+SEL refl_sel_getUid(const char* name) { return name ? register_selector(name) : nullptr; }
+bool refl_sel_isEqual(SEL a, SEL b) { return a == b || (a && b && std::strcmp(a, b) == 0); }
+
+const char* refl_object_getClassName(void* obj) {
+    ObjcClass* c = obj ? rt_object_getClass(obj) : nullptr;
+    c = c ? normalize_class(c) : nullptr;
+    return (c && c->name) ? c->name : "nil";
+}
+void* refl_object_copy(void* obj, size_t extra_bytes) {
+    if (!obj || !is_valid_heap_objc_ptr(obj)) return nullptr;
+    ObjcClass* c = rt_object_getClass(obj);
+    c = c ? normalize_class(c) : nullptr;
+    if (!c) return nullptr;
+    if (!c->from_game) {
+        static std::atomic<int> s_logged{0};
+        if (s_logged.fetch_add(1, std::memory_order_relaxed) < 4) {
+            MLR_LOGW(kTag, "object_copy(%s): host class cannot be bitwise-copied (nullptr)", c->name ? c->name : "?");
+        }
+        return nullptr;
+    }
+    const size_t sz = std::max(c->instance_size, sizeof(ObjcObject)) + extra_bytes;
+    void* copy = alloc_object(c, sz);
+    if (copy) std::memcpy(copy, obj, std::max(c->instance_size, sizeof(ObjcObject)));
+    return copy;
+}
+void* refl_object_dispose(void* obj) {
+    if (obj && is_valid_heap_objc_ptr(obj)) release_object(static_cast<ObjcObject*>(obj));
+    return nullptr;
+}
+void* refl_class_createInstance(ObjcClass* cls, size_t extra_bytes) {
+    ObjcClass* c = cls ? normalize_class(cls) : nullptr;
+    if (!c) return nullptr;
+    return alloc_object(c, std::max(c->instance_size, sizeof(ObjcObject)) + extra_bytes);
+}
+void refl_objc_removeAssociatedObjects(void* obj) {
+    if (obj) drop_associations(static_cast<ObjcObject*>(obj));
+}
+void refl_objc_disposeClassPair(ObjcClass*) {}
+int refl_objc_getClassList(ObjcClass** buffer, int buffer_count) {
+    std::lock_guard lock(g_objc_mtx);
+    int n = 0;
+    for (const auto& [name, cls] : g_classes) {
+        (void)name;
+        if (buffer && n < buffer_count) buffer[n] = cls;
+        ++n;
+    }
+    return n;
+}
+ObjcClass** refl_objc_copyClassList(unsigned int* out_count) {
+    std::lock_guard lock(g_objc_mtx);
+    auto** list = static_cast<ObjcClass**>(std::calloc(g_classes.size() + 1, sizeof(ObjcClass*)));
+    unsigned int n = 0;
+    for (const auto& [name, cls] : g_classes) {
+        (void)name;
+        list[n++] = cls;
+    }
+    if (out_count) *out_count = n;
+    return list;
+}
+std::unordered_map<ObjcClass*, int> g_refl_versions;  // g_refl_mtx
+int refl_class_getVersion(ObjcClass* cls) {
+    ObjcClass* c = cls ? normalize_class(cls) : nullptr;
+    if (!c) return 0;
+    std::lock_guard lock(g_refl_mtx);
+    auto it = g_refl_versions.find(c);
+    return it == g_refl_versions.end() ? 0 : it->second;
+}
+void refl_class_setVersion(ObjcClass* cls, int v) {
+    ObjcClass* c = cls ? normalize_class(cls) : nullptr;
+    if (!c) return;
+    std::lock_guard lock(g_refl_mtx);
+    g_refl_versions[c] = v;
+}
+void* refl_empty_list(unsigned int* out_count) {
+    if (out_count) *out_count = 0;
+    return nullptr;  // objc4 returns NULL when count is 0 (free(NULL) is safe)
+}
+struct ReflMethodDescription {
+    SEL name;
+    const char* types;
+};
+}  // namespace
+
 void register_objc_runtime(loader::SymbolResolver& resolver) {
     if (!g_ns_object_class) {
         g_ns_object_meta = new ObjcClass();
@@ -3042,6 +3281,99 @@ void register_objc_runtime(loader::SymbolResolver& resolver) {
     reg("_objc_destructInstance", &rt_objc_destructInstance);
     reg("_object_getClass", &rt_object_getClass);
     reg("_object_setClass", &rt_object_setClass);
+    // Reflection API (objc/runtime.h) — keeps existing rt_* registrations untouched.
+    reg("_class_getName", &refl_class_getName);
+    reg("_class_getSuperclass", &refl_class_getSuperclass);
+    reg("_class_isMetaClass", &refl_class_isMetaClass);
+    reg("_class_getVersion", &refl_class_getVersion);
+    reg("_class_setVersion", &refl_class_setVersion);
+    reg("_class_replaceMethod", &refl_class_replaceMethod);
+    reg("_class_respondsToSelector", &refl_class_respondsToSelector);
+    reg("_class_getInstanceMethod", &refl_class_getInstanceMethod);
+    reg("_class_getClassMethod", &refl_class_getClassMethod);
+    reg("_class_copyMethodList", &refl_class_copyMethodList);
+    reg("_class_createInstance", &refl_class_createInstance);
+    reg("_class_addIvar", +[](ObjcClass*, const char*, size_t, uint8_t, const char*) -> bool { return false; });  // none is added
+    reg("_class_getInstanceVariable", +[](ObjcClass*, const char*) -> void* { return nullptr; });
+    reg("_class_getClassVariable", +[](ObjcClass*, const char*) -> void* { return nullptr; });
+    reg("_class_copyIvarList", +[](ObjcClass*, unsigned int* out) -> void* { return refl_empty_list(out); });
+    reg("_class_getIvarLayout", +[](ObjcClass*) -> const uint8_t* { return nullptr; });
+    reg("_class_setIvarLayout", +[](ObjcClass*, const uint8_t*) {});
+    reg("_class_getWeakIvarLayout", +[](ObjcClass*) -> const uint8_t* { return nullptr; });
+    reg("_class_setWeakIvarLayout", +[](ObjcClass*, const uint8_t*) {});
+    reg("_class_addProperty", +[](ObjcClass*, const char*, const void*, unsigned int) -> bool { return false; });
+    reg("_class_replaceProperty", +[](ObjcClass*, const char*, const void*, unsigned int) {});
+    reg("_class_getProperty", +[](ObjcClass*, const char*) -> void* { return nullptr; });
+    reg("_class_copyPropertyList", +[](ObjcClass*, unsigned int* out) -> void* { return refl_empty_list(out); });
+    reg("_class_addProtocol", +[](ObjcClass*, void*) -> bool { return false; });
+    reg("_class_conformsToProtocol", +[](ObjcClass*, void*) -> bool { return false; });
+    reg("_class_copyProtocolList", +[](ObjcClass*, unsigned int* out) -> void* { return refl_empty_list(out); });
+    reg("_class_getImageName", +[](ObjcClass*) -> const char* { return nullptr; });
+    reg("_ivar_getName", +[](void*) -> const char* { return nullptr; });
+    reg("_ivar_getOffset", +[](void*) -> ptrdiff_t { return 0; });
+    reg("_ivar_getTypeEncoding", +[](void*) -> const char* { return nullptr; });
+    reg("_method_getName", &refl_method_getName);
+    reg("_method_getImplementation", &refl_method_getImplementation);
+    reg("_method_setImplementation", &refl_method_setImplementation);
+    reg("_method_exchangeImplementations", &refl_method_exchangeImplementations);
+    reg("_method_getTypeEncoding", &refl_method_getTypeEncoding);
+    reg("_method_getNumberOfArguments", &refl_method_getNumberOfArguments);
+    reg("_method_getReturnType", &refl_method_getReturnType);
+    reg("_method_copyReturnType", &refl_method_copyReturnType);
+    reg("_method_getArgumentType", &refl_method_getArgumentType);
+    reg("_method_copyArgumentType", &refl_method_copyArgumentType);
+    reg("_objc_getMetaClass", &refl_objc_getMetaClass);
+    reg("_objc_disposeClassPair", &refl_objc_disposeClassPair);
+    reg("_objc_getClassList", &refl_objc_getClassList);
+    reg("_objc_copyClassList", &refl_objc_copyClassList);
+    reg("_objc_copyImageNames", +[](unsigned int* out) -> void* { return refl_empty_list(out); });
+    reg("_objc_copyClassNamesForImage", +[](const char*, unsigned int* out) -> void* { return refl_empty_list(out); });
+    reg("_objc_allocateProtocol", +[](const char*) -> void* { return nullptr; });
+    reg("_objc_registerProtocol", +[](void*) {});
+    reg("_objc_copyProtocolList", +[](unsigned int* out) -> void* { return refl_empty_list(out); });
+    reg("_objc_removeAssociatedObjects", &refl_objc_removeAssociatedObjects);
+    reg("_objc_setEnumerationMutationHandler", +[](void*) {});
+    reg("_object_copy", &refl_object_copy);
+    reg("_object_dispose", &refl_object_dispose);
+    reg("_object_getClassName", &refl_object_getClassName);
+    reg("_object_getIndexedIvars", +[](void* obj) -> void* {
+        if (!obj || !is_valid_heap_objc_ptr(obj)) return nullptr;
+        ObjcClass* c = rt_object_getClass(obj);
+        c = c ? normalize_class(c) : nullptr;
+        return static_cast<uint8_t*>(obj) + (c ? c->instance_size : sizeof(ObjcObject));
+    });
+    reg("_object_getIvar", +[](void*, void*) -> void* { return nullptr; });
+    reg("_object_setIvar", +[](void*, void*, void*) {});
+    reg("_object_getInstanceVariable", +[](void*, const char*, void** out) -> void* {
+        if (out) *out = nullptr;
+        return nullptr;
+    });
+    reg("_object_setInstanceVariable", +[](void*, const char*, void*) -> void* { return nullptr; });
+    reg("_property_getName", +[](void*) -> const char* { return nullptr; });
+    reg("_property_getAttributes", +[](void*) -> const char* { return nullptr; });
+    reg("_property_copyAttributeList", +[](void*, unsigned int* out) -> void* { return refl_empty_list(out); });
+    reg("_property_copyAttributeValue", +[](void*, const char*) -> char* { return nullptr; });
+    reg("_protocol_getName", +[](void*) -> const char* { return nullptr; });
+    reg("_protocol_isEqual", +[](void* a, void* b) -> bool { return a == b; });
+    reg("_protocol_conformsToProtocol", +[](void*, void*) -> bool { return false; });
+    reg("_protocol_getMethodDescription", +[](void*, SEL, bool, bool) -> ReflMethodDescription {
+        return {nullptr, nullptr};
+    });
+    reg("_protocol_copyMethodDescriptionList", +[](void*, bool, bool, unsigned int* out) -> void* {
+        return refl_empty_list(out);
+    });
+    reg("_protocol_getProperty", +[](void*, const char*, bool, bool) -> void* { return nullptr; });
+    reg("_protocol_copyPropertyList", +[](void*, unsigned int* out) -> void* { return refl_empty_list(out); });
+    reg("_protocol_copyProtocolList", +[](void*, unsigned int* out) -> void* { return refl_empty_list(out); });
+    reg("_protocol_addMethodDescription", +[](void*, SEL, const char*, bool, bool) {});
+    reg("_protocol_addProperty", +[](void*, const char*, const void*, unsigned int, bool, bool) {});
+    reg("_protocol_addProtocol", +[](void*, void*) {});
+    reg("_sel_getName", &refl_sel_getName);
+    reg("_sel_getUid", &refl_sel_getUid);
+    reg("_sel_isEqual", &refl_sel_isEqual);
+    reg("_imp_implementationWithBlock", +[](void*) -> IMP { return nullptr; });
+    reg("_imp_getBlock", +[](IMP) -> void* { return nullptr; });
+    reg("_imp_removeBlock", +[](IMP) -> bool { return false; });
     reg("_objc_copyCppObjectAtomic", &rt_objc_copyCppObjectAtomic);
     reg("_objc_autoreleasePoolPush", &rt_objc_autoreleasePoolPush);
     reg("_objc_autoreleasePoolPop", &rt_objc_autoreleasePoolPop);

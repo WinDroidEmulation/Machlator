@@ -132,6 +132,15 @@ bool in_bundle(const std::string& host) {
     return !b.empty() && host.size() > b.size() && host.compare(0, b.size(), b) == 0 && host[b.size()] == '/';
 }
 
+// The same whatever the letter case of the bundle's own path: a game may keep its absolute names in lower case, as Project
+// Zomboid does ("/storage/emulated/0/games/..."), and a Mac finds them.
+bool names_bundle(const std::string& path) {
+    const std::string& b = path_roots().bundle_dir;
+    if (b.empty() || path.size() <= b.size() || path[b.size()] != '/') return false;
+    auto low = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c; };
+    return std::equal(b.begin(), b.end(), path.begin(), [&](char x, char y) { return x == y || low(x) == low(y); });
+}
+
 // The folder's table; nullptr when it cannot be listed or is being changed (then nothing is assumed about it).
 BundleFolderPtr bundle_folder(const std::string& dir) {
     BundleTable& t = bundle_table();
@@ -182,7 +191,7 @@ InBundle bundle_lookup(const std::string& asked, std::string* real) {
         absolute.assign(cwd).append("/").append(asked);
     }
     const std::string& path = absolute.empty() ? asked : absolute;
-    if (!in_bundle(path)) return InBundle::Unknown;
+    if (!names_bundle(path)) return InBundle::Unknown;
     std::string dir = b;
     size_t pos = b.size();
     while (pos < path.size()) {
@@ -1380,13 +1389,24 @@ extern "C" int darwin_lstat(const char* path, DarwinStat* out) {
         note_quiet_miss("lstat", path, mapped);
         return -1;
     }
+    // Present: no symbolic link on the way or at the end, so a stat says the same.
+    const bool no_link = bundle_lookup(mapped, nullptr) == InBundle::Present;
+    if (no_link && bundle_cached_stat(mapped, st)) {
+        convert_stat(st, out);
+        return 0;
+    }
     int r = ::lstat(mapped.c_str(), &st);
     if (r < 0) {
         sync_darwin_errno_from_host();
         if (is_nonempty_path(path)) note_quiet_miss("lstat", path, mapped);
         return r;
     }
-    if (log_first_time(("lstat:" + mapped).c_str())) MLR_LOGI(kTag, "lstat ok: '%s' (logged once per path)", mapped.c_str());
+    if (no_link) bundle_note_stat(mapped, st);
+    static std::atomic<uint32_t> s_logged{0};  // as in darwin_stat: Project Zomboid walks 49,000 files
+    if (s_logged.load(std::memory_order_relaxed) < 500 && log_first_time(("lstat:" + mapped).c_str())) {
+        const bool last = s_logged.fetch_add(1, std::memory_order_relaxed) + 1 >= 500;
+        MLR_LOGI(kTag, "lstat ok: '%s' (logged once per path)%s", mapped.c_str(), last ? " | further ones are not logged" : "");
+    }
     convert_stat(st, out);
     return 0;
 }

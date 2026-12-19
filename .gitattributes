@@ -13,3 +13,6 @@ linux/steam/* text eol=lf
 *.jpg binary
 *.zip binary
 *.jar binary
+*.spv binary
+*.bin binary
+*.wpack binary

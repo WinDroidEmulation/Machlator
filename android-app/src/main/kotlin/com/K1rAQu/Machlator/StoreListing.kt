@@ -63,7 +63,7 @@ object StoreListing {
      */
     fun state(result: Int?, wrapper: String, reason: String, declaredArm: Boolean, failed: Boolean): State = when {
         result == null -> if (declaredArm) State.DECLARED else if (failed) State.UNREAD else State.CHECKING
-        wrapper.isNotEmpty() -> State.WRAPPER
+        wrapper.isNotEmpty() && !(result == ARM64 && WrapperCheck.translatesForArm(wrapper, reason)) -> State.WRAPPER
         result == ARM64 -> State.ARM
         result == INTEL_ONLY -> if (declaredArm) State.CONFLICT else State.INTEL
         result == NO_MAC -> State.NO_FILES

@@ -468,6 +468,15 @@ extern "C" int darwin_pthread_attr_setdetachstate(DarwinPthreadAttr* attr, int s
     return linux_errno_to_darwin(pthread_attr_setdetachstate(native_attr(attr), bstate));
 }
 
+extern "C" int darwin_pthread_attr_setguardsize(DarwinPthreadAttr* attr, size_t sz) {
+    if (!attr) return kDarwinEINVAL;
+    return linux_errno_to_darwin(pthread_attr_setguardsize(native_attr(attr), sz));
+}
+extern "C" int darwin_pthread_attr_getguardsize(const DarwinPthreadAttr* attr, size_t* sz) {
+    if (!attr || !sz) return kDarwinEINVAL;
+    return linux_errno_to_darwin(pthread_attr_getguardsize(native_attr(attr), sz));
+}
+
 extern "C" int darwin_pthread_attr_getstacksize(const DarwinPthreadAttr* attr, size_t* sz) {
     if (!attr || !sz) return kDarwinEINVAL;
     return linux_errno_to_darwin(pthread_attr_getstacksize(native_attr(attr), sz));
