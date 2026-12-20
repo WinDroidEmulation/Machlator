@@ -33,6 +33,16 @@ static const std::vector<CoreClass> k8Elite = {{3532800, cores({0, 1, 2, 3, 4, 5
 static const std::vector<CoreClass> k8Gen2 = {{2016000, cores({0, 1, 2})}, {2803200, cores({3, 4, 5, 6})},
                                               {3187200, cores({7})}};
 
+// A thread's Darwin policy and priority, set by pthread_attr_setschedparam, as a nice value.
+static void darwin_priorities() {
+    CHECK(sched_to_nice(kDarwinPolicyOther, kDarwinDefaultPriority) == 0);
+    CHECK(sched_to_nice(kDarwinPolicyOther, 10) == 0);
+    CHECK(sched_to_nice(kDarwinPolicyOther, 47) == -4);
+    CHECK(sched_to_nice(kDarwinPolicyRoundRobin, 47) == -8);  // Wwise's sound threads
+    CHECK(sched_to_nice(kDarwinPolicyFifo, 63) == -8);
+    CHECK(sched_to_nice(kDarwinPolicyFifo, kDarwinDefaultPriority) == -4);
+}
+
 static void masks() {
     const CoreMask all = 0xFF;
     Masks m = pick_masks(k8sGen4, all, 2);
@@ -335,6 +345,7 @@ static void boost() {
 }
 
 int main() {
+    darwin_priorities();
     masks();
     compile_threads();
     game_compilers();

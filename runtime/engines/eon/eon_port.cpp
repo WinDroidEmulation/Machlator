@@ -21,7 +21,9 @@
 #include "../../core/logger.hpp"
 #include "../../game/engine_module.hpp"
 #include "../../game/game_runner.hpp"
+#include "../../graphics/vulkan/perf_hint.hpp"
 #include "../../loader/dyld_compat.hpp"
+#include "eon_port.hpp"
 #include "eon_relocate.hpp"
 
 namespace machlator::engines::eon {
@@ -155,6 +157,10 @@ void on_program_mapped(loader::LoadedImage& img, const game::RunnerConfig&) {
     auto* code = static_cast<uint32_t*>(img.vm_to_host(text->addr));
     auto* data = static_cast<uint8_t*>(img.vm_to_host(consts->addr));
     if (!names || !code || !data || !::memmem(names, strings->size, kCacheName, sizeof(kCacheName))) return;
+    // The Windows program's first thread and eON's render thread: a frame is their work one after the other, and neither is
+    // the process's main thread or makes Metal calls, so by itself the runtime saw only the one that presents.
+    gfx::vk::perf_hint::add_frame_thread_prefix("G.Main");
+    gfx::vk::perf_hint::add_frame_thread_prefix("E.d3d9");
     if (can_map(uint64_t{1} << kBuiltForBit, static_cast<size_t>(getpagesize()))) {
         MLR_LOGI(kTag, "eON with its own arm64 translator: this kernel maps the addresses it is built for, nothing is moved");
         return;
@@ -219,4 +225,7 @@ void on_program_mapped(loader::LoadedImage& img, const game::RunnerConfig&) {
 game::ImageHookRegistration g_registration(&on_program_mapped);
 
 }  // namespace
+
+uint64_t guest_base() { return g_read ? g_move.base() : uint64_t{1} << kBuiltForBit; }
+
 }  // namespace machlator::engines::eon

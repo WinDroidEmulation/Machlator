@@ -42,6 +42,8 @@ constexpr uint64_t kSemInPlaceNs = 100'000;          // waiting in place (wait_f
 constexpr int64_t kSleepCostNs = 55'000;             //     CPU time of one sleep + wake on both threads (0.3.73: 30-44 us
                                                      //     of the sleeper's and 8-15 us of the waker's kernel time)
 constexpr int64_t kInPlacePercent = 30;              //     what a nanosecond in place counts against one of those
+constexpr uint64_t kCondWokenNs = 25'000;            // condition variable: of a wait that slept, what the waking itself took
+constexpr uint64_t kCondLockSpinNs = 3000;           //     the signaller often still holds the mutex: the waiter tries this long
 constexpr uint64_t kLockSpinFloorNs = 200;           // os_unfair_lock: adaptive budget = min(cap, 2 * average + floor)
 constexpr uint64_t kLockSpinCapPlainNs = 1000;       // ... without OS_UNFAIR_LOCK_ADAPTIVE_SPIN
 constexpr uint64_t kLockSpinCapAdaptiveNs = 5000;    // ... with it
@@ -168,6 +170,12 @@ struct alignas(64) LockCounters {
     std::atomic<uint64_t> contended{0}, spin_hits{0}, sleeps{0};
 };
 LockCounters g_lock_counters;
+
+struct alignas(64) CondCounters {
+    std::atomic<uint64_t> waits{0}, stayed{0}, stay_hits{0}, stay_ns{0}, sleeps{0}, lock_waits{0};
+    alignas(64) std::atomic<uint64_t> signals{0}, wake_calls{0};
+};
+CondCounters g_cond_counters;
 
 inline void bump(std::atomic<uint64_t>& c, uint64_t n = 1) { c.fetch_add(n, std::memory_order_relaxed); }
 
@@ -588,6 +596,138 @@ bool FutexSemaphore::wait_registered(const timespec* deadline, AbortWatch* abort
     }
 }
 
+// ---- CondVar ---------------------------------------------------------------------------------------------------------
+
+namespace {
+
+// What staying awake gains this thread, as FutexSemaphore::in_place_gain_ns_. Kept for the thread, not for the variable:
+// a program may take a variable from a pool for every wait (eON's WaitForMultipleObjects does).
+thread_local int32_t t_cond_gain_ns = -15'000;
+
+void note_cond_wait(uint64_t ns) {
+    const int64_t stay = static_cast<int64_t>(std::min(ns, kSemInPlaceNs)) * kInPlacePercent / 100;
+    const int64_t won = (ns < kSemInPlaceNs ? kSleepCostNs : 0) - stay;
+    t_cond_gain_ns = static_cast<int32_t>(t_cond_gain_ns + (won - t_cond_gain_ns) / 16);
+}
+
+inline uint32_t number_of(uint64_t s) { return static_cast<uint32_t>(s >> 32); }
+constexpr uint64_t kNumberOne = 1ULL << 32;
+
+int64_t ns_until(clockid_t clock, const timespec& deadline) {
+    timespec now{};
+    clock_gettime(clock, &now);
+    const int64_t secs = static_cast<int64_t>(deadline.tv_sec) - static_cast<int64_t>(now.tv_sec);
+    if (secs > 1000) return INT64_MAX;
+    return secs * 1'000'000'000 + (deadline.tv_nsec - now.tv_nsec);
+}
+
+}  // namespace
+
+int CondVar::wait(pthread_mutex_t* m, clockid_t clock, const timespec* deadline) noexcept {
+    if (deadline && (deadline->tv_nsec < 0 || deadline->tv_nsec >= 1'000'000'000)) return EINVAL;
+    const uint32_t number = number_of(state_.load(std::memory_order_seq_cst));
+    if (const int r = pthread_mutex_unlock(m)) return r;
+    CondCounters& st = g_cond_counters;
+    bump(st.waits);
+    const int saved_errno = errno;
+    const uint64_t t0 = spin_clock();
+    bool signalled = false;
+    int result = 0;
+
+    uint64_t stay_ns = 0;
+    if (t_cond_gain_ns > 0 && in_place() != InPlace::No && detail::g_wake_chain.load(std::memory_order_relaxed)) {
+        stay_ns = kSemInPlaceNs;
+        if (deadline) stay_ns = static_cast<uint64_t>(std::clamp<int64_t>(ns_until(clock, *deadline), 0, kSemInPlaceNs));
+    }
+    if (stay_ns != 0) {
+        const uint64_t budget = ns_to_ticks(stay_ns);
+        uint64_t spent = 0;
+        for (;;) {
+            const uint64_t s = state_.load(std::memory_order_seq_cst);
+            spent = spin_clock() - t0;
+            signalled = number_of(s) != number;
+            if (signalled || spent >= budget) break;
+            wait_for_write(state_, s, t0 + budget);
+        }
+        bump(st.stayed);
+        bump(st.stay_ns, ticks_to_ns(spent));
+        if (signalled) bump(st.stay_hits);
+    }
+    if (signalled) {
+        note_cond_wait(ticks_to_ns(spin_clock() - t0));
+    } else {
+        state_.fetch_add(1, std::memory_order_seq_cst);  // from here on a signal makes the call
+        while (number_of(state_.load(std::memory_order_seq_cst)) == number) {
+            bump(st.sleeps);
+            const long r = syscall(SYS_futex, futex_word(),
+                                   FUTEX_WAIT_BITSET_PRIVATE | (clock == CLOCK_REALTIME ? FUTEX_CLOCK_REALTIME : 0), number,
+                                   deadline, nullptr, FUTEX_BITSET_MATCH_ANY);
+            if (r == 0) break;
+            if (errno == ETIMEDOUT) {
+                if (number_of(state_.load(std::memory_order_seq_cst)) == number) result = ETIMEDOUT;
+                break;
+            }
+            if (errno != EINTR && errno != EAGAIN) break;  // not expected: the caller looks at its condition again
+        }
+        state_.fetch_sub(1, std::memory_order_seq_cst);
+        const uint64_t ns = ticks_to_ns(spin_clock() - t0);
+        note_cond_wait(result == 0 ? ns - std::min(ns, kCondWokenNs) : kSemInPlaceNs);
+    }
+
+    int r = pthread_mutex_trylock(m);
+    if (r == EBUSY) {
+        const uint64_t from = spin_clock(), budget = ns_to_ticks(kCondLockSpinNs);
+        do {
+            cpu_relax();
+            r = pthread_mutex_trylock(m);
+        } while (r == EBUSY && spin_clock() - from < budget);
+        if (r == EBUSY) {
+            bump(st.lock_waits);
+            r = pthread_mutex_lock(m);
+        }
+    }
+    errno = saved_errno;
+    return r != 0 ? r : result;
+}
+
+void CondVar::wake(int count) noexcept {
+    bump(g_cond_counters.signals);
+    uint32_t* const word = futex_word();
+    const uint64_t before = state_.fetch_add(kNumberOne, std::memory_order_seq_cst);
+    if (static_cast<uint32_t>(before) == 0) return;
+    bump(g_cond_counters.wake_calls);
+    const int saved = errno;
+    futex_wake(word, count);
+    errno = saved;
+}
+
+namespace {
+std::mutex g_cond_pool_mtx;
+std::vector<CondVar*>& cond_pool() {
+    static auto* pool = new std::vector<CondVar*>();  // never destroyed: threads outlive the exit handlers
+    return *pool;
+}
+}  // namespace
+
+CondVar* CondVar::take() {
+    {
+        std::lock_guard lock(g_cond_pool_mtx);
+        std::vector<CondVar*>& pool = cond_pool();
+        if (!pool.empty()) {
+            CondVar* c = pool.back();
+            pool.pop_back();
+            return c;
+        }
+    }
+    return new CondVar();
+}
+
+void CondVar::give_back(CondVar* c) {
+    if (!c) return;
+    std::lock_guard lock(g_cond_pool_mtx);
+    cond_pool().push_back(c);
+}
+
 namespace {
 std::mutex g_sem_pool_mtx;
 std::vector<FutexSemaphore*>& sem_pool() {
@@ -763,6 +903,14 @@ SyncStats sync_stats() noexcept {
         out.sem[k].long_spin_hits = c.long_spin_hits.load(std::memory_order_relaxed);
         for (int i = 0; i < SemStats::kLengths; ++i) out.sem[k].length[i] = c.length[i].load(std::memory_order_relaxed);
     }
+    out.cond.waits = g_cond_counters.waits.load(std::memory_order_relaxed);
+    out.cond.stayed = g_cond_counters.stayed.load(std::memory_order_relaxed);
+    out.cond.stay_hits = g_cond_counters.stay_hits.load(std::memory_order_relaxed);
+    out.cond.stay_ns = g_cond_counters.stay_ns.load(std::memory_order_relaxed);
+    out.cond.sleeps = g_cond_counters.sleeps.load(std::memory_order_relaxed);
+    out.cond.signals = g_cond_counters.signals.load(std::memory_order_relaxed);
+    out.cond.wake_calls = g_cond_counters.wake_calls.load(std::memory_order_relaxed);
+    out.cond.lock_waits = g_cond_counters.lock_waits.load(std::memory_order_relaxed);
     out.lock_contended = g_lock_counters.contended.load(std::memory_order_relaxed);
     out.lock_spin_hits = g_lock_counters.spin_hits.load(std::memory_order_relaxed);
     out.lock_sleeps = g_lock_counters.sleeps.load(std::memory_order_relaxed);
@@ -813,6 +961,13 @@ void log_sync_stats() {
                  d(dn.length[6], dp.length[6]), d(dn.long_spins, dp.long_spins), d(dn.long_spin_hits, dp.long_spin_hits),
                  static_cast<double>(dn.long_spin_ns - dp.long_spin_ns) * 1e-6,
                  in_place() == InPlace::No ? "" : " (the core stood still)");
+        const CondStats& cn = n.cond;
+        const CondStats& cp = p.cond;
+        MLR_LOGI(kTag, "Condition variables %.1fs: %llu waits, %llu of them awake for a while (signalled meanwhile %llu x, "
+                 "%.1f ms in all), %llu sleeps | %llu signals, %llu of them a system call | the mutex still held after a "
+                 "wait %llu x", secs, d(cn.waits, cp.waits), d(cn.stayed, cp.stayed), d(cn.stay_hits, cp.stay_hits),
+                 static_cast<double>(cn.stay_ns - cp.stay_ns) * 1e-6, d(cn.sleeps, cp.sleeps), d(cn.signals, cp.signals),
+                 d(cn.wake_calls, cp.wake_calls), d(cn.lock_waits, cp.lock_waits));
     }
     g_stats_prev = n;
     g_stats_prev_ns = now_ns;

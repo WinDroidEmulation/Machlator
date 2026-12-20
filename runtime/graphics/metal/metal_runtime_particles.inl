@@ -2,10 +2,16 @@
 // metal_runtime_particles.hpp.
 // Included by metal_runtime_pso_library.inl before create_compute_pipeline, which looks into the file of built pipelines.
 //
-// Before the game starts, the kernels of the .metallib files in its bundle (Unreal Engine) and of the PSO library (RE
-// Engine) that are not built yet are built on all the compile threads, with a count on the start screen. After kMaxWaitNs
-// the game starts all the same: one thread then goes on at the lowest priority, and only while nothing the game waits for
-// is being built.
+// From the .metallib files in the game's bundle (Unreal Engine) and from the PSO library (RE Engine), those that are not
+// built yet:
+//   * before the game starts, on all the compile threads and with a count on the start screen, those the game would stand
+//     still for: what many effects share, and what it has made a function of before. After kMaxWaitNs it starts all the same;
+//   * while it runs, on one thread at the lowest priority and only while nothing the game waits for is being built, the
+//     simulations it has never made: the first dispatches of one that is not there are left out (simulation_may_wait).
+//     Where they cannot be, the start waits for these too;
+//   * not at all, the simulations of a game that brings more than kMaxKernels. Lies of P has 11050, makes a function of
+//     nearly all of them when it loads, and has dispatched 72 after five runs: each start waited three minutes for 3000
+//     more (0.5.10, 0.5.11). Having been made says nothing there; what was dispatched is in the driver's cache already.
 
 VkPipeline create_compute_pipeline(MlrMTLFunction* fn, uint32_t x, uint32_t y, uint32_t z,
                                    const uint32_t* stage_in = nullptr, VkPipelineCache into = VK_NULL_HANDLE,
@@ -13,7 +19,6 @@ VkPipeline create_compute_pipeline(MlrMTLFunction* fn, uint32_t x, uint32_t y, u
 
 namespace particles {
 
-constexpr size_t kMaxKernels = 3000;                    // of one start; a game can have twice as many (Lies of P: 6300)
 constexpr int64_t kMaxWaitNs = 300'000'000'000;         // a start with a game waits for them no longer than that
 constexpr size_t kMaxInGame = 500;                      // of those, once the game runs: they wait in memory, 20 KiB each
 constexpr size_t kMaxInGameBytes = 12u << 20;           // or 50 KiB, of Apple's shader converter
@@ -103,12 +108,6 @@ struct Kernel {
     MetallibFunction meta;  // without AIR: it is read from the PSO library when its turn comes
     uint32_t bytes = 0;     // of that AIR there
 };
-// First the few that many effects share, then the simulations, thousands in a large game: those the game has already made
-// a function of before the others.
-int build_rank(const Kernel& k, bool made_before) {
-    if (k.kind == KernelKind::EffectStep) return 1;
-    return k.kind != KernelKind::Particles ? 0 : made_before ? 1 : 2;
-}
 
 struct Work {
     std::mutex mtx;
@@ -116,6 +115,7 @@ struct Work {
     std::vector<Kernel> kernels;
     std::vector<uint64_t> files;  // whose kernels these are
     size_t next = 0;
+    size_t first = 0;             // the start waits for that many of them, the others are for later
     uint32_t done = 0, threads = 0;
     uint32_t building = 0;        // of the threads, those inside the driver: the others rest or wait for a slot
     bool ended = false;           // the summary is in the log
@@ -369,7 +369,7 @@ void find_in_library(Work& work) {
 }
 
 // The kernels still to build, in the order of build_rank().
-std::shared_ptr<Work> find_kernels(const std::vector<std::string>& files) {
+std::shared_ptr<Work> find_kernels(const std::vector<std::string>& files, bool game_follows) {
     auto work = std::make_shared<Work>();
     work->t0 = steady_now_ns();
     {
@@ -425,21 +425,32 @@ std::shared_ptr<Work> find_kernels(const std::vector<std::string>& files) {
         if (n > most) most = n, work->assumed = size;
     }
     find_in_library(*work);
-    const auto made_before = [&known](const Kernel& k) { return known && known->made.count(k.key) != 0; };
-    std::stable_sort(work->kernels.begin(), work->kernels.end(), [&made_before](const Kernel& a, const Kernel& b) {
-        return build_rank(a, made_before(a)) < build_rank(b, made_before(b));
-    });
+    const bool many = found > kMaxKernels;
+    const auto rank = [&known, many](const Kernel& k) {
+        return build_rank(k.kind, known && known->made.count(k.key) != 0, many);
+    };
+    std::stable_sort(work->kernels.begin(), work->kernels.end(),
+                     [&rank](const Kernel& a, const Kernel& b) { return rank(a) < rank(b); });
     const size_t left = work->kernels.size();
-    if (left > kMaxKernels) {
+    while (work->first < left && rank(work->kernels[work->first]) < 2) ++work->first;
+    size_t never = 0;
+    if (many) {  // their files are done without them
+        never = left - work->first;
+        work->kernels.resize(work->first);
+    }
+    if (!game_follows || !gfx_no_wait() || !g_vk->supports_cache_control()) work->first = work->kernels.size();
+    if (work->kernels.size() > kMaxKernels) {
         work->kernels.resize(kMaxKernels);
+        work->first = std::min(work->first, kMaxKernels);
         work->all_listed = false;
     }
     if (files.empty() && left == 0) return work;
     MLR_LOGI(kTag, "Particle kernels: %zu shader file(s) in the bundle, %u settled in an earlier run; %u kernels in the others "
-             "(%u shared by many effects): %u used by the game before, %u settled, %zu to build, %zu of them in this run "
+             "(%u shared by many effects): %u used by the game before, %u settled, %zu to build: %zu before the start, %zu while "
+             "the game runs, %zu only when their effect first plays (too many to build ahead) "
              "(found in %.0f ms; the file of built ones has %zu, %.1f MiB)",
-             files.size(), files_settled, found, shared, used, settled, left, work->kernels.size(),
-             static_cast<double>(steady_now_ns() - work->t0) * 1e-6, g_pack.pipelines(),
+             files.size(), files_settled, found, shared, used, settled, left, work->first, work->kernels.size() - work->first,
+             never, static_cast<double>(steady_now_ns() - work->t0) * 1e-6, g_pack.pipelines(),
              static_cast<double>(g_pack.bytes()) / 1048576.0);
     return work;
 }
@@ -571,7 +582,11 @@ void worker(std::shared_ptr<Work> work, uint32_t index) {
     t_psolib_warmup = true;  // nothing it makes is a state of the game
     bool in_game = false;
     std::unique_lock lock(w.mtx);
-    while (!w.stop && w.next < w.kernels.size() && (!w.in_game || index == 0)) {
+    while (!w.stop && w.next < w.kernels.size() && (index == 0 || (!w.in_game && w.next < w.first))) {
+        if (!w.in_game && w.next >= w.first) {  // the others still build: the game starts after them
+            w.cv.wait_for(lock, std::chrono::milliseconds(200));
+            continue;
+        }
         if (w.in_game) {
             if (!in_game) {
                 in_game = true;
@@ -642,7 +657,7 @@ void prepare(const std::vector<std::string>& files, bool game_follows) {
                  ec ? 0.0 : static_cast<double>(space.available) / 1073741824.0, static_cast<double>(g_pack.bytes()) / 1048576.0);
         return;
     }
-    const std::shared_ptr<Work> work = find_kernels(files);
+    const std::shared_ptr<Work> work = find_kernels(files, game_follows);
     if (work->kernels.empty()) {
         if (!files.empty()) set_startup_stage(StartupStage::LoadingGame);
         for (const uint64_t f : work->files) g_pack.file_done(f, 0, work->states);
@@ -652,16 +667,19 @@ void prepare(const std::vector<std::string>& files, bool game_follows) {
         std::lock_guard lock(g_work_mtx);
         g_work = work;
     }
-    const auto total = static_cast<uint32_t>(work->kernels.size());
-    const uint32_t threads = std::min(total, compile_gov::pool_threads());
+    const auto total = static_cast<uint32_t>(work->first);
+    const uint32_t threads = std::clamp(total, 1u, compile_gov::pool_threads());
     work->threads = threads;
-    set_startup_stage(static_cast<StartupStage>(kStartupStageParticles), 0, total);
+    work->in_game = total == 0;
+    if (total) set_startup_stage(static_cast<StartupStage>(kStartupStageParticles), 0, total);
     for (uint32_t i = 0; i < threads; ++i) std::thread(worker, work, i).detach();
     std::unique_lock lock(work->mtx);
     const int64_t began = steady_now_ns();
     int64_t last_log = began;
     while (work->threads != 0 && !work->in_game) {
         work->cv.wait_for(lock, std::chrono::milliseconds(200));
+        // A thread that stands in the driver with the last of them is not waited for once the time is up.
+        if (work->first < work->kernels.size() && work->done >= work->first) work->in_game = true;
         if (game_follows && steady_now_ns() - began > kMaxWaitNs) work->in_game = true;
         set_startup_stage(static_cast<StartupStage>(kStartupStageParticles), work->done, total);
         if (steady_now_ns() - last_log > 5'000'000'000) {
@@ -678,7 +696,9 @@ void prepare(const std::vector<std::string>& files, bool game_follows) {
             work->kernels.resize(last);
             work->all_listed = false;
         }
-        MLR_LOGI(kTag, "Particle kernels: the game starts with %u of %u built; one thread goes on with the rest", work->done, total);
+        work->cv.notify_all();
+        MLR_LOGI(kTag, "Particle kernels: the game starts with %u of %u built; one thread goes on with up to %zu while it runs",
+                 work->done, total, work->kernels.size() - work->next);
     }
     set_startup_stage(StartupStage::LoadingGame);
 }

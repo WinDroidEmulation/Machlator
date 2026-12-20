@@ -611,8 +611,28 @@ void AirLowering::lower_select(const AirInst& inst) {
 
 void AirLowering::lower_extractelement(const AirInst& inst) {
     if (inst.args.size() < 2) return;
-    uint32_t vec = get_val(inst.args[0]);
     uint32_t rt = map_type(inst.explicit_type);
+    if (auto it = lane_loads.find(inst.args[0]); it != lane_loads.end()) {  // one word of the vector (try_lane_load)
+        const LaneLoad l = it->second;
+        uint32_t lane = get_val(inst.args[1]);
+        const uint32_t it_id = mod.values[inst.args[1]].type_id;
+        if (it_id < mod.types.size() && mod.types[it_id].bits != 32) {
+            const uint32_t w = spv.alloc_id();
+            spv.emit_op(113 /* OpUConvert */, {t_u32, w, lane});
+            lane = w;
+        }
+        const uint32_t in_vec = spv.alloc_id();
+        spv.emit_op(199 /* OpBitwiseAnd */, {t_u32, in_vec, lane, spv.const_u32(l.lanes - 1)});
+        uint32_t dyn = in_vec;
+        if (l.dyn != 0) {
+            dyn = spv.alloc_id();
+            spv.emit_op(128 /* OpIAdd */, {t_u32, dyn, l.dyn, in_vec});
+        }
+        mod.values[inst.val_idx].spv_id = emit_root_load(l.elem_air_t, rt, l.root, l.off, dyn, true, 4);
+        mod.values[inst.val_idx].spv_type = rt;
+        return;
+    }
+    uint32_t vec = get_val(inst.args[0]);
     uint32_t res = spv.alloc_id();
     const auto& iv = mod.values[inst.args[1]];
     if (iv.kind == AirValue::Const) {

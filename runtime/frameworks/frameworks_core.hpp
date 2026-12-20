@@ -18,6 +18,13 @@ struct DisplayConfig {
 };
 
 void set_display_config(const DisplayConfig& cfg);
+// The size of the picture the game presents, whenever it changes (the present path tells it): whether the game follows
+// a screen that changed its size (request_display_resize).
+void note_picture_size(uint32_t width, uint32_t height);
+// Where that picture is on the surface, in parts of the surface: its left and top edge, its width and height. Bars make it
+// smaller than the surface, "full screen" with cut edges larger. The pointer's positions below are given in parts of the
+// surface too and are taken through this one.
+void note_picture_place(float x, float y, float w, float h);
 // The screen the game sees (NSScreen / NSWindow / CGDisplay); CAMetalLayer drawables default to this size.
 DisplayConfig get_display_config();
 // The refresh rate the game is told (NSScreen, CGDisplayMode, CVDisplayLink); 60 without a call. Before the game starts.
@@ -173,6 +180,7 @@ void hid_gamepad_feed(const VirtualGamepadState& st);
 // The player has a controller: a real one is connected, or the layout on the screen is a gamepad. Told by the Android
 // side, before the game starts and at every change. Any thread.
 void set_gamepad_present(bool present);
+bool gamepad_present();
 // What an engine module adds for the input library of its games; both may be nullptr. `pad_from_start(caller)`: the code
 // at `caller` opens a HID manager that looks for controllers; true = a controller that is present is shown at once, not
 // with the player's first press. `values_taken(cb)`: the game's queue callback `cb` has just run, on this thread.
@@ -180,6 +188,11 @@ void set_hid_game_hooks(bool (*pad_from_start)(const void* caller), void (*value
 // Whether the game has read the virtual controller through GameController (-extendedGamepad, -physicalInputProfile,
 // -capture): the HID pad is then not shown, or every press would reach the game twice.
 bool gc_gamepad_read_by_game();
+// The same by a way outside GameController (Steam Input, steam_input.cpp).
+void note_gamepad_read_by_game();
+// The virtual pad for a caller that asks for it when it likes (steam_input.cpp), short presses held as for the other two;
+// `used`: the player has touched it at least once since the start. Any thread.
+VirtualGamepadState polled_gamepad_state(int64_t now_ns, bool& used);
 // Whether a loaded image of the game (main executable, dylib, bundle) has `needle` in its path (darwin_compat_shims).
 bool guest_image_loaded(const char* needle);
 // The HID pad's io_service_t (IOHIDDeviceGetService): an IORegistry entry of the compat shims' registry, whose

@@ -550,7 +550,7 @@ void chain_to_previous(int sig, siginfo_t* info, void* uctx) {
 
 // The runtime's crash report for a fatal signal: the faulting thread, every general register, the guest call chain,
 // the memory at the registers, the game's file IO and the pipeline(s) in flight. Written for the runtime's own
-// handlers, and - with MACHLATOR_TRACE_SIGNALS=1 - for a fatal signal a guest handler takes
+// handlers, and for a bad memory access (every fatal signal with MACHLATOR_TRACE_SIGNALS=1) a guest handler takes
 // (runtime/darwin/darwin_signals.cpp): that handler gets no siginfo and more than one has hung instead of writing its
 // own dump (No Man's Sky 4.70 blocks in pthread_mutex_lock inside it), so this report is then all there is.
 // `follow_up`: the sentence the report ends with (caller-supplied; nullptr = the runtime's own handler).
@@ -1656,6 +1656,12 @@ GamePaths prepare_process(const RunnerConfig& cfg, GameProfile* profile) {
              cfg.height, cfg.alarm_seconds, cfg.run_loop_max_ms);
 
     setenv("HOME", home_dir.c_str(), 1);
+    // Every Mac home has these; programs write into them without making them (eON's registry, 0.5.9: no settings kept).
+    for (const char* dir : {"/Library/Preferences", "/Library/Application Support", "/Library/Caches", "/Documents"}) {
+        std::error_code ec;
+        std::filesystem::create_directories(home_dir + dir, ec);
+        if (ec) MLR_LOGW(kTag, "%s%s could not be made: %s", home_dir.c_str(), dir, ec.message().c_str());
+    }
     setenv("TMPDIR", tmp_dir.c_str(), 1);
     if (::chdir(cfg.game_root.c_str()) != 0) {
         MLR_LOGW(kTag, "chdir('%s') failed (errno=%d)", cfg.game_root.c_str(), errno);
@@ -1968,6 +1974,17 @@ gfx::vk::VkDriverConfig configure_driver(const RunnerConfig& cfg, const MarkerSe
             // Not one file: dropping its older half, when full, would hold up every lookup for as long as that takes.
             ::setenv("MESA_DISK_CACHE_DATABASE_NUM_PARTS", "4", 1);
         }
+    } else {
+        // An OpenGL game with the phone's own driver: Zink (Mesa too) keeps its compiled programs the same way, and off by
+        // default on Android as well, so every start compiled them all again. With Turnip both use the folder above.
+        const std::string dir = cfg.data_dir + "/shader_cache/zink_cache";
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        if (!ec) {
+            ::setenv("MESA_SHADER_CACHE_DISABLE", "false", 0);
+            ::setenv("MESA_SHADER_CACHE_DIR", dir.c_str(), 0);
+            ::setenv("MESA_SHADER_CACHE_MAX_SIZE", "256M", 0);
+        }
     }
     if (tu_perf) {
         ::setenv("MESA_GPU_TRACES", "print", 1);
@@ -2106,6 +2123,10 @@ bool init_vulkan(const RunnerConfig& cfg, const MarkerSettings& m, const gfx::vk
     // kExpParallelInline).
     vk_ctx.set_module_identifiers_requested(true);
     vk_ctx.set_robust_image_off(false);  // its Debug bit went in 0.3.75
+    // Which picture or freed memory a GPU fault hit. Breadcrumbs add barriers that can hide a fault; the variable turns on
+    // the report alone.
+    const char* addr_report = std::getenv("MACHLATOR_ADDRESS_REPORT");
+    vk_ctx.set_address_report_requested(cfg.gpu_breadcrumbs || (addr_report && std::strcmp(addr_report, "1") == 0));
     vk_ctx.set_robust_buffer_on((cfg.ab_flags & RunnerConfig::kExpRobustBuffer) != 0);
     vk_ctx.set_ubo_cbuffers_requested((cfg.ab_flags & RunnerConfig::kExpNoUboCbuffers) == 0);
     if ((cfg.ab_flags & RunnerConfig::kExpNoUboCbuffers) != 0) {
@@ -2235,6 +2256,17 @@ void log_unresolved_summary() {
     MLR_LOGI(kTag, "Unresolved imports so far: %u | %s", g_unres_total, s.c_str());
 }
 
+// Apple's name constants of notifications (NSString* / CFStringRef variables): the text is the symbol's own name. As nil it
+// asks the notification centre for EVERY notification, and the observer runs for things it was never meant for.
+bool is_notification_name(const std::string& sym) {
+    if (sym.size() < 16 || sym.compare(sym.size() - 12, 12, "Notification") != 0) return false;
+    for (const char* prefix : {"_NS", "_GC", "_AV", "_UI", "_MT", "_CA", "_CN", "_EK", "_MP", "_WK", "_k"}) {
+        const size_t n = std::strlen(prefix);
+        if (sym.compare(0, n, prefix) == 0 && std::isupper(static_cast<unsigned char>(sym[n]))) return true;
+    }
+    return false;
+}
+
 void log_unresolved_imports(loader::SymbolResolver& resolver, TrampolinePool& trampolines, bool placeholder_classes) {
     resolver.set_unresolved_handler([&trampolines, placeholder_classes](const std::string& lib, const std::string& sym,
                                                                         loader::ImportUse use) -> void* {
@@ -2264,6 +2296,19 @@ void log_unresolved_imports(loader::SymbolResolver& resolver, TrampolinePool& tr
             // UnityPlayer.dylib (0.1.80 log 224030) had AVCaptureSessionPreset*, AVAudioTimePitchAlgorithm*,
             // CGSizeZero, __dispatch_source_type_timer ... bound to stub addresses, and objc_retain of the first one
             // in a static initializer faulted.
+            if (use != loader::ImportUse::kCall && is_notification_name(sym)) {
+                static std::mutex s_names_mtx;
+                static std::unordered_map<std::string, void**> s_names;
+                std::lock_guard lock(s_names_mtx);
+                void**& slot = s_names[sym];
+                if (!slot) {
+                    slot = static_cast<void**>(std::calloc(1, 64));
+                    *slot = frameworks::framework_string_constant(strdup(sym.c_str() + 1));
+                    MLR_LOGW(kTag, "UNRESOLVED import (data) [%s] %s: reads as its own name", lib.c_str(), sym.c_str());
+                    count_unresolved(lib, true);
+                }
+                return slot;
+            }
             if (use == loader::ImportUse::kAddress) {
                 if (void* slot = trampolines.allocate_data_slot(lib, sym)) {
                     if (first) {
@@ -2537,7 +2582,7 @@ void enter_exec_program(const ExecRequest& request, const RunnerConfig& cfg, Gam
 }  // namespace
 
 // The crash report of the handlers above, for a fatal signal that a guest crash handler takes
-// (MACHLATOR_TRACE_SIGNALS=1, runtime/darwin/darwin_signals.cpp). Such a handler is installed with a plain
+// (trace_guest_fault, runtime/darwin/darwin_signals.cpp). Such a handler is installed with a plain
 // handler(int): it gets no siginfo, so it cannot say where the fault was, and more than one has hung instead of
 // writing its own dump (No Man's Sky 4.70 blocks in pthread_mutex_lock inside it). Written before that handler runs;
 // async-signal-safe, like the handlers themselves.

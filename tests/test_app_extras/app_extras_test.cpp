@@ -10,6 +10,8 @@
 
 #include <cerrno>
 #include <cstdarg>
+#include <chrono>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -529,7 +531,20 @@ static ObjcClass* game_class(const char* name, const char* super) {
     c->from_game = true;
     return c;
 }
+// The application class of the game's own, which Info.plist names (eON's takes the keyboard in -sendEvent:).
+static int g_app_made = 0, g_app_events = 0;
+static IMP g_plain_send_event = nullptr;
+static void* ns_app() { return *static_cast<void**>(g_resolver.resolve("AppKit", "_NSApp", true)); }
 static void make_game_classes() {
+    void* plain = ns_app();
+    CHECK(plain && std::string(objc::object_class(plain)->name) == "NSApplication");  // there before anybody asks
+    g_plain_send_event = mlr_objc_lookup_imp(plain, objc::register_selector("sendEvent:"));
+    ObjcClass* own = game_class("GameApplication", "NSApplication");
+    objc::register_method(own, "init", reinterpret_cast<IMP>(+[](void* self, SEL) -> void* { ++g_app_made; return self; }));
+    objc::register_method(own, "sendEvent:", reinterpret_cast<IMP>(+[](void* self, SEL s, void* e) {
+        ++g_app_events;
+        reinterpret_cast<void (*)(void*, SEL, void*)>(g_plain_send_event)(self, s, e);
+    }));
     ObjcClass* app = game_class("AppDelegate", "NSObject");
     objc::register_method(app, "applicationDidFinishLaunching:", reinterpret_cast<IMP>(+[](void*, SEL, void*) { ++g_launched; g_events += "launched "; }));
     game_class("GameWindow", "NSWindow");
@@ -575,7 +590,12 @@ static void test_storyboard() {
     g_log.clear();
     const auto app_main = sym<int (*)(int, const char**)>("AppKit", "_NSApplicationMain");
     const char* argv[] = {"game"};
+    fw::push_key(0, true);
+    fw::push_key(0, false);
     app_main(1, argv);
+    CHECK(std::string(objc::object_class(ns_app())->name) == "GameApplication" && g_app_made == 1);
+    CHECK(msg(cls("NSApplication"), "sharedApplication") == ns_app() && msg(cls("GameApplication"), "sharedApplication") == ns_app());
+    CHECK(g_app_events >= 2);  // -run sends them as messages
     CHECK(g_launched == 1 && g_loaded == 1 && g_appeared == 1);
     CHECK(g_events.rfind("loaded launched", 0) == 0 || g_events.rfind("loaded size launched", 0) == 0);
     void* window = msg(msg(cls("NSApplication"), "sharedApplication"), "keyWindow");
@@ -635,6 +655,49 @@ static void test_input_of_a_controller(void* window, void* vc) {
     fw::push_key(0, true);  // kVK_ANSI_A
     fw::push_key(0, false);
     CHECK_TEXT(pump(), "text=a ");
+}
+// An event loop of the program's own that rests until a date (eON's), and what becomes of those dates.
+static int g_dates_freed = 0;
+static void test_wait_for_events() {
+    void* app = msg(cls("NSApplication"), "sharedApplication");
+    const auto next = [&](void* until) {
+        return msg(app, "nextEventMatchingMask:untilDate:inMode:dequeue:", ~uint64_t{0}, until, static_cast<void*>(nullptr), true);
+    };
+    const auto ms_since = [](std::chrono::steady_clock::time_point t) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+    };
+    while (next(nullptr)) {}
+    next(msg(cls("NSDate"), "dateWithTimeIntervalSinceNow:", 0.001));  // takes the wake-up the events above left
+    auto t0 = std::chrono::steady_clock::now();
+    CHECK(next(nullptr) == nullptr && next(msg(cls("NSDate"), "distantPast")) == nullptr && ms_since(t0) < 20.0);
+    t0 = std::chrono::steady_clock::now();
+    CHECK(next(msg(cls("NSDate"), "dateWithTimeIntervalSinceNow:", 0.12)) == nullptr);  // longer than one turn of the loop
+    CHECK(ms_since(t0) >= 119.0);
+    t0 = std::chrono::steady_clock::now();
+    std::thread hand([] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        fw::push_mouse_button(fw::kMouseLeft, true);
+        fw::push_mouse_button(fw::kMouseLeft, false);
+    });
+    CHECK(next(msg(cls("NSDate"), "distantFuture")) != nullptr && ms_since(t0) >= 29.0 && ms_since(t0) < 2000.0);
+    hand.join();
+    while (next(nullptr)) {}
+    void* kept = nullptr;
+    {
+        objc::AutoreleasePoolScope pool;
+        const auto date = [] {
+            void* d = msg(cls("NSDate"), "dateWithTimeIntervalSinceNow:", 0.001);
+            objc::set_object_dtor(static_cast<ObjcObject*>(d), +[](ObjcObject*) { ++g_dates_freed; });
+            return d;
+        };
+        for (int i = 0; i < 10; ++i) next(date());
+        next(kept = msg(date(), "retain"));
+        date();  // never waited for: somebody may hold it by plain pointer
+        CHECK(g_dates_freed == 0);
+    }
+    CHECK(g_dates_freed == 10);
+    msg<void>(kept, "release");
+    CHECK(g_dates_freed == 11);
 }
 // Opened by the program, as Path of Exile does in -applicationDidFinishLaunching:.
 static void test_code_storyboard() {
@@ -842,6 +905,7 @@ int main(int argc, char** argv) {
     test_code_storyboard();
     test_view_frames();
     test_window_queries();
+    test_wait_for_events();
     g_log.clear();
     test_forms();
     std::printf("%d checks, %d failed\n", g_checks, g_failed);

@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <string>
 
+struct statvfs;
+
 namespace machlator::darwin {
 
 // Darwin errno values (<sys/errno.h>, ELAST = 106). 1..34 have the same numbers as Linux except 11:
@@ -274,6 +276,10 @@ bool guest_fd_check_replace(int to, const void* caller);
 // Path remapping (macOS bundle / sandbox paths -> Android game/save paths)
 void set_path_mappings(const std::string& app_bundle_dir, const std::string& user_data_dir);
 std::string remap_darwin_path(const char* path);
+// statvfs of a host path as a Mac answers it: a Mac has one volume, so the space of "/" is the space the game writes
+// to. Android's and some Linux hosts' "/" is a small read-only image with 0 bytes free; then the answer is the volume
+// of the user's folder. 0, or -1 with errno. Every free space question of a game goes through it.
+int host_volume_stat(const std::string& host_path, struct ::statvfs* out);
 // A shim is about to write or make this host path past the darwin_* file calls: the table of the game's folder
 // (darwin_errno_fs.cpp) must not answer for it from before.
 void note_host_path_changed(const std::string& host);

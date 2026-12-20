@@ -30,6 +30,7 @@
 #include "../../core/device_info.hpp"
 #include "../../core/logger.hpp"
 #include "../../core/thread_annotations.hpp"
+#include "gpu_addresses.hpp"
 #include "gpu_allocator.hpp"
 #include "gpu_turbo.hpp"
 #include "mali_counters.hpp"
@@ -1027,6 +1028,10 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         dev_exts.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
         has_device_fault_ = true;
     }
+    address_report_ = address_report_requested_ && has_bda_;
+    if (address_report_requested_) {
+        MLR_LOGW(kTag, "Addresses of images for a GPU fault report: %s", address_report_ ? "on" : "not available (no bufferDeviceAddress)");
+    }
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT en_eds3{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
     if (eds3_ext && eds3_feat.extendedDynamicState3DepthClampEnable && feat2.features.depthClamp) {
@@ -1811,7 +1816,37 @@ VKAPI_ATTR VkBool32 VKAPI_CALL validation_message(VkDebugUtilsMessageSeverityFla
     }
     return VK_FALSE;
 }
+
+// Address report: where memory and images lie. Never destroyed: the allocator's thread may still use it while the process ends.
+GpuAddresses& gpu_addresses() {
+    static auto* a = new GpuAddresses();
+    return *a;
+}
+int64_t address_now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 }  // namespace
+
+// Where `mem` begins for the GPU: a small buffer bound to its start says so, and goes again at once.
+void VkContext::note_memory(VkDeviceMemory mem, VkDeviceSize size, uint32_t mem_type) {
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = 256;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    VkBuffer b = VK_NULL_HANDLE;
+    if (vkCreateBuffer(device_, &bci, nullptr, &b) != VK_SUCCESS) return;
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(device_, b, &req);
+    if ((req.memoryTypeBits & (1u << mem_type)) != 0 && req.size <= size &&
+        vkBindBufferMemory(device_, b, mem, 0) == VK_SUCCESS) {
+        VkBufferDeviceAddressInfo info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+        info.buffer = b;
+        if (const uint64_t at = vkGetBufferDeviceAddress(device_, &info)) {
+            gpu_addresses().memory(reinterpret_cast<uint64_t>(mem), at, size, address_now_ms());
+        }
+    }
+    vkDestroyBuffer(device_, b, nullptr);
+}
 
 void VkContext::install_validation_messenger() {
     if (!validation_ || instance_ == VK_NULL_HANDLE) return;
@@ -2073,13 +2108,31 @@ VkContext::AllocWindow VkContext::take_alloc_window() {
 }
 
 VkResult VkContext::alloc_memory(const VkMemoryAllocateInfo& mai, VkDeviceMemory& out, AllocKind kind) {
+    VkMemoryAllocateInfo with = mai;
+    VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+    bool report = address_report_;
+    if (report) {
+        // An image's memory is not made for addresses; memory of one image alone (dedicated) takes no buffer at all.
+        bool has_flags = false;
+        for (auto* p = static_cast<const VkBaseInStructure*>(mai.pNext); p; p = p->pNext) {
+            has_flags = has_flags || p->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+            if (p->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO) report = false;
+        }
+        if (report && !has_flags) {
+            flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+            flags.pNext = mai.pNext;
+            with.pNext = &flags;
+        }
+    }
     const int64_t t0 = steady_ns();
-    const VkResult r = vkAllocateMemory(device_, &mai, nullptr, &out);
+    const VkResult r = vkAllocateMemory(device_, &with, nullptr, &out);
     note_alloc_call(kind, mai.allocationSize, mai.memoryTypeIndex, t0, steady_ns(), false);
+    if (report && r == VK_SUCCESS) note_memory(out, mai.allocationSize, mai.memoryTypeIndex);
     return r;
 }
 
 void VkContext::free_memory(VkDeviceMemory mem, VkDeviceSize bytes, AllocKind kind) {
+    if (address_report_) gpu_addresses().memory_gone(reinterpret_cast<uint64_t>(mem), address_now_ms());
     const int64_t t0 = steady_ns();
     vkFreeMemory(device_, mem, nullptr);
     note_alloc_call(kind, bytes, 255, t0, steady_ns(), true);
@@ -2925,7 +2978,14 @@ std::vector<uint64_t> VkContext::log_device_fault() {
     std::vector<uint64_t> out;
     if (!has_device_fault_ || device_ == VK_NULL_HANDLE) {
 #ifdef __ANDROID__
-        if (custom_driver_hal_loaded()) return log_kgsl_faults();  // Turnip: the kernel's own record
+        if (custom_driver_hal_loaded()) {  // Turnip: the kernel's own record
+            out = log_kgsl_faults();
+            for (size_t i = 0; address_report_ && i < out.size(); ++i) {
+                MLR_LOGE(kTag, "  addr 0x%llx: %s", static_cast<unsigned long long>(out[i]),
+                         gpu_addresses().describe(out[i], address_now_ms()).c_str());
+            }
+            return out;
+        }
 #endif
         MLR_LOGW(kTag, "Device fault report unavailable (VK_EXT_device_fault not enabled)");
         return out;
@@ -2936,6 +2996,15 @@ std::vector<uint64_t> VkContext::log_device_fault() {
     if (get_info(device_, &counts, nullptr) != VK_SUCCESS) {
         MLR_LOGW(kTag, "vkGetDeviceFaultInfoEXT(counts) failed");
         return out;
+    }
+    // The kernel's record may come a moment after the lost device.
+    for (int i = 0; i < 10 && counts.addressInfoCount == 0 && counts.vendorInfoCount == 0; ++i) {
+        usleep(20'000);
+        if (get_info(device_, &counts, nullptr) != VK_SUCCESS) break;
+    }
+    if (address_report_) {
+        MLR_LOGE(kTag, "Address ranges of memory and images noted so far: %llu",
+                 static_cast<unsigned long long>(gpu_addresses().binds()));
     }
     std::vector<VkDeviceFaultAddressInfoEXT> addrs(counts.addressInfoCount);
     std::vector<VkDeviceFaultVendorInfoEXT> vendors(counts.vendorInfoCount);
@@ -2957,6 +3026,9 @@ std::vector<uint64_t> VkContext::log_device_fault() {
                  static_cast<unsigned long long>(a.reportedAddress & mask),
                  static_cast<unsigned long long>((a.reportedAddress & mask) + (a.addressPrecision ? a.addressPrecision : 1) - 1));
         if (a.reportedAddress != 0) out.push_back(a.reportedAddress);
+        if (address_report_ && a.reportedAddress != 0) {
+            MLR_LOGE(kTag, "    %s", gpu_addresses().describe(a.reportedAddress, address_now_ms()).c_str());
+        }
     }
     for (uint32_t i = 0; i < counts.vendorInfoCount && i < vendors.size(); ++i) {
         MLR_LOGE(kTag, "  vendor[%u] \"%s\" code=0x%llx data=0x%llx", i, vendors[i].description,
@@ -3125,6 +3197,12 @@ bool VkContext::create_image(
     if (mem_type == UINT32_MAX) mem_type = find_memory_type(req.memoryTypeBits, 0);
 
     out_img.suballoc = 0;
+    const auto noted = [&](VkDeviceMemory mem, VkDeviceSize offset) {
+        if (!address_report_) return;
+        gpu_addresses().image_at(reinterpret_cast<uint64_t>(mem), offset, req.size, reinterpret_cast<uint64_t>(out_img.image),
+                                 {ici.extent.width, ici.extent.height, ici.extent.depth, ici.mipLevels, ici.arrayLayers,
+                                  static_cast<uint32_t>(ici.format), static_cast<uint32_t>(ici.usage)}, address_now_ms());
+    };
     bool placed = false;  // in the placer's memory (a MTLHeap's block)
     if (sparse) {
         MemoryPlaceRequest pr;
@@ -3174,6 +3252,7 @@ bool VkContext::create_image(
         if (placer->place(placer->ctx, pr, pl)) {
             if (vkBindImageMemory(device_, out_img.image, pl.memory, pl.offset) == VK_SUCCESS) {
                 placed = true;
+                noted(pl.memory, pl.offset);
                 out_img.memory = VK_NULL_HANDLE;  // the placer's
                 out_img.alloc_bytes = req.size;
             } else if (placer->cancel) {
@@ -3191,6 +3270,7 @@ bool VkContext::create_image(
             GpuAllocator::Allocation a;
             if (allocator_->allocate(GpuAllocator::kOptimal, mem_type, false, req, a)) {
                 if (vkBindImageMemory(device_, out_img.image, a.memory, a.offset) == VK_SUCCESS) {
+                    noted(a.memory, a.offset);
                     out_img.memory = VK_NULL_HANDLE;  // the allocator's block
                     out_img.suballoc = a.handle;
                     out_img.alloc_bytes = req.size;
@@ -3220,10 +3300,10 @@ bool VkContext::create_image(
             out_img.image = VK_NULL_HANDLE;
             return false;
         }
+        noted(out_img.memory, 0);
         out_img.alloc_bytes = req.size;
         mem_images_.fetch_add(req.size, std::memory_order_relaxed);
     }
-
     VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     ivci.image = out_img.image;
     ivci.viewType = is_3d ? VK_IMAGE_VIEW_TYPE_3D : ((array_layers > 1) ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D);
@@ -3584,6 +3664,7 @@ void VkContext::destroy_image(VkAllocatedImage& img) {
         img.view = VK_NULL_HANDLE;
     }
     if (img.image != VK_NULL_HANDLE) {
+        if (address_report_) gpu_addresses().image_gone(reinterpret_cast<uint64_t>(img.image), address_now_ms());
         vkDestroyImage(device_, img.image, nullptr);
         img.image = VK_NULL_HANDLE;
     }

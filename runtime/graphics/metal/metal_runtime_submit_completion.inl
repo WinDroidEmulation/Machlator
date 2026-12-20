@@ -417,6 +417,7 @@ struct PendingCompletion {
     MlrMTLCommandBuffer* cb = nullptr;  // retained until the handlers ran
     bool failed = false;                // never reached the GPU (no command buffer, vkQueueSubmit failed)
     CbSyncInfo sync;
+    uint64_t scheduled = 0;  // its scheduled handlers (scheduled_dispatch::wait_for)
 };
 std::mutex g_cq_mtx;
 std::condition_variable g_cq_cv;    // new work for the completion thread
@@ -797,6 +798,119 @@ void invoke_cb_handlers(std::vector<void*>& handlers, MlrMTLCommandBuffer* cb) {
     handlers.clear();
 }
 
+// Scheduled handlers (-[MTLCommandBuffer addScheduledHandler:]), PR #105.
+// Metal runs them once the command buffer is scheduled for the GPU (here: vkQueueSubmit returned), not after the GPU work
+// before it. Up to 0.5.16 they ran on mlr-mtl-done behind the fences of all earlier command buffers: a game that shows its
+// frame from one ([drawable present]; Unity's display link callback, Unreal) showed it up to a GPU frame late, held the
+// swapchain's images that much longer and lost frames it had rendered (Valheim at 120 Hz on Linux: 80 rendered, 50 shown;
+// now 81 and 77). They have a thread of their own, in submission order; the committing thread holds the submission locks.
+//
+// A buffer's completed handlers still come after its scheduled ones, as in Metal: the completion thread waits for them
+// (wait_for), unless a scheduled handler itself waits for the GPU (HandlerWaits), and never longer than kMaxWaitNs.
+namespace scheduled_dispatch {
+constexpr int64_t kMaxWaitNs = 100'000'000;
+struct Item {
+    MlrMTLCommandBuffer* cb = nullptr;  // retained
+    std::vector<void*> handlers;
+};
+std::mutex g_mtx;
+std::condition_variable g_cv;       // g_queue has work
+std::condition_variable g_ran_cv;   // g_ran or g_blocked changed
+std::deque<Item> g_queue;         // under g_mtx
+bool g_started MLR_GUARDED_BY(g_mtx) = false;
+uint64_t g_queued MLR_GUARDED_BY(g_mtx) = 0;
+uint64_t g_ran = 0;      // items whose handlers returned (under g_mtx)
+bool g_blocked = false;  // the handler running now waits for the GPU (under g_mtx)
+thread_local bool t_handler_thread = false;
+
+// MACHLATOR_SCHEDULED_LATE=1: as up to 0.5.16, on the completion thread (to compare).
+bool late() {
+    static const bool on = [] {
+        const char* v = std::getenv("MACHLATOR_SCHEDULED_LATE");
+        const bool l = v && *v && *v != '0';
+        MLR_LOGI(kTag, "Scheduled handlers: run %s", l ? "behind the earlier GPU work, as before (MACHLATOR_SCHEDULED_LATE=1)"
+                                                       : "right after the submit, on their own thread");
+        return l;
+    }();
+    return on;
+}
+
+// Around a wait for the GPU that a scheduled handler may make: the completion thread, which would end that wait, must not
+// wait for the handler meanwhile.
+struct HandlerWaits {
+    HandlerWaits() { set(true); }
+    ~HandlerWaits() { set(false); }
+    HandlerWaits(const HandlerWaits&) = delete;
+    HandlerWaits& operator=(const HandlerWaits&) = delete;
+
+private:
+    static void set(bool on) {
+        if (!t_handler_thread) return;
+        {
+            std::lock_guard lk(g_mtx);
+            g_blocked = on;
+        }
+        g_ran_cv.notify_all();
+    }
+};
+
+void thread_main() {
+    pthread_setname_np(pthread_self(), "mlr-mtl-sched");
+    t_handler_thread = true;
+    machlator::darwin::apply_runtime_thread_policy("present");  // docs/runtime-audit.md D4
+    for (;;) {
+        Item item;
+        {
+            std::unique_lock lk(g_mtx);
+            g_cv.wait(lk, [] { return !g_queue.empty(); });
+            item = std::move(g_queue.front());
+            g_queue.pop_front();
+        }
+        {
+            objc::AutoreleasePoolScope pool;
+            g_stat_sched_handlers.fetch_add(item.handlers.size(), std::memory_order_relaxed);
+            invoke_cb_handlers(item.handlers, item.cb);
+        }
+        {
+            std::lock_guard lk(g_mtx);
+            ++g_ran;
+        }
+        g_ran_cv.notify_all();
+        if (item.cb) objc::release_object(item.cb);
+    }
+}
+
+// Returns what wait_for takes; 0 = nothing to wait for.
+uint64_t enqueue(MlrMTLCommandBuffer* cb, std::vector<void*> handlers) {
+    if (handlers.empty()) return 0;
+    if (cb) objc::retain_object(cb);
+    uint64_t ticket = 0;
+    {
+        std::lock_guard lk(g_mtx);
+        if (!g_started) {
+            g_started = true;
+            std::thread(thread_main).detach();
+        }
+        g_queue.push_back({cb, std::move(handlers)});
+        ticket = ++g_queued;
+    }
+    g_cv.notify_one();
+    return ticket;
+}
+
+// Completion thread, before the completed handlers of the buffer whose scheduled ones have `ticket`.
+void wait_for(uint64_t ticket, uint64_t seq) {
+    if (ticket == 0) return;
+    std::unique_lock lk(g_mtx);
+    if (g_ran_cv.wait_for(lk, std::chrono::nanoseconds(kMaxWaitNs), [ticket] { return g_ran >= ticket || g_blocked; })) return;
+    static std::atomic<uint32_t> s_log{0};
+    if (s_log.fetch_add(1, std::memory_order_relaxed) < 5) {
+        MLR_LOGW(kTag, "The scheduled handlers of command buffer #%llu still run 100 ms after the GPU finished it: its completed "
+                 "handlers go first", static_cast<unsigned long long>(seq));
+    }
+}
+}  // namespace scheduled_dispatch
+
 void completion_thread_main() {
     // Its own name: it inherited its creator's (possibly "GameThread", which ADPF's scan counts as a game thread).
     pthread_setname_np(pthread_self(), "mlr-mtl-done");
@@ -811,11 +925,12 @@ void completion_thread_main() {
             g_cq.pop_front();
         }
         // Metal runs the handlers inside an autorelease pool of its own: what they autorelease dies with this
-        // iteration.
+        // iteration. Scheduled handlers are here only with MACHLATOR_SCHEDULED_LATE.
         objc::AutoreleasePoolScope handler_pool;
-        if (pc.cb) pc.cb->status.store(3, std::memory_order_release);  // MTLCommandBufferStatusScheduled
-        g_stat_sched_handlers.fetch_add(pc.sync.scheduled_handlers.size(), std::memory_order_relaxed);
-        invoke_cb_handlers(pc.sync.scheduled_handlers, pc.cb);
+        if (!pc.sync.scheduled_handlers.empty()) {
+            g_stat_sched_handlers.fetch_add(pc.sync.scheduled_handlers.size(), std::memory_order_relaxed);
+            invoke_cb_handlers(pc.sync.scheduled_handlers, pc.cb);
+        }
 
         uint32_t status = pc.failed ? 5 : 4;  // MTLCommandBufferStatusError / Completed
         if (pc.failed && g_stat_gpu_errors.fetch_add(1, std::memory_order_relaxed) < 10) {
@@ -907,6 +1022,7 @@ void completion_thread_main() {
         // Last: a game polling -status goes on to read what the signals and the query slots above hold (up to 0.3.7 it
         // was visible before them).
         if (pc.cb) pc.cb->status.store(status, std::memory_order_release);
+        scheduled_dispatch::wait_for(pc.scheduled, pc.seq);
         g_stat_handlers.fetch_add(pc.sync.completed_handlers.size(), std::memory_order_relaxed);
         invoke_cb_handlers(pc.sync.completed_handlers, pc.cb);
         if (pc.cb) {  // what was added after the commit (cb_add_completed_handler); from here on they run where added
@@ -979,6 +1095,12 @@ void enqueue_completion(MlrMTLCommandBuffer* cb, VkFence fence, bool failed) MLR
             g_cbsync.erase(it);
         }
         cb->sync_taken = true;  // later handlers have no entry to go into (cb_add_scheduled_handler)
+    }
+    // Submitted to Vulkan already (waitUntilScheduled also assumes this), so the buffer is Scheduled now; completion
+    // moves it to Completed / Error once the fence signals.
+    cb->status.store(3, std::memory_order_release);  // MTLCommandBufferStatusScheduled
+    if (!pc.sync.scheduled_handlers.empty() && !scheduled_dispatch::late()) {
+        pc.scheduled = scheduled_dispatch::enqueue(cb, std::exchange(pc.sync.scheduled_handlers, {}));
     }
     {
         std::lock_guard lock(g_cq_mtx);
@@ -1200,6 +1322,7 @@ bool host_read_wait_gpu(uint64_t seq, int64_t max_ns) {
     if (g_completed_seq.load(std::memory_order_acquire) >= seq) return true;
     // From a completion handler (this thread finishes the submissions): waiting would only run out the time.
     if (t_completion_thread) return false;
+    scheduled_dispatch::HandlerWaits waits;
     std::unique_lock lock(g_cq_mtx);
     return g_done_cv.wait_for(lock, std::chrono::nanoseconds(max_ns),
                               [seq] { return g_completed_seq.load(std::memory_order_acquire) >= seq; });
@@ -1213,11 +1336,12 @@ void cb_wait_completed(MlrMTLCommandBuffer* cb, objc::SEL) {
     if (g_handled_seq.load(std::memory_order_acquire) >= cb->submit_seq) return;
     const int64_t t0 = mono_now_ns();
     {
+        scheduled_dispatch::HandlerWaits waits;
         std::unique_lock lock(g_cq_mtx);
         g_done_cv.wait(lock, [cb] { return g_completed_seq.load(std::memory_order_acquire) >= cb->submit_seq; });
         // From inside a handler: the handlers cannot be waited for. Elsewhere at most two seconds, so a handler that
         // itself waits for this thread is a hitch and a log line, not a hang.
-        if (!t_completion_thread && !g_done_cv.wait_for(lock, std::chrono::seconds(2), [cb] {
+        if (!t_completion_thread && !scheduled_dispatch::t_handler_thread && !g_done_cv.wait_for(lock, std::chrono::seconds(2), [cb] {
                 return g_handled_seq.load(std::memory_order_acquire) >= cb->submit_seq;
             })) {
             static std::atomic<uint32_t> s_log{0};

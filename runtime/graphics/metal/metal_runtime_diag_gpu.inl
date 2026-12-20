@@ -76,6 +76,21 @@ void trace_cb(MlrMTLCommandBuffer* cb, std::string_view item) {
     trace_append(*cb->trace, item);
     cb->trace_busy.store(false, std::memory_order_release);
 }
+// Runs with the address report (GPU breadcrumbs or MACHLATOR_ADDRESS_REPORT=1): the copies of a command buffer join its trace, so that one without shaders does not
+// read as empty after a lost device. `to`: the size of the picture written, 0 for a buffer.
+void trace_copy(MlrMTLCommandBuffer* cb, const char* what, uint64_t w, uint64_t h, uint64_t to_w = 0, uint64_t to_h = 0,
+                int format = 0) {
+    if (!g_vk || !g_vk->address_report_requested()) return;
+    char b[128];
+    if (to_w) {
+        std::snprintf(b, sizeof(b), "%s:%llux%llu->%llux%llu/f%d", what, static_cast<unsigned long long>(w),
+                      static_cast<unsigned long long>(h), static_cast<unsigned long long>(to_w),
+                      static_cast<unsigned long long>(to_h), format);
+    } else {
+        std::snprintf(b, sizeof(b), "%s:%llu", what, static_cast<unsigned long long>(w * std::max<uint64_t>(h, 1)));
+    }
+    trace_cb(cb, b);
+}
 // The trace a command buffer built in itself (empty if none); the command buffer no longer has one afterwards.
 std::string take_cb_trace(MlrMTLCommandBuffer* cb) {
     std::string t;

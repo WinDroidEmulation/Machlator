@@ -461,6 +461,26 @@ object MachlatorJni {
     @JvmStatic
     external fun nativeSetDisplaySize(width: Int, height: Int)
 
+    // The screen recorder: every picture as it is shown (generated frames too) and the game's sound into the MP4 at [path].
+    // [shortSide]: rows of the video, 0 = as on the screen. False: one is under way, or the game has no GPU device yet.
+    @JvmStatic
+    external fun nativeStartRecording(path: String, shortSide: Int, quality: Int, hevc: Boolean, microphone: Boolean): Boolean
+
+    // Ends it; waits up to [waitMs] for the file to be complete.
+    @JvmStatic
+    external fun nativeStopRecording(waitMs: Int)
+
+    // out (10): phase (0 idle, 1 starting, 2 recording, 3 saving), seconds, pictures copied, pictures left out, bytes, width,
+    // height, microphone on, recordings ended so far, whether the last one left a file. Returns why the last one ended by
+    // itself ("" = it was stopped).
+    @JvmStatic
+    external fun nativeRecordingState(out: LongArray): String
+
+    // How the game's picture fills the surface when its shape is another one (a game that does not follow the screen's
+    // size): ScreenShape.FILL_*. May be called before the game starts.
+    @JvmStatic
+    external fun nativeSetScreenFill(fill: Int)
+
     // Frame rate limit of the game: 0 = off, otherwise frames per second (5..240). May be called before the game starts.
     @JvmStatic
     external fun nativeSetFpsLimit(fps: Int)

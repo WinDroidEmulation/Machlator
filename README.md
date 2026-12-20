@@ -47,11 +47,13 @@ and changes between versions.
 | Fallout: New Vegas (fan-made native Mac port) | Gamebryo | **Supported** |
 | Resident Evil Village | RE Engine | **Supported** |
 | Death Stranding Director's Cut (Mac App Store) | Decima | **Supported** |
+| No Man's Sky | Hello Games' own | **Supported** |
+| Valheim | Unity 6 | **Supported** |
+| RoboCop: Rogue City | Unreal Engine 5 | **Supported** |
 | Stray | Unreal Engine 4 | Experimental |
 | Palworld | Unreal Engine 5 | Experimental |
 | Frostpunk 2 | Unreal Engine 5 | Experimental |
 | Baldur's Gate 3 (Steam, Mac build 4.1.1) | Divinity Engine 4 | Experimental |
-| RoboCop: Rogue City | Unreal Engine 5 | Experimental |
 | Most other Unity games | Unity | Start without problems; performance not verified |
 
 "Supported" means the game is playable on the test phone; some features, such as online multiplayer, may not work.
@@ -105,7 +107,7 @@ Other arm64 Mac games may or may not start: there is no general compatibility ye
 - A Snapdragon SoC with an **Adreno 7xx or 8xx** GPU and Vulkan 1.3. Adreno 825 (Snapdragon 8s Gen 4) is the only
   tested GPU. Mali, Xclipse and PowerVR have not been tried and are not expected to work.
 - RAM: 12 GB is the only tested size. 8 GB phones may run lighter games; big games can be closed by the system for
-  lack of memory.
+  lack of memory. What to turn on for that: [Phones with 8 or 12 GB of RAM](#phones-with-8-or-12-gb-of-ram).
 - Free storage for the games, plus room for the shader cache (several GB for large games). The games can be on a USB
   drive or a memory card; the shader cache stays in the phone's own storage.
 
@@ -148,6 +150,28 @@ the real app of that name is on the phone.
 release, downloads the APK of the same package name, verifies it and hands it to Android to install. Or install the new APK over the old one by
 hand. Your games, saves and settings stay. Every release is signed with
 the same key; if Android refuses to update (a build from somewhere else), back up your saves before uninstalling.
+
+## Phones with 8 or 12 GB of RAM
+
+A game that closes by itself while it loads, or after a while, has usually run out of memory. Tap the game in the library;
+every setting below is on that game's screen and applies at its next start.
+
+| Setting | Where | 12 GB | 8 GB |
+|---|---|---|---|
+| Vulkan driver: Turnip (its memory allocator and the sparse memory below work only there) | Graphics → Vulkan driver | yes | yes |
+| Texture quality (the biggest saving) | Graphics → Game profile, or Game graphics | 512; Full in light games | 256 |
+| Memory only where it is used (games with a profile: RoboCop: Rogue City, Assassin's Creed Shadows) | Graphics → Game profile | on | on |
+| Memory for the game | System → Memory for the game | 8 GB if it still closes | 6 GB; 4 GB if it still closes |
+| Render resolution | Game → Picture | 720p | 720p or lower |
+| `MACHLATOR_SPARSE_HEAPS`: the game's memory heaps take only what is used. Experimental, Turnip only, for games without a profile that reserve far more than they fill (mostly Unreal Engine) | Debug → turn on Apply debug settings, then Logs and diagnostics → Runtime switches → Memory | if it still closes | on |
+
+No Man's Sky, RoboCop: Rogue City and Assassin's Creed Shadows have a memory profile: on a phone with 12 GB or less it is
+on by itself (textures of 512, 256 and 256). Set the textures and shadows in the game's own menu to low as well, and
+close other apps before the start. 8 GB has not been tested on a real phone: the big games may still be closed there.
+
+Of the runtime switches, tick only that one to save memory, and untick it if the picture has glitches or the game hangs.
+Leave `MACHLATOR_DRIVER_HEAP` ticked: it is our memory allocator for Turnip, on by default.
+`MACHLATOR_SPARSE_KEEP` and `MACHLATOR_HEAP_GUARD` take more memory.
 
 ## Logs and bug reports
 
@@ -237,8 +261,9 @@ as the workflow artifact `machlator-linux-arm64`. Before the build it runs `linu
 2. Run the workflow on that commit. It builds the three APKs of that version with `--keep-version`, signed with the key
    in the repository secret `MACHLATOR_KEYSTORE` (base64 of `work/debug.keystore`). It stops if that key is not the
    one of the latest release. It builds the Linux tool from the same commit.
-3. It makes release `v<version>` with all four files: a draft by default, to write the notes into and publish. With
-   "Publish at once", it publishes it with the standard notes.
+3. It makes release `v<version>` with all four files: a draft by default, or published with "Publish at once". Write what
+   is new into `release-notes/<version>.md` before: its first line (`# ...`) becomes the release's title, the rest goes
+   above the standard part about the three APKs, Linux and the licence. Without the file there is only the standard part.
 
 ## Credits
 

@@ -342,7 +342,9 @@ void draw_pass(VkCommandBuffer cmd, const PassObjs& po, VkFramebuffer fb, VkExte
     vkCmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
     const VkViewport vp{static_cast<float>(ox), static_cast<float>(oy), static_cast<float>(w), static_cast<float>(h),
                         0.0f, 1.0f};
-    const VkRect2D sc{{ox, oy}, {w, h}};
+    // A picture cut off at the edges is larger than the image: the scissor may not begin outside it.
+    const PartRect seen = cut_rect({ox, oy, w, h}, {0, 0, fb_ext.width, fb_ext.height});
+    const VkRect2D sc{{seen.x, seen.y}, {seen.w, seen.h}};
     vkCmdSetViewport(cmd, 0, 1, &vp);
     vkCmdSetScissor(cmd, 0, 1, &sc);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, po.pipe);
@@ -400,7 +402,7 @@ bool record(MlrMTLCommandBuffer* cb, MlrMTLTexture* src, VkImageView swap_view, 
     const bool dst_srgb = srgb_to_unorm(sc_fmt) != sc_fmt;
     const bool fsr = mode == 1;
     // Bars around the picture (aspect differs from the swapchain's) need the black clear; a full cover does not.
-    const bool covers = ox == 0 && oy == 0 && dw == ext.width && dh == ext.height;
+    const bool covers = ox <= 0 && oy <= 0 && dw >= ext.width && dh >= ext.height;
     const PassObjs* final_po = pass_objs(fsr ? kFsRcas : mode == 2 ? kFsSgsr : kFsCopy, sc_fmt, true, !covers);
     // Linear values (sRGB drawable) keep 16 bits in the intermediate; gamma-encoded ones fit 8.
     const VkFormat mid_fmt = src_srgb ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
@@ -550,27 +552,24 @@ void record_composite_into(MlrMTLCommandBuffer* cb, MlrMTLTexture* src, uint32_t
         }
     }
     const uint32_t sw = std::max(1u, src->vk_img.width), sh = std::max(1u, src->vk_img.height);
-    uint32_t dw = ext.width, dh = ext.height;
-    if (static_cast<uint64_t>(sw) * ext.height <= static_cast<uint64_t>(sh) * ext.width) {
-        dw = std::max(1u, static_cast<uint32_t>(static_cast<uint64_t>(sw) * ext.height / sh));
-    } else {
-        dh = std::max(1u, static_cast<uint32_t>(static_cast<uint64_t>(sh) * ext.width / sw));
-    }
-    // 854x480 is not exactly 16:9: the fit into 1920x1080 came out as 1920x1079 with a black row (log 204307). A
-    // difference of up to two pixels is rounding, not letterboxing: fill the target.
-    if (ext.width - dw <= 2) dw = ext.width;
-    if (ext.height - dh <= 2) dh = ext.height;
-    const int32_t ox = static_cast<int32_t>((ext.width - dw) / 2);
-    const int32_t oy = static_cast<int32_t>((ext.height - dh) / 2);
+    const ScreenFill fill = g_screen_fill.load(std::memory_order_relaxed);
+    const PicturePlace place = place_picture(sw, sh, ext.width, ext.height, fill);
+    const uint32_t dw = place.w, dh = place.h;
+    const int32_t ox = place.x, oy = place.y;
 
     {
         static uint64_t s_last = 0;
         const uint64_t key = (static_cast<uint64_t>(sw) << 48) ^ (static_cast<uint64_t>(sh) << 32) ^
-                             (static_cast<uint64_t>(ext.width) << 16) ^ ext.height;
+                             (static_cast<uint64_t>(ext.width) << 16) ^ ext.height ^ (static_cast<uint64_t>(fill) << 14);
         if (key != s_last) {
             s_last = key;
-            MLR_LOGI(kTag, "Present composite: drawable %ux%u -> %ux%u at (%d,%d) in swapchain %ux%u", sw, sh, dw, dh,
-                     ox, oy, ext.width, ext.height);
+            frameworks::note_picture_size(sw, sh);
+            frameworks::note_picture_place(static_cast<float>(ox) / static_cast<float>(ext.width),
+                                           static_cast<float>(oy) / static_cast<float>(ext.height),
+                                           static_cast<float>(dw) / static_cast<float>(ext.width),
+                                           static_cast<float>(dh) / static_cast<float>(ext.height));
+            MLR_LOGI(kTag, "Present composite: drawable %ux%u -> %ux%u at (%d,%d) in swapchain %ux%u: %s", sw, sh, dw, dh,
+                     ox, oy, ext.width, ext.height, screen_fill_name(fill));
         }
     }
     present_up::g_shown_frame.store(static_cast<uint64_t>(sw) << 32 | sh, std::memory_order_relaxed);
@@ -635,7 +634,7 @@ void record_composite_into(MlrMTLCommandBuffer* cb, MlrMTLTexture* src, uint32_t
     bar.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     vkCmdPipelineBarrier(cb->cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
                          0, nullptr, 0, nullptr, 1, &bar);
-    if (dw != ext.width || dh != ext.height) {
+    if (dw < ext.width || dh < ext.height) {
         const VkClearColorValue black{{0.0f, 0.0f, 0.0f, 1.0f}};
         vkCmdClearColorImage(cb->cmd, swap_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1,
                              &bar.subresourceRange);
@@ -646,21 +645,24 @@ void record_composite_into(MlrMTLCommandBuffer* cb, MlrMTLTexture* src, uint32_t
                              nullptr, 0, nullptr);
     }
     const VkFormat sc_fmt = g_vk->swapchain_format();
+    const PictureBlit at = picture_blit(place, sw, sh, ext.width, ext.height);
     if (src->vk_img.format == sc_fmt && dw == sw && dh == sh) {
         VkImageCopy ic{};
         ic.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         ic.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        ic.dstOffset = {ox, oy, 0};
-        ic.extent = {sw, sh, 1};
+        ic.srcOffset = {at.sx0, at.sy0, 0};
+        ic.dstOffset = {at.dx0, at.dy0, 0};
+        ic.extent = {static_cast<uint32_t>(at.dx1 - at.dx0), static_cast<uint32_t>(at.dy1 - at.dy0), 1};
         vkCmdCopyImage(cb->cmd, src->vk_img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, swap_image,
                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
     } else {
         VkImageBlit ib{};
         ib.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        ib.srcOffsets[1] = {static_cast<int32_t>(sw), static_cast<int32_t>(sh), 1};
+        ib.srcOffsets[0] = {at.sx0, at.sy0, 0};
+        ib.srcOffsets[1] = {at.sx1, at.sy1, 1};
         ib.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        ib.dstOffsets[0] = {ox, oy, 0};
-        ib.dstOffsets[1] = {ox + static_cast<int32_t>(dw), oy + static_cast<int32_t>(dh), 1};
+        ib.dstOffsets[0] = {at.dx0, at.dy0, 0};
+        ib.dstOffsets[1] = {at.dx1, at.dy1, 1};
         vkCmdBlitImage(cb->cmd, src->vk_img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, swap_image,
                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ib,
                        (dw == sw && dh == sh) ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);

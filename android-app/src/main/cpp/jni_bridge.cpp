@@ -1000,7 +1000,42 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetReportedMemoryMb(JNIEnv* /*env*/
     darwin_set_reported_memory(mb > 0 ? static_cast<uint64_t>(mb) << 20 : 0);
 }
 
-// The screen the game sees gets another size while it runs (in-game "widescreen" switch).
+// The screen recorder (gfx::metal::start_recording). short_side: rows of the video, 0 = as on the screen.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeStartRecording(JNIEnv* env, jclass /*clazz*/, jstring path, jint short_side,
+                                                            jint quality, jboolean hevc, jboolean microphone) {
+    machlator::gfx::metal::RecordOptions o;
+    o.path = jstring_to_std(env, path);
+    o.short_side = static_cast<uint32_t>(std::max<jint>(0, short_side));
+    o.quality = static_cast<uint32_t>(std::clamp<jint>(quality, 0, 2));
+    o.hevc = hevc == JNI_TRUE;
+    o.microphone = microphone == JNI_TRUE;
+    return machlator::gfx::metal::start_recording(o) ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeStopRecording(JNIEnv* /*env*/, jclass /*clazz*/, jint wait_ms) {
+    machlator::gfx::metal::stop_recording(wait_ms);
+}
+
+// Numbers into `out` (layout in MachlatorJni.nativeRecordingState); returns why the last recording ended by itself.
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeRecordingState(JNIEnv* env, jclass /*clazz*/, jlongArray out) {
+    const machlator::gfx::metal::RecordingState s = machlator::gfx::metal::recording_state();
+    const jlong v[10] = {s.phase, s.seconds, static_cast<jlong>(s.frames), static_cast<jlong>(s.missed),
+                         static_cast<jlong>(s.bytes), s.width, s.height, s.microphone ? 1 : 0, s.ended, s.saved ? 1 : 0};
+    if (out && env->GetArrayLength(out) >= 10) env->SetLongArrayRegion(out, 0, 10, v);
+    return env->NewStringUTF(s.error.c_str());
+}
+
+// How the game's picture fills a surface of another shape: 0 fitted with bars, 1 cut at the edges, 2 stretched (gfx::metal::
+// set_screen_fill); before or while the game runs.
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetScreenFill(JNIEnv* /*env*/, jclass /*clazz*/, jint fill) {
+    machlator::gfx::metal::set_screen_fill(fill);
+}
+
+// The screen the game sees gets another size while it runs (in-game "full screen" switch).
 extern "C" JNIEXPORT void JNICALL
 Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetDisplaySize(JNIEnv* /*env*/, jclass /*clazz*/, jint width,
                                                               jint height) {

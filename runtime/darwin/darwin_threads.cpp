@@ -119,20 +119,42 @@ pthread_mutex_t* ensure_mutex(DarwinPthreadMutex* m) {
     return reinterpret_cast<pthread_mutex_t*>(m->opaque);
 }
 
-pthread_cond_t* ensure_cond(DarwinPthreadCond* c) {
+// The host's object of a game's condition variable: a CondVar (darwin_sync.hpp), or bionic's own with the Runtime A/B
+// switch on (legacy_sync, set before the game's threads exist).
+void* make_cond() {
+    if (!legacy_sync()) return CondVar::take();
+    auto* c = new pthread_cond_t;
+    pthread_cond_init(c, nullptr);
+    return c;
+}
+
+void* ensure_cond(DarwinPthreadCond* c) {
     auto* sig_atomic = reinterpret_cast<std::atomic<int64_t>*>(&c->sig);
     if (sig_atomic->load(std::memory_order_acquire) != kReadySig) {
         std::lock_guard lock(g_lazy_init_mutex);
         if (c->sig != kReadySig) {
-            auto* heap_cond = new pthread_cond_t;
-            pthread_cond_init(heap_cond, nullptr);
-            std::memcpy(c->opaque, &heap_cond, sizeof(heap_cond));
+            void* const host = make_cond();
+            std::memcpy(c->opaque, &host, sizeof(host));
             sig_atomic->store(kReadySig, std::memory_order_release);
         }
     }
-    pthread_cond_t* heap_cond = nullptr;
-    std::memcpy(&heap_cond, c->opaque, sizeof(heap_cond));
-    return heap_cond;
+    void* host = nullptr;
+    std::memcpy(&host, c->opaque, sizeof(host));
+    return host;
+}
+
+int cond_wait_until(DarwinPthreadCond* c, DarwinPthreadMutex* m, clockid_t clock, const timespec* deadline) {
+    void* const host = ensure_cond(c);
+    pthread_mutex_t* const mutex = ensure_mutex(m);
+    if (!legacy_sync()) return static_cast<CondVar*>(host)->wait(mutex, clock, deadline);
+    auto* const native = static_cast<pthread_cond_t*>(host);
+    if (!deadline) return pthread_cond_wait(native, mutex);
+    if (clock == CLOCK_REALTIME) return pthread_cond_timedwait(native, mutex, deadline);
+#ifdef __ANDROID__
+    return pthread_cond_timedwait_monotonic_np(native, mutex, deadline);
+#else
+    return pthread_cond_clockwait(native, mutex, clock, deadline);
+#endif
 }
 
 pthread_rwlock_t* ensure_rwlock(DarwinPthreadRwlock* rw) {
@@ -269,39 +291,36 @@ extern "C" int darwin_pthread_condattr_destroy(DarwinPthreadCondAttr* /*attr*/) 
 
 extern "C" int darwin_pthread_cond_init(DarwinPthreadCond* c, const DarwinPthreadCondAttr* /*attr*/) {
     std::memset(c, 0, sizeof(*c));
-    auto* heap_cond = new pthread_cond_t;
-    int r = pthread_cond_init(heap_cond, nullptr);
-    if (r == 0) {
-        std::memcpy(c->opaque, &heap_cond, sizeof(heap_cond));
-        c->sig = kReadySig;
-    } else {
-        delete heap_cond;
-    }
-    return linux_errno_to_darwin(r);
+    void* const host = make_cond();
+    std::memcpy(c->opaque, &host, sizeof(host));
+    c->sig = kReadySig;
+    return 0;
 }
 
 extern "C" int darwin_pthread_cond_destroy(DarwinPthreadCond* c) {
     if (!c || c->sig != kReadySig) return 0;
-    pthread_cond_t* heap_cond = nullptr;
-    std::memcpy(&heap_cond, c->opaque, sizeof(heap_cond));
+    void* host = nullptr;
+    std::memcpy(&host, c->opaque, sizeof(host));
     int r = 0;
-    if (heap_cond) {
-        r = pthread_cond_destroy(heap_cond);
-        delete heap_cond;
+    if (!legacy_sync()) {
+        CondVar::give_back(static_cast<CondVar*>(host));
+    } else if (auto* native = static_cast<pthread_cond_t*>(host)) {
+        r = pthread_cond_destroy(native);
+        delete native;
     }
     std::memset(c, 0, sizeof(*c));
     return linux_errno_to_darwin(r);
 }
 
 extern "C" int darwin_pthread_cond_wait(DarwinPthreadCond* c, DarwinPthreadMutex* m) {
-    return linux_errno_to_darwin(pthread_cond_wait(ensure_cond(c), ensure_mutex(m)));
+    return linux_errno_to_darwin(cond_wait_until(c, m, CLOCK_MONOTONIC, nullptr));
 }
 
 // Darwin's _pthread_cond_wait() treats a NULL time as "no timeout", for the absolute and the relative variant alike.
 extern "C" int darwin_pthread_cond_timedwait(DarwinPthreadCond* c, DarwinPthreadMutex* m, const DarwinTimespec* abstime) {
     if (!abstime) return darwin_pthread_cond_wait(c, m);
     timespec ts{abstime->tv_sec, abstime->tv_nsec};
-    return linux_errno_to_darwin(pthread_cond_timedwait(ensure_cond(c), ensure_mutex(m), &ts));
+    return linux_errno_to_darwin(cond_wait_until(c, m, CLOCK_REALTIME, &ts));
 }
 
 extern "C" int darwin_pthread_cond_timedwait_relative_np(
@@ -318,19 +337,21 @@ extern "C" int darwin_pthread_cond_timedwait_relative_np(
         now.tv_sec += now.tv_nsec / 1000000000L;
         now.tv_nsec %= 1000000000L;
     }
-#ifdef __ANDROID__
-    return linux_errno_to_darwin(pthread_cond_timedwait_monotonic_np(ensure_cond(c), ensure_mutex(m), &now));
-#else
-    return linux_errno_to_darwin(pthread_cond_clockwait(ensure_cond(c), ensure_mutex(m), CLOCK_MONOTONIC, &now));
-#endif
+    return linux_errno_to_darwin(cond_wait_until(c, m, CLOCK_MONOTONIC, &now));
 }
 
 extern "C" int darwin_pthread_cond_signal(DarwinPthreadCond* c) {
-    return linux_errno_to_darwin(pthread_cond_signal(ensure_cond(c)));
+    void* const host = ensure_cond(c);
+    if (legacy_sync()) return linux_errno_to_darwin(pthread_cond_signal(static_cast<pthread_cond_t*>(host)));
+    static_cast<CondVar*>(host)->signal();
+    return 0;
 }
 
 extern "C" int darwin_pthread_cond_broadcast(DarwinPthreadCond* c) {
-    return linux_errno_to_darwin(pthread_cond_broadcast(ensure_cond(c)));
+    void* const host = ensure_cond(c);
+    if (legacy_sync()) return linux_errno_to_darwin(pthread_cond_broadcast(static_cast<pthread_cond_t*>(host)));
+    static_cast<CondVar*>(host)->broadcast();
+    return 0;
 }
 
 // --- pthread rwlock ---
@@ -517,13 +538,33 @@ extern "C" int darwin_pthread_attr_setscope(DarwinPthreadAttr* /*attr*/, int /*s
     return 0;
 }
 
-// Thread scheduling attributes are accepted and not applied (thread policy is a later stage); the first calls are
-// logged with the creating thread's name so the game's requests are known.
+// Thread scheduling attributes: kept beside the attribute object (like the QoS class below) and applied as a nice value by
+// the new thread itself (placement::sched_to_nice). Wwise asks for its sound threads at SCHED_FIFO 47 this way; at nice 0
+// they waited behind the game's workers and the sound broke up. The first calls are logged.
+namespace {
+struct AttrSched {
+    int policy = placement::kDarwinPolicyOther;
+    int priority = placement::kDarwinDefaultPriority;
+};
+std::mutex g_attr_sched_mtx;
+std::unordered_map<const void*, AttrSched> g_attr_sched;  // by the attribute's address, until pthread_attr_destroy
+AttrSched attr_sched(const void* attr) {
+    std::lock_guard lock(g_attr_sched_mtx);
+    const auto it = g_attr_sched.find(attr);
+    return it != g_attr_sched.end() ? it->second : AttrSched{};
+}
+}  // namespace
+
 extern "C" int darwin_pthread_attr_setschedpolicy(DarwinPthreadAttr* attr, int pol) {
+    if (!attr) return kDarwinEINVAL;
+    {
+        std::lock_guard lock(g_attr_sched_mtx);
+        g_attr_sched[attr].policy = pol;
+    }
     if (g_attr_policy_logs.fetch_add(1, std::memory_order_relaxed) < kSchedLogLimit) {
         char name[32];
         current_thread_name(name, sizeof(name));
-        MLR_LOGI("MLR_THR", "pthread_attr_setschedpolicy(%p, %d %s) on '%s' caller=%p: not applied (first %u logged)",
+        MLR_LOGI("MLR_THR", "pthread_attr_setschedpolicy(%p, %d %s) on '%s' caller=%p (first %u logged)",
                  static_cast<void*>(attr), pol, darwin_sched_policy_name(pol), name, __builtin_return_address(0),
                  kSchedLogLimit);
     }
@@ -531,11 +572,16 @@ extern "C" int darwin_pthread_attr_setschedpolicy(DarwinPthreadAttr* attr, int p
 }
 
 extern "C" int darwin_pthread_attr_setschedparam(DarwinPthreadAttr* attr, const sched_param* p) {
+    if (!attr || !p) return kDarwinEINVAL;
+    {
+        std::lock_guard lock(g_attr_sched_mtx);
+        g_attr_sched[attr].priority = p->sched_priority;
+    }
     if (g_attr_param_logs.fetch_add(1, std::memory_order_relaxed) < kSchedLogLimit) {
         char name[32];
         current_thread_name(name, sizeof(name));
-        MLR_LOGI("MLR_THR", "pthread_attr_setschedparam(%p, priority=%d) on '%s' caller=%p: not applied (first %u "
-                 "logged)", static_cast<void*>(attr), p ? p->sched_priority : -1, name, __builtin_return_address(0),
+        MLR_LOGI("MLR_THR", "pthread_attr_setschedparam(%p, priority=%d) on '%s' caller=%p (first %u logged)",
+                 static_cast<void*>(attr), p->sched_priority, name, __builtin_return_address(0),
                  kSchedLogLimit);
     }
     return 0;
@@ -543,12 +589,13 @@ extern "C" int darwin_pthread_attr_setschedparam(DarwinPthreadAttr* attr, const 
 
 // Darwin's default thread priority is 31 (the middle of sched_get_priority_min/max, 15..47).
 extern "C" int darwin_pthread_attr_getschedparam(const DarwinPthreadAttr* attr, sched_param* p) {
-    if (p) p->sched_priority = 31;
+    if (p) p->sched_priority = attr_sched(attr).priority;
     if (g_attr_getparam_logs.fetch_add(1, std::memory_order_relaxed) < kSchedLogLimit) {
         char name[32];
         current_thread_name(name, sizeof(name));
-        MLR_LOGI("MLR_THR", "pthread_attr_getschedparam(%p) on '%s' caller=%p -> priority 31 (first %u logged)",
-                 static_cast<const void*>(attr), name, __builtin_return_address(0), kSchedLogLimit);
+        MLR_LOGI("MLR_THR", "pthread_attr_getschedparam(%p) on '%s' caller=%p -> priority %d (first %u logged)",
+                 static_cast<const void*>(attr), name, __builtin_return_address(0), p ? p->sched_priority : 0,
+                 kSchedLogLimit);
     }
     return 0;
 }
@@ -899,12 +946,18 @@ struct QosStart {
     void* arg;
     int qos;
     int rel;
+    int nice = 0;  // without a class: what its policy and priority ask for
 };
 void* qos_start_trampoline(void* p) {
     QosStart s = *static_cast<QosStart*>(p);
     delete static_cast<QosStart*>(p);
-    if (s.qos == 0) {  // no class of its own, made by a thread with a lowered one
-        setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 0);
+    if (s.qos == 0) {  // no class of its own: made by a thread with a lowered one, or with a priority on its attributes
+        const int rc = setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), s.nice);
+        static std::atomic<uint32_t> s_logged{0};
+        if (s.nice != 0 && s_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+            MLR_LOGI("MLR_THR", "A game thread (tid %d) with a raised priority on its attributes runs at nice %d%s (first 16 "
+                     "logged)", static_cast<int>(gettid()), s.nice, rc == 0 ? "" : ": REFUSED");
+        }
         return s.fn(s.arg);
     }
     darwin_pthread_set_qos_class_self_np(s.qos, s.rel);
@@ -931,6 +984,10 @@ extern "C" int darwin_pthread_attr_get_qos_class_np(const DarwinPthreadAttr* att
 }
 
 extern "C" void darwin_qos_forget_attr(const DarwinPthreadAttr* attr) {
+    {
+        std::lock_guard lock(g_attr_sched_mtx);
+        g_attr_sched.erase(attr);
+    }
     std::lock_guard lock(g_qos_attr_mtx);
     g_qos_by_attr.erase(attr);
 }
@@ -1299,15 +1356,20 @@ int pthread_create_host(
     // start routine runs, as Darwin's libpthread does in _pthread_start.
     int attr_qos = 0, attr_rel = 0;
     const bool with_qos = attr && attr_qos_lookup(attr, &attr_qos, &attr_rel);
+    int nice = 0;
+    if (attr && !with_qos && g_qos_enabled.load(std::memory_order_relaxed)) {
+        const AttrSched want = attr_sched(attr);
+        nice = placement::sched_to_nice(want.policy, want.priority);
+    }
     int rc;
     if (with_qos) {
         auto* start = new QosStart{start_routine, arg, attr_qos, attr_rel};
         rc = pthread_create(thread, nattr, &qos_start_trampoline, start);
         if (rc != 0) delete start;
-    } else if (getpriority(PRIO_PROCESS, 0) > 0) {
+    } else if (nice != 0 || getpriority(PRIO_PROCESS, 0) > 0) {
         // Linux hands the creator's nice value down, Darwin does not: a thread started by a background-class one ran in
         // the background for good. A raised one (GameThread's) is still inherited: the game's frame threads gain from it.
-        auto* start = new QosStart{start_routine, arg, 0, 0};
+        auto* start = new QosStart{start_routine, arg, 0, 0, nice};
         rc = pthread_create(thread, nattr, &qos_start_trampoline, start);
         if (rc != 0) delete start;
     } else {
@@ -1869,6 +1931,14 @@ extern "C" uint64_t darwin_mach_absolute_time() {
 // that waits on them (clock_wait.hpp). The runtime's code calls the plain ones.
 extern "C" uint64_t darwin_game_mach_absolute_time() {
     return clock_read_by_game(monotonic_ns(), reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
+}
+
+// mach_wait_until(deadline): the deadline is in mach_absolute_time's unit, nanoseconds here.
+extern "C" int darwin_mach_wait_until(uint64_t deadline) {
+    timespec ts{static_cast<time_t>(deadline / 1000000000ULL), static_cast<long>(deadline % 1000000000ULL)};
+    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr) == EINTR) {
+    }
+    return 0;
 }
 
 extern "C" int darwin_mach_timebase_info(DarwinMachTimebaseInfo* info) {

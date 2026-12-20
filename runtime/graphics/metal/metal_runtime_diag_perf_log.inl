@@ -1237,9 +1237,15 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
     objc::log_object_stats(secs, df);
     {
         // What the GPU memory is made of (log_memory_census): once a minute (every 6th window), every window when the
-        // game's heaps are placed (the low-memory mode: a world load can end the run within a minute).
+        // game's heaps are placed (the low-memory mode: a world load can end the run within a minute) or its images have
+        // grown by half a GiB since the last one.
         static uint32_t s_census_tick = 0;
-        if (s_census_tick++ % 6 == 0 || heapmem::g_on.load(std::memory_order_relaxed)) log_memory_census();
+        static uint64_t s_census_bytes = 0;
+        const uint64_t images = g_img_bytes_by_kind[1].load(std::memory_order_relaxed) + g_img_bytes_by_kind[2].load(std::memory_order_relaxed);
+        if (s_census_tick++ % 6 == 0 || heapmem::g_on.load(std::memory_order_relaxed) || images > s_census_bytes + (512ULL << 20)) {
+            s_census_bytes = images;
+            log_memory_census();
+        }
     }
     {
         // Process memory from /proc/self/status (kB) next to what the runtime dropped or avoided: shader sources

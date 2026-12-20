@@ -22,6 +22,7 @@
 #include <unordered_map>
 
 #include "../core/logger.hpp"
+#include "../media/game_recorder.hpp"
 #include "../objc/objc_runtime.hpp"
 #include "frameworks_core.hpp"
 
@@ -1200,6 +1201,8 @@ void Playback::audio_thread() {
                     }
                     break;
                 }
+                media::recorder::tap_sound(this, pcm.data() + done * out_ch, static_cast<uint32_t>(w),
+                                           static_cast<uint32_t>(out_ch), static_cast<uint32_t>(rate));
                 done += static_cast<size_t>(w);
                 std::lock_guard<std::mutex> lk(mu_);
                 if (seek_gen_ != gen || !clock_running_) break;

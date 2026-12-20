@@ -16,6 +16,15 @@ object RuntimeVars {
         return lines.joinToString("\n")
     }
 
+    /**
+     * Whether a switch's box is ticked when its variable is [now] (null = not in the field). [value] is what the switch
+     * writes; for one that is on by itself that value turns it off, so it is ticked unless the field holds it.
+     */
+    fun ticked(now: String?, value: String, onByDefault: Boolean): Boolean = (now == value) != onByDefault
+
+    /** What the field gets for the switch when its box is [ticked] or not; null = no line. */
+    fun valueFor(ticked: Boolean, value: String, onByDefault: Boolean): String? = if (ticked != onByDefault) value else null
+
     /** What [moveOut] leaves in the field, and the texture limit it found there (0 = none). */
     class Moved(val text: String, val textureSide: Int)
 

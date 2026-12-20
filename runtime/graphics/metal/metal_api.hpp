@@ -95,6 +95,41 @@ bool present_unlocked_requested();  // the last set_present_unlocked value (the 
 // (the launcher gives the surface the screen's own size while one is chosen). `sharpness` 0..1. Any thread, any time;
 // read at every present.
 void set_present_upscaler(uint32_t mode, float sharpness);
+
+// How the game's picture fills the surface when it has another shape ("full screen" in the launcher and the in-game
+// panel): 0 = scaled to fit, centred, black at the sides; 1 = enlarged in its own proportions until it covers the surface,
+// the edges that stick out cut off; 2 = stretched over it (ScreenFill, present_fit.hpp). A game that takes the new screen
+// size draws in that shape, and all three are the same. Any thread, from the next frame on.
+void set_screen_fill(int fill);
+
+// The screen recorder (metal_runtime_recorder.inl): every picture as it is shown, frames of frame generation included, with
+// the moment it was shown, and the game's own sound, encoded by the phone into an MP4. What Android draws over the game is
+// not in it.
+struct RecordOptions {
+    std::string path;
+    uint32_t short_side = 0;  // the picture is made smaller to this many rows; 0 = as it is on the screen
+    uint32_t quality = 1;     // 0 small file, 1 good, 2 best
+    bool hevc = false;
+    bool microphone = false;  // the app holds RECORD_AUDIO
+};
+struct RecordingState {
+    enum Phase : int { kIdle = 0, kStarting = 1, kRecording = 2, kSaving = 3 };
+    int phase = kIdle;
+    uint32_t width = 0, height = 0;
+    int64_t seconds = 0;
+    uint64_t frames = 0, missed = 0;  // pictures in the file; left out because the encoder was not ready
+    uint64_t bytes = 0;
+    bool microphone = false;
+    // The last recording that ended: how many did so far, whether there is a file, why it ended by itself ("HDR": the
+    // output is HDR10, which is not recorded; "" = by stop_recording).
+    uint32_t ended = 0;
+    bool saved = false;
+    std::string error;
+    std::string path;
+};
+bool start_recording(const RecordOptions& options);  // false: one is under way, or there is no GPU device yet
+void stop_recording(int wait_ms);                    // waits up to wait_ms for the file to be complete
+RecordingState recording_state();
 // What the last present really did: the game's frame, the size it has on the screen and what enlarged it (0 bilinear or
 // nothing, 1 FSR 1, 2 SGSR 1). All 0 before the first one. `scene_*`: the size the game draws its 3D scene at, where that can
 // be told (a game that calls Vulkan itself), else 0.
@@ -398,6 +433,16 @@ void set_velocity_pass_capture(bool on);
 using GpuReadFn = bool (*)(uint64_t addr, uint64_t* out);
 using DispatchGuardFn = bool (*)(uint64_t args, GpuReadFn read);
 void set_dispatch_guard(const uint8_t hash[6], DispatchGuardFn fn);
+
+// For a game's profile, before the game runs: passes into a colour target of this size, format and mip count (mip 0, with
+// a depth buffer, both loaded) are drawn one half per frame (split_pass.hpp). MACHLATOR_SPLIT_PASS=0 turns it off.
+struct SplitPass {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint64_t color_format = 0;  // MTLPixelFormat
+    uint32_t mips = 0;
+};
+void set_split_pass(const SplitPass& pass);
 
 // Frame generation at present (for games without a frame generation of their own): which engine makes the frames
 // while framegen::set_live's multiplier is 2 or 3. Launcher / in-game panel, any thread, before or while the game runs.

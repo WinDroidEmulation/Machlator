@@ -11,6 +11,7 @@ Corpus sets (a set whose source is missing on this machine is skipped with a not
   cp_static    Cyberpunk 2077, staticshadermetal_final.cache (compute)
   lop_global   Lies of P, Global_SF_METAL_SM5.0.metallib (UE4 4.27 global shaders), read in place, never written
   lop_chunk1   Lies of P, LiesofP_Chunk1_SF_METAL_SM5.0.metallib (materials)
+  nms          No Man's Sky 7.15, the distinct metallibs of NMSARC.Shaders.pak one after the other (unpack_hgpak.py)
   stray        Stray, the AIR dump of the Stray port (D:/Ports/Stray/work/shader_dump_dev)
 Driver configurations (the translator emits different code for them):
   turnip       defaults (Mesa Turnip)
@@ -44,7 +45,9 @@ ROOT = corpus.ROOT
 REG = corpus.WORK / "regress"
 # The translated modules (4 GB for cp_main): MACHLATOR_REGRESS_SPV puts them on a faster disk.
 SPV = Path(os.environ.get("MACHLATOR_REGRESS_SPV") or REG / "spv")
-LOP = Path(r"D:\Ports\Lies of P\Lies of P\Lies Of P.app\Contents\UE4\LiesofP\Content")
+# Shader files copied from the games on a phone (game files: work/ is not in git).
+PHONE_SETS = ROOT / "work" / "shader_sets"
+LOP = PHONE_SETS / "liesofp" / "lib"
 # Cyberpunk's two shader caches are game files: they are read where they already lie and never copied into this
 # repository. MACHLATOR_CP_SHADERS names the folder; otherwise work/shaders here, then the CyPort checkout's.
 CP_SHADERS = next(
@@ -56,6 +59,7 @@ SETS = {
     "cp_static": CP_SHADERS / "staticshadermetal_final.cache",
     "lop_global": LOP / "Global_SF_METAL_SM5.0.metallib",
     "lop_chunk1": LOP / "LiesofP_Chunk1_SF_METAL_SM5.0.metallib",
+    "nms": PHONE_SETS / "nms" / "nms_shaders.bin",
     "stray": Path(r"D:\Ports\Stray\work\shader_dump_dev"),
 }
 CONFIGS = {

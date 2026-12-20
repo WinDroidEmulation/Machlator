@@ -73,6 +73,17 @@ inline bool import_memory_fd(const Egl* e, const LinearImage& image, uint32_t w,
     return ok;
 }
 
+// Zink's glFinish now and then returns about half a millisecond before the GPU is done (1 frame in 100 on a PC, Mesa
+// 26.0.8 with its driver thread): what is looked for in the mapped memory may still be on its way.
+template <typename Arrived>
+bool arrives_soon(Arrived&& arrived) {
+    for (int i = 0; i < 200; ++i) {
+        if (arrived()) return true;
+        ::usleep(100);
+    }
+    return arrived();
+}
+
 // Whether what GL writes into the image arrives at the rows and columns Vulkan sees. The framebuffer over the texture is
 // bound to GL_DRAW_FRAMEBUFFER; the game's state that a clear obeys is put back.
 inline bool layout_matches(const Egl* e, const LinearImage& image, uint32_t w, uint32_t h) {
@@ -113,10 +124,12 @@ inline bool layout_matches(const Egl* e, const LinearImage& image, uint32_t w, u
         }
         return true;
     };
-    return is(0, 0, kGround) && is(w - 1, 0, kGround) && is(0, h - 1, kGround) && is(w - 1, h - 1, kCorner) &&
-           is(w - bw, h - bh, kCorner) && is(w - bw - 1, h - 1, kGround) && is(w - 1, h - bh - 1, kGround) &&
-           is(mx, my, kMiddle) && is(mx + bw - 1, my + bh - 1, kMiddle) && is(mx - 1, my, kGround) &&
-           is(mx + bw, my + bh - 1, kGround) && is(mx, my - 1, kGround);
+    return arrives_soon([&] {
+        return is(0, 0, kGround) && is(w - 1, 0, kGround) && is(0, h - 1, kGround) && is(w - 1, h - 1, kCorner) &&
+               is(w - bw, h - bh, kCorner) && is(w - bw - 1, h - 1, kGround) && is(w - 1, h - bh - 1, kGround) &&
+               is(mx, my, kMiddle) && is(mx + bw - 1, my + bh - 1, kMiddle) && is(mx - 1, my, kGround) &&
+               is(mx + bw, my + bh - 1, kGround) && is(mx, my - 1, kGround);
+    });
 }
 
 // The back buffer of framebuffer 0 into the mapped image, its top row first. The game's pixel store state is put back; its
@@ -140,6 +153,28 @@ inline void read_back_frame(const Egl* e, const LinearImage& image, uint32_t w, 
         if (s.old != s.value) e->PixelStorei(s.name, s.old);
     }
     if (buffer) e->BindBuffer(GL_PIXEL_PACK_BUFFER, static_cast<GLuint>(buffer));
+}
+
+// What a frame shows, for the log.
+struct FrameLook {
+    uint32_t lit = 0;    // pixels that are not black, in 1/1000 of the frame
+    uint32_t mean[4] = {};
+};
+inline FrameLook look_at(const uint8_t* pixels, uint64_t pitch, uint32_t w, uint32_t h) {
+    FrameLook out;
+    uint64_t lit = 0, sum[4] = {}, count = 0;
+    for (uint32_t y = 0; y < h; y += 2) {
+        const uint8_t* p = pixels + uint64_t{y} * pitch;
+        for (uint32_t x = 0; x < w; x += 2, p += 8) {
+            lit += p[0] > 4 || p[1] > 4 || p[2] > 4;
+            for (int i = 0; i < 4; ++i) sum[i] += p[i];
+            ++count;
+        }
+    }
+    if (count == 0) return out;
+    out.lit = static_cast<uint32_t>(lit * 1000 / count);
+    for (int i = 0; i < 4; ++i) out.mean[i] = static_cast<uint32_t>(sum[i] / count);
+    return out;
 }
 
 }  // namespace machlator::gfx::gl

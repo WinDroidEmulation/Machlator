@@ -656,6 +656,27 @@ void* ui_window_of(const void* v) {
     return nullptr;
 }
 
+// The innermost view at (x, y) below `v`, whose own area is `w` by `h` with the point counted from its lower left corner, and
+// the way there. Of two views over one another the one added last is in front. A view without a frame of its own covers
+// the one it lies in, as its -frame answers. Controls are the launcher's (the form), hidden views take nothing. g_ui_mtx held.
+void ui_find_at_locked(void* v, double x, double y, double w, double h, const std::vector<void*>& passed, int depth,
+                       std::vector<void*>& way) {
+    way.push_back(v);
+    const auto it = g_ui.find(v);
+    if (it == g_ui.end() || depth > 32) return;
+    const auto& list = it->second.children;
+    for (auto c = list.rbegin(); c != list.rend(); ++c) {
+        const auto ci = g_ui.find(*c);
+        if (ci == g_ui.end() || ci->second.control || ci->second.hidden) continue;
+        if (std::find(passed.begin(), passed.end(), *c) != passed.end()) continue;
+        if (!ci->second.own_frame || !ci->second.has_frame) return ui_find_at_locked(*c, x, y, w, h, passed, depth + 1, way);
+        const NSRect& f = ci->second.frame;
+        const double bottom = it->second.flipped ? h - f.y - f.h : f.y;
+        if (x < f.x || x >= f.x + f.w || y < bottom || y >= bottom + f.h) continue;
+        return ui_find_at_locked(*c, x - f.x, y - bottom, f.w, f.h, passed, depth + 1, way);
+    }
+}
+
 void ui_window_shown(const void* w) {
     if (!w) return;
     ui_watch(w);
@@ -1777,6 +1798,36 @@ bool ui_window_asked_size(const void* w, double* width, double* height) {
     *width = it->second.content_rect.w;
     *height = it->second.content_rect.h;
     return true;
+}
+
+std::vector<void*> ui_views_at(void* view, double x, double y) {
+    std::vector<void*> way, passed;
+    if (!view) return way;
+    const double w = view_w(), h = view_h();
+    for (int round = 0; round < 8; ++round) {
+        way.clear();
+        {
+            std::lock_guard lock(g_ui_mtx);
+            void* root = view;
+            for (int depth = 0; depth < 64; ++depth) {
+                const auto it = g_ui.find(root);
+                if (it == g_ui.end() || !it->second.parent) break;
+                root = it->second.parent;
+            }
+            ui_find_at_locked(root, x, y, w, h, passed, 0, way);
+        }
+        // A view of the game's that answers nil to -hitTest: lets the mouse through to what lies under it.
+        void* through = nullptr;
+        for (size_t i = 1; i < way.size() && !through; ++i) {
+            NSRect own;
+            if (way[i] == view || ui_own_frame(way[i], &own) || !overrides(way[i], g_cls_nsview, "hitTest:")) continue;
+            if (!fw_msg<void*>(way[i], "hitTest:", NSPoint{x, y})) through = way[i];
+        }
+        if (!through) break;
+        passed.push_back(through);
+    }
+    std::reverse(way.begin(), way.end());
+    return way;
 }
 
 std::vector<void*> ui_take_shown_resizes() {

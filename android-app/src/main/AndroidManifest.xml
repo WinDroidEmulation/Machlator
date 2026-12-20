@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.K1rAQu.Machlator"
-    android:versionCode="375"
-    android:versionName="0.4.74">
+    android:versionCode="421"
+    android:versionName="0.5.20">
 
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
@@ -22,6 +22,9 @@
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- Controller rumble of the game (CoreHaptics) on the controller's motors or the phone's vibrator. -->
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- The video recorder's microphone switch (off by default; asked for when it is switched on). -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
 
     <uses-feature android:name="android.hardware.vulkan.level" android:version="1" android:required="false" />
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x401000" android:required="false" />

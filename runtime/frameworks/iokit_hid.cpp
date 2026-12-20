@@ -1313,6 +1313,7 @@ const void* set_get_value(const void* s, const void* v) { return set_contains(s,
 }  // namespace
 
 void set_gamepad_present(bool present) { g_pad_present.store(present, std::memory_order_release); }
+bool gamepad_present() { return g_pad_present.load(std::memory_order_acquire); }
 void set_hid_game_hooks(bool (*pad_from_start)(const void*), void (*values_taken)(const void*)) {
     g_pad_from_start.store(pad_from_start, std::memory_order_release);
     g_values_taken.store(values_taken, std::memory_order_release);

@@ -237,6 +237,12 @@ int32_t AAudioStream_getFramesPerDataCallback(AAudioStream* s) {
     return s->cfg.frames_per_callback > 0 ? s->cfg.frames_per_callback : AAUDIO_UNSPECIFIED;
 }
 
+// The host's sound server keeps its own buffer: nothing to count or to set here.
+int32_t AAudioStream_getXRunCount(AAudioStream*) { return 0; }
+int32_t AAudioStream_getBufferSizeInFrames(AAudioStream* s) { return s->burst * 2; }
+int32_t AAudioStream_getBufferCapacityInFrames(AAudioStream* s) { return s->burst * 2; }
+aaudio_result_t AAudioStream_setBufferSizeInFrames(AAudioStream* s, int32_t) { return s->burst * 2; }
+
 const char* AAudio_convertResultToText(aaudio_result_t r) {
     switch (r) {
         case AAUDIO_OK: return "AAUDIO_OK";

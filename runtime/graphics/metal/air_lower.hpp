@@ -781,6 +781,16 @@ private:
     // psb_ptr_of: {pointer type, address} -> pointer, for the block being written (spv.blocks_begun()).
     std::unordered_map<uint64_t, uint32_t> block_ptrs{};
     uint32_t block_ptrs_of = ~0u;
+    // Vector loads of constant memory whose lanes are only taken by a run-time index (lane_load_wanted): the load is not
+    // emitted, each lower_extractelement reads its one word. load value -> where its word 0 is.
+    struct LaneLoad {
+        uint32_t elem_air_t = 0, root = 0, off = 0, dyn = 0, lanes = 0;
+        uint64_t align = 4;
+    };
+    std::unordered_map<uint32_t, LaneLoad> lane_loads{};
+    std::vector<uint8_t> lane_load_val{};  // lane_load_wanted, built on first use
+    bool lane_load_wanted(uint32_t vid);
+    bool try_lane_load(const AirInst& inst, uint64_t align);
 
     // --- State set up by local_pointer_lowering() (or used from there on).
     uint32_t cur_bb{};

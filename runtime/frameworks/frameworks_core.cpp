@@ -75,6 +75,8 @@ namespace machlator::frameworks {
 void note_shown_resize();
 std::vector<void*> ui_take_shown_resizes();
 bool ui_window_asked_size(const void* w, double* width, double* height);
+// The view under a point of the window `view` is in and the views it lies in, the innermost first (frameworks_controls.inl).
+std::vector<void*> ui_views_at(void* view, double x, double y);
 namespace {
 
 constexpr const char* kTag = "MLR_FW";
@@ -217,6 +219,40 @@ std::vector<NSTimerObj*> g_timers;
 std::mutex g_notif_mtx;
 std::vector<NotifEntry> g_notif_entries;
 
+// Input devices the game was told about once ("GC...DidConnectNotification"), and observers that came after that. On a Mac
+// the system finds a pad some time after the program's start, so a program that begins to observe while its input system
+// comes up still hears of it; here the pad is there from the first touch, about a second before No Man's Sky's input library
+// observed. Such an observer is told once, on a later turn of the run loop, unless the game has asked for the list of devices
+// itself (+controllers, +mice, +coalescedKeyboard): it knows the device then.
+struct ConnectedDevice {
+    const char* note;  // the notification's name
+    void* device = nullptr;
+    bool listed = false;  // the game asked for it
+};
+ConnectedDevice g_connected[3] = {{"GCControllerDidConnectNotification"}, {"GCMouseDidConnectNotification"},
+                                  {"GCKeyboardDidConnectNotification"}};  // g_notif_mtx
+std::vector<NotifEntry> g_late_connects;                                     // g_notif_mtx
+constexpr int kPadDevice = 0, kMouseDevice = 1, kKeyboardDevice = 2;
+void note_connected(int which, void* device) {
+    std::lock_guard lock(g_notif_mtx);
+    g_connected[which].device = device;
+}
+void note_device_listed(int which) {
+    std::lock_guard lock(g_notif_mtx);
+    g_connected[which].listed = true;
+}
+// g_notif_mtx held.
+void note_observer_locked(const NotifEntry& e) {
+    if (e.name.rfind("GC", 0) != 0) return;
+    for (const ConnectedDevice& d : g_connected) {
+        if (d.device && e.name == d.note && (!e.object || e.object == d.device) && g_late_connects.size() < 16) {
+            g_late_connects.push_back(e);
+        }
+    }
+}
+bool pad_has_handlers();
+void deliver_late_connects();
+
 int64_t now_steady_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
@@ -290,6 +326,7 @@ void tick_run_loop_timers() {
     pump_virtual_gamepad();
     pump_virtual_mouse();
     pump_virtual_keyboard();
+    deliver_late_connects();
     deliver_pending_window_events();
     // The run loop holds each scheduled timer (the +1 of nstimer_scheduled) and the timer its target and userInfo, as
     // Foundation's do; an invalidated or fired one-shot timer leaves g_timers here and those references go. Until
@@ -358,9 +395,8 @@ void wake_main_run_loop() {
 std::atomic<int64_t> g_gp_due_ns{0};
 std::atomic<int64_t> g_hid_due_ns{0};
 
-// Waits at most cap_ms, less if an NSTimer comes due sooner; returns at once if a wake-up came since the last wait.
-void wait_main_run_loop(int64_t cap_ms) {
-    int64_t wait_ns = cap_ms * 1'000'000;
+// Waits at most wait_ns, less if an NSTimer comes due sooner; returns at once if a wake-up came since the last wait.
+void wait_main_run_loop_ns(int64_t wait_ns) {
     for (const std::atomic<int64_t>* d : {&g_gp_due_ns, &g_hid_due_ns}) {
         if (const int64_t due = d->load(std::memory_order_acquire); due != 0) {
             wait_ns = std::min(wait_ns, std::max<int64_t>(due - now_steady_ns(), 1'000'000));
@@ -382,6 +418,7 @@ void wait_main_run_loop(int64_t cap_ms) {
     }
     g_wake_flag = false;
 }
+void wait_main_run_loop(int64_t cap_ms) { wait_main_run_loop_ns(cap_ms * 1'000'000); }
 
 // CFConstantString layout emitted by Apple Clang
 struct AppleCFConstantString {
@@ -519,6 +556,24 @@ std::atomic<uint64_t> g_input_pushed{0}, g_input_delivered{0}, g_input_dropped{0
 
 double view_w() { return static_cast<double>(g_display.width); }
 double view_h() { return static_cast<double>(g_display.height); }
+// note_picture_place, one axis each: the two floats {start, size} in one word, so a reader never sees half of a change.
+std::atomic<uint64_t> g_place_x{0}, g_place_y{0};
+struct PlaceAxis {
+    float start = 0.0f, size = 1.0f;
+};
+PlaceAxis place_axis(const std::atomic<uint64_t>& a) {
+    const uint64_t v = a.load(std::memory_order_acquire);
+    return v == 0 ? PlaceAxis{} : std::bit_cast<PlaceAxis>(v);
+}
+// A position on the surface (0..1) as one on the picture, and back.
+double on_picture(const std::atomic<uint64_t>& axis, float n) {
+    const PlaceAxis a = place_axis(axis);
+    return (static_cast<double>(n) - a.start) / a.size;
+}
+double on_surface(const std::atomic<uint64_t>& axis, double n) {
+    const PlaceAxis a = place_axis(axis);
+    return n * a.size + a.start;
+}
 // Where the pointer can be on a display: x from 0 to just below the width, y (counted from the bottom) from just above 0
 // to the height. macOS keeps the pointer in steps of 1/256 point, so the last place on the right is width - 1/256. At
 // x = width a game took the pointer for one outside its window, and a strategy game did not scroll its map at that edge;
@@ -966,9 +1021,20 @@ void* responder_for(void* r, const char* sel) {
     return responder::find(r, ResponderLinks{}, [sel](void* o) { return object_responds(o, sel); });
 }
 
-// -[NSApplication sendEvent:]: what AppKit's window would do with it. Mouse events go to the content view (the
-// GameView fills the window), key events and flagsChanged: to the first responder; each then along the responder
-// chain to the first object that implements the event's method.
+// Who gets a mouse event: the view under the pointer, then the views it lies in. A game's input library may put a clear
+// view of its own over the picture and take the mouse there (No Man's Sky: GainputMacInputView in its ForgeMTLView).
+// `sel` has to be a method of one of them; null when none has it (the content view's responder chain is next).
+void* view_for_mouse(void* content, const char* sel, double x, double y) {
+    for (void* v : ui_views_at(content, x, y)) {
+        if (object_responds(v, sel)) return v;
+        if (v == content) break;  // its chain is looked at by the caller, the window's delegate and all
+    }
+    return nullptr;
+}
+
+// -[NSApplication sendEvent:]: what AppKit's window would do with it. Mouse events go to the view under the pointer (as a
+// rule the content view, which fills the window), key events and flagsChanged: to the first responder; each then along the
+// responder chain to the first object that implements the event's method.
 void nsapp_sendEvent(objc::ObjcObject*, objc::SEL, void* ev) {
     if (!ev || !g_cls_nsevent || static_cast<objc::ObjcObject*>(ev)->isa != g_cls_nsevent) return;
     auto* e = static_cast<NSEventObj*>(ev);
@@ -992,7 +1058,10 @@ void nsapp_sendEvent(objc::ObjcObject*, objc::SEL, void* ev) {
     const bool key = e->type == kEvKeyDown || e->type == kEvKeyUp || e->type == kEvFlagsChanged;
     void* target = nullptr;
     if (key && sel) target = responder_for(g_first_responder.load(std::memory_order_acquire), sel);
+    if (!key && sel) target = view_for_mouse(g_event_view.load(std::memory_order_acquire), sel, e->x, e->y);
     if (!target && sel) target = responder_for(g_event_view.load(std::memory_order_acquire), sel);
+    // -[NSWindow acceptsMouseMovedEvents]: AppKit sends the movements to the first responder as well.
+    if (!target && sel && !key) target = responder_for(g_first_responder.load(std::memory_order_acquire), sel);
     if (!target) target = g_event_view.load(std::memory_order_acquire);  // for the log below
     if (!sel || !target || !object_responds(target, sel)) {
         static std::atomic<uint32_t> s_logs{0};
@@ -1060,6 +1129,45 @@ size_t post_new_notification(NSNotificationObj* n) {
     const size_t c = post_notification(n);
     if (n) objc::release_object(n);
     return c;
+}
+
+// Outside every lock: the observers' code runs here.
+void deliver_late_connects() {
+    std::vector<NotifEntry> todo;
+    std::vector<void*> devices;
+    {
+        std::lock_guard lock(g_notif_mtx);
+        if (g_late_connects.empty()) return;
+        for (const NotifEntry& e : g_late_connects) {
+            for (int i = 0; i < 3; ++i) {
+                const ConnectedDevice& d = g_connected[i];
+                if (e.name != d.note || d.listed) continue;
+                if (i == kPadDevice && pad_has_handlers()) continue;
+                const bool still = std::any_of(g_notif_entries.begin(), g_notif_entries.end(), [&](const NotifEntry& n) {
+                    return n.observer == e.observer && n.sel == e.sel && n.block == e.block && n.token == e.token && n.name == e.name;
+                });
+                if (!still) continue;
+                if (e.block) darwin_Block_copy(e.block);
+                todo.push_back(e);
+                devices.push_back(d.device);
+            }
+        }
+        g_late_connects.clear();
+    }
+    for (size_t i = 0; i < todo.size(); ++i) {
+        const NotifEntry& e = todo[i];
+        MLR_LOGI(kTag, "GameController: an observer of %s that came after it is told now (%p %s)", e.name.c_str(),
+                 e.observer ? e.observer : e.token, e.sel ? e.sel : "block");
+        NSNotificationObj* n = make_notification(framework_string_constant(e.name.c_str()), devices[i], nullptr);
+        if (e.observer && e.sel) {
+            objc::mlr_objc_msgSend(e.observer, e.sel, n);
+        } else if (e.block) {
+            auto fn = *reinterpret_cast<void (**)(void*, void*)>(static_cast<uint8_t*>(e.block) + 0x10);
+            if (fn) fn(e.block, n);
+            darwin_Block_release(e.block);
+        }
+        if (n) objc::release_object(n);
+    }
 }
 
 // --- Key-window state (AppKit focus) ---
@@ -1141,6 +1249,51 @@ std::atomic<uint64_t> g_display_resize_pending{0};
 
 std::atomic<bool> g_shown_resize_pending{false};
 
+// A game that does not follow keeps drawing the old shape, which the screen then shows with its edges cut off or stretched
+// (gfx::metal::set_screen_fill). It also goes on counting the pointer in the old size, so with the new one the cursor ran
+// ahead of the finger. After kFollowSeconds the screen it is told of is the old one again; the picture stays as it is.
+std::atomic<uint64_t> g_picture_size{0};  // note_picture_size: (width << 32) | height
+constexpr double kFollowSeconds = 5.0;
+struct ScreenChange {  // main run loop only
+    uint32_t width = 0, height = 0;  // the screen before the change
+    double at = 0.0;                 // event_timestamp() of the change, 0 = none waits for the game
+} g_screen_change;
+
+// w1 x h1 and w2 x h2 have the same proportions, up to the rounding of a render size.
+bool same_shape(uint32_t w1, uint32_t h1, uint32_t w2, uint32_t h2) {
+    const double a = static_cast<double>(w1) * h2, b = static_cast<double>(w2) * h1;
+    return std::abs(a - b) <= 0.015 * std::max(a, b);
+}
+
+void set_screen_size(uint32_t width, uint32_t height, const char* why) {
+    const uint32_t ow = g_display.width, oh = g_display.height;
+    g_display.width = width;
+    g_display.height = height;
+    NSNotificationObj* n = make_notification(framework_string_constant("NSApplicationDidChangeScreenParametersNotification"),
+                                             nullptr, nullptr);
+    const size_t observers = post_new_notification(n);
+    MLR_LOGI(kTag, "Display resized %ux%u -> %ux%u%s: NSApplicationDidChangeScreenParametersNotification to %zu "
+             "observer(s); the game has to set its drawable size itself", ow, oh, width, height, why, observers);
+    void* w = event_window(nullptr);
+    if (!w) {
+        std::lock_guard lock(g_shown_windows_mtx);
+        if (!g_shown_windows.empty()) w = g_shown_windows.front();
+    }
+    if (!w) return;
+    send_window_event(w, "windowDidResize:", "NSWindowDidResizeNotification");
+    send_window_event(w, "windowDidChangeScreen:", "NSWindowDidChangeScreenNotification");
+}
+
+void look_whether_game_follows() {
+    if (g_screen_change.at == 0.0 || event_timestamp() - g_screen_change.at < kFollowSeconds) return;
+    g_screen_change.at = 0.0;
+    const ScreenChange was = g_screen_change;
+    const uint64_t p = g_picture_size.load(std::memory_order_acquire);
+    const auto pw = static_cast<uint32_t>(p >> 32), ph = static_cast<uint32_t>(p);
+    if (p == 0 || same_shape(pw, ph, g_display.width, g_display.height) || !same_shape(pw, ph, was.width, was.height)) return;
+    set_screen_size(was.width, was.height, " again, the game did not follow (its picture is fitted to the screen as it is)");
+}
+
 void deliver_pending_window_events() {
     // As AppKit tells a window the system resized: SDL takes its window's size (and its GL drawable's) from it, and
     // Into the Breach drew in the 1280x720 corner it had asked for.
@@ -1149,19 +1302,10 @@ void deliver_pending_window_events() {
     }
     if (const uint64_t rs = g_display_resize_pending.exchange(0, std::memory_order_acq_rel)) {
         const uint32_t nw = static_cast<uint32_t>(rs >> 32), nh = static_cast<uint32_t>(rs);
-        const uint32_t ow = g_display.width, oh = g_display.height;
-        g_display.width = nw;
-        g_display.height = nh;
-        NSNotificationObj* n = make_notification(framework_string_constant("NSApplicationDidChangeScreenParametersNotification"),
-                                                 nullptr, nullptr);
-        const size_t observers = post_new_notification(n);
-        MLR_LOGI(kTag, "Display resized %ux%u -> %ux%u: NSApplicationDidChangeScreenParametersNotification to %zu "
-                 "observer(s); the game has to set its drawable size itself", ow, oh, nw, nh, observers);
-        if (void* w = g_key_window.load(std::memory_order_acquire)) {
-            send_window_event(w, "windowDidResize:", "NSWindowDidResizeNotification");
-            send_window_event(w, "windowDidChangeScreen:", "NSWindowDidChangeScreenNotification");
-        }
+        g_screen_change = {g_display.width, g_display.height, event_timestamp()};
+        set_screen_size(nw, nh, "");
     }
+    look_whether_game_follows();
     if (void* w = g_main_window_pending.exchange(nullptr, std::memory_order_acq_rel)) {
         // AppKit tells the window that became main (-makeMainWindow) and posts the notification, as for key below.
         send_window_event(w, "windowDidBecomeMain:", "NSWindowDidBecomeMainNotification");
@@ -1781,6 +1925,7 @@ void nsnc_addObserver(objc::ObjcObject*, objc::SEL, void* observer, objc::SEL se
     if (!observer || !sel) return;
     std::lock_guard lock(g_notif_mtx);
     g_notif_entries.push_back({observer, sel, nullptr, nullptr, name ? extract_cfstring(name) : "", obj});
+    note_observer_locked(g_notif_entries.back());
 }
 // The center keeps its own copy of the block (Foundation copies it): the caller may pass a stack block, which is gone
 // once the call returns. Before 0.1.74 the pointer itself was stored, and Control's main loop later jumped through a
@@ -1791,6 +1936,7 @@ void* nsnc_addObserverForName(objc::ObjcObject*, objc::SEL, void* name, void* ob
     auto* tok = objc::alloc_object(objc::lookup_class("NSObject"), sizeof(objc::ObjcObject));
     std::lock_guard lock(g_notif_mtx);
     g_notif_entries.push_back({nullptr, nullptr, copy, tok, name ? extract_cfstring(name) : "", obj});
+    note_observer_locked(g_notif_entries.back());
     return tok;
 }
 void nsnc_removeObserver(objc::ObjcObject*, objc::SEL, void* obs) {
@@ -1912,6 +2058,11 @@ void* nsnc_defaultCenter(objc::ObjcClass*, objc::SEL) {
 // The first +sharedApplication makes NSApp an instance of the class it was sent to, as AppKit does: the principal class
 // of Info.plist (Unity's PlayerApplication overrides -sendEvent:) gets its own methods. Sent to NSApplication itself
 // (or a class that is not one of its subclasses) it is a plain NSApplication.
+// NSApp itself is there before that (a plain object made with the classes): some programs read it without asking, and
+// SDL makes an application of its own class only when there is none. Up to 0.5.12 that object was also the answer to
+// the first +sharedApplication, so no game ever had its own class: eON takes the keyboard in its -sendEvent:, and The
+// Witcher heard no key.
+bool g_app_asked = false;  // +sharedApplication was sent
 bool is_nsapp_subclass(objc::ObjcClass* cls) {
     for (int depth = 0; cls && depth < 64; ++depth) {
         if (cls == g_cls_nsapp) return true;
@@ -1920,10 +2071,15 @@ bool is_nsapp_subclass(objc::ObjcClass* cls) {
     return false;
 }
 void* nsapp_sharedApplication(objc::ObjcClass* cls, objc::SEL) {
-    if (!g_shared_app) {
+    if (!g_app_asked) {
+        g_app_asked = true;
         objc::ObjcClass* use = (cls && cls != g_cls_nsapp && is_nsapp_subclass(cls)) ? cls : g_cls_nsapp;
-        g_shared_app = objc::alloc_object(use, sizeof(objc::ObjcObject));
+        if (use != g_cls_nsapp || !g_shared_app) g_shared_app = objc::alloc_object(use, sizeof(objc::ObjcObject));
         if (use != g_cls_nsapp) {
+            // As +alloc and -init: a subclass may set its own fields up there. NSApp is the new object already then.
+            if (void* app = objc::mlr_objc_msgSend(g_shared_app, objc::register_selector("init"))) {
+                g_shared_app = static_cast<objc::ObjcObject*>(app);
+            }
             MLR_LOGI(kTag, "NSApp is an instance of %s (a subclass of NSApplication)", use->name ? use->name : "?");
         } else if (cls && cls != g_cls_nsapp) {
             MLR_LOGW(kTag, "+sharedApplication sent to %s, which is not seen as a subclass of NSApplication: NSApp is a "
@@ -2026,6 +2182,7 @@ void nsapp_run(objc::ObjcObject* self, objc::SEL sel) {
     darwin_dispatch_set_main_queue_waker(&wake_main_run_loop);
     int64_t stats_ms = start_ms;
     uint64_t ticks = 0;
+    static const objc::SEL s_send_event = objc::register_selector("sendEvent:");
     while (!g_should_quit.load(std::memory_order_relaxed)) {
         quit_after_last_window();
         quit_if_asked_on_main();
@@ -2036,7 +2193,8 @@ void nsapp_run(objc::ObjcObject* self, objc::SEL sel) {
             void* ev = input_next_event(~0ull, true);
             if (!ev) break;
             ev = apply_local_monitors(ev);
-            if (ev) nsapp_sendEvent(self, nullptr, ev);
+            // As a message: the game's application class may have its own.
+            if (ev) objc::mlr_objc_msgSend(self, s_send_event, ev);
         }
         ++ticks;
         const int64_t now = now_steady_ms();
@@ -2266,23 +2424,42 @@ int ns_application_main(int argc, const char** argv) {
     return 0;
 }
 
-// The game calls this in a loop until nil (0x104eb974c) with untilDate = distantPast: never waits. The run loop
-// sources are serviced once per pump, on the first call (no event handed out since the last nil).
-void* nsapp_nextEventMatchingMask(objc::ObjcObject*, objc::SEL, uint64_t mask, void*, void*, bool dequeue) {
+// The next event for the caller. Local monitors see a dequeued event before it does; a swallowed one is skipped.
+void* next_event_past_monitors(uint64_t mask, bool dequeue) {
+    void* ev = input_next_event(mask, dequeue);
+    while (ev && dequeue) {
+        if (void* kept = apply_local_monitors(ev)) return kept;
+        ev = input_next_event(mask, dequeue);
+    }
+    return ev;
+}
+
+// Games that pump events themselves call this in a loop until nil (0x104eb974c). The run loop's sources are serviced
+// once per pump, on the first call (no event handed out since the last nil).
+// `until`: nil and +distantPast do not wait; with a later date AppKit runs the loop until an event comes or the date is
+// there. Up to 0.5.9 every call came back at once, so an event loop that rests this way (eON's: 10-50 ms a turn) spun
+// instead: a million turns a second, a whole core (The Witcher, log 2026-12-19 170941).
+void* nsapp_nextEventMatchingMask(objc::ObjcObject*, objc::SEL, uint64_t mask, void* until, void*, bool dequeue) {
     static bool s_mid_pump = false;  // main thread only
     if (!s_mid_pump) {
         quit_if_asked_on_main();
         tick_run_loop_timers();
     }
-    void* ev = input_next_event(mask, dequeue);
-    // Local monitors see a dequeued event before the caller does; a swallowed one is skipped.
-    while (ev && dequeue) {
-        void* kept = apply_local_monitors(ev);
-        if (kept) {
-            ev = kept;
-            break;
+    void* ev = next_event_past_monitors(mask, dequeue);
+    if (until) {
+        const double end = static_cast<const NSDateObj*>(until)->abs_time;
+        objc::vouch_unkept(until);  // only its time is read
+        while (!ev && !g_should_quit.load(std::memory_order_relaxed)) {
+            const double left = end - reference_date_now();
+            if (!(left > 0.0)) break;
+            // A block for the main queue ends the wait too: a game that never leaves its launch callback is here before
+            // -run has set this.
+            darwin_dispatch_set_main_queue_waker(&wake_main_run_loop);
+            wait_main_run_loop_ns(static_cast<int64_t>(std::min(left, kRunLoopMaxWaitMs / 1000.0) * 1e9) + 1);
+            quit_if_asked_on_main();
+            tick_run_loop_timers();
+            ev = next_event_past_monitors(mask, dequeue);
         }
-        ev = input_next_event(mask, dequeue);
     }
     s_mid_pump = ev != nullptr;
     return ev;
@@ -2599,6 +2776,7 @@ uint32_t g_gp_seen_seq = 0;
 std::atomic<float> g_gp_values[kSlotCount];  // state last delivered to the game (what -value reports)
 GCControllerObj* g_vctrl = nullptr;
 std::atomic<bool> g_gc_handlers_set{false};  // the game installed a value / pressed-changed handler
+bool pad_has_handlers() { return g_gc_handlers_set.load(std::memory_order_acquire); }
 std::atomic<bool> g_gc_element_handlers_set{false};  // ... on single buttons / sticks, not on the whole pad only
 std::atomic<bool> g_gc_pad_read{false};       // the game asked the controller for its profile (gc_gamepad_read_by_game)
 
@@ -2750,6 +2928,10 @@ PadTriggerTap g_gp_lt, g_gp_rt;
 PadButtonTaps g_hid_buttons;
 PadTriggerTap g_hid_lt, g_hid_rt;
 uint32_t g_hid_seen_seq = 0;  // main thread only
+// And for Steam Input, which the game asks by itself (polled_gamepad_state). Under g_gp_mtx.
+PadButtonTaps g_polled_buttons;
+PadTriggerTap g_polled_lt, g_polled_rt;
+bool g_pad_used = false;
 
 // One line for every button that goes down or up, 40 a minute at most; stick and trigger movement has its own few lines
 // at the start. Up to 0.3.97 the first 24 states were logged whatever they were, and a moving stick used them up.
@@ -2811,6 +2993,7 @@ void pump_virtual_gamepad() {
             const size_t c = post_new_notification(make_notification(&g_gc_ctrl_conn, g_vctrl, nullptr));
             MLR_LOGI(kTag, "GameController: GCControllerDidConnectNotification posted (%zu observer(s)), playerIndex now %lld",
                      c, static_cast<long long>(g_vctrl->player_index));
+            note_connected(kPadDevice, g_vctrl);
         }
         const size_t n = post_notification(
             make_notification(framework_string_constant("GCControllerDidBecomeCurrentNotification"), g_vctrl, nullptr));
@@ -2964,6 +3147,7 @@ void pump_virtual_mouse() {
         const size_t n = post_notification(
             make_notification(framework_string_constant("GCMouseDidConnectNotification"), g_vmouse, nullptr));
         MLR_LOGI(kTag, "GameController: GCMouseDidConnectNotification posted (%zu observer(s))", n);
+        note_connected(kMouseDevice, g_vmouse);
     }
     GCMouseInputObj* in = g_vmouse->input;
     if (dx != 0.0 || dy != 0.0) {
@@ -3068,6 +3252,7 @@ void pump_virtual_keyboard() {
         const size_t n = post_notification(
             make_notification(framework_string_constant("GCKeyboardDidConnectNotification"), g_vkeyboard, nullptr));
         MLR_LOGI(kTag, "GameController: GCKeyboardDidConnectNotification posted (%zu observer(s))", n);
+        note_connected(kKeyboardDevice, g_vkeyboard);
     }
     GCKeyboardInputObj* in = g_vkeyboard->input;
     static std::atomic<uint32_t> s_logs{0};
@@ -3326,6 +3511,7 @@ void register_virtual_game_controller() {
         objc::register_method(cls_min, "hasRemappedElements", reinterpret_cast<IMP>(+[](GCMouseInputObj*, objc::SEL) -> bool { return false; }));
         objc::register_class_method(cls_mouse, "mice", reinterpret_cast<IMP>(+[](objc::ObjcClass*, objc::SEL) -> void* {
             static void* const s_all = cf_array_create(nullptr, const_cast<const void**>(reinterpret_cast<void**>(&g_vmouse)), 1, nullptr);
+            note_device_listed(kMouseDevice);
             return s_all;  // one array for good: see +controllers
         }));
         objc::register_class_method(cls_mouse, "current", reinterpret_cast<IMP>(+[](objc::ObjcClass*, objc::SEL) -> void* { return g_vmouse; }));
@@ -3387,7 +3573,10 @@ void register_virtual_game_controller() {
             return gc_last_event(kGcDevKeyboard);
         }));
         objc::register_method(cls_kin, "hasRemappedElements", reinterpret_cast<IMP>(+[](GCKeyboardInputObj*, objc::SEL) -> bool { return false; }));
-        objc::register_class_method(cls_kb, "coalescedKeyboard", reinterpret_cast<IMP>(+[](objc::ObjcClass*, objc::SEL) -> void* { return g_vkeyboard; }));
+        objc::register_class_method(cls_kb, "coalescedKeyboard", reinterpret_cast<IMP>(+[](objc::ObjcClass*, objc::SEL) -> void* {
+            note_device_listed(kKeyboardDevice);
+            return g_vkeyboard;
+        }));
         objc::register_method(cls_kb, "keyboardInput", reinterpret_cast<IMP>(+[](GCKeyboardObj* k, objc::SEL) -> void* { return k ? k->input : nullptr; }));
         objc::register_method(cls_kb, "physicalInputProfile", reinterpret_cast<IMP>(+[](GCKeyboardObj* k, objc::SEL) -> void* { return k ? k->input : nullptr; }));
         objc::register_method(cls_kb, "vendorName", reinterpret_cast<IMP>(+[](GCKeyboardObj*, objc::SEL) -> void* {
@@ -3447,6 +3636,8 @@ void register_virtual_game_controller() {
         // The one pad, in one array for good: a game may ask several times a frame, and each answer used to stay (Control,
         // log 2026-12-14: 14 a frame, 880 thousand arrays after 35 minutes).
         static void* const s_all = cf_array_create(nullptr, const_cast<const void**>(reinterpret_cast<void**>(&g_vctrl)), 1, nullptr);
+        static std::atomic<bool> s_noted{false};
+        if (!s_noted.exchange(true, std::memory_order_relaxed)) note_device_listed(kPadDevice);
         return s_all;
     }));
     objc::register_class_method(cls_ctrl, "current", reinterpret_cast<IMP>(+[](objc::ObjcClass*, objc::SEL) -> void* { return g_vctrl; }));
@@ -3786,6 +3977,16 @@ void set_app_focused(bool focused) {
     wake_main_run_loop();
 }
 
+void note_picture_size(uint32_t width, uint32_t height) {
+    g_picture_size.store((static_cast<uint64_t>(width) << 32) | height, std::memory_order_release);
+}
+
+void note_picture_place(float x, float y, float w, float h) {
+    if (!(w > 0.0f) || !(h > 0.0f)) return;
+    g_place_x.store(std::bit_cast<uint64_t>(PlaceAxis{x, w}), std::memory_order_release);
+    g_place_y.store(std::bit_cast<uint64_t>(PlaceAxis{y, h}), std::memory_order_release);
+}
+
 void request_display_resize(uint32_t width, uint32_t height) {
     if (width < 160 || height < 90) return;
     g_display_resize_pending.store((static_cast<uint64_t>(width) << 32) | height, std::memory_order_release);
@@ -3807,6 +4008,12 @@ void set_virtual_gamepad_state(const VirtualGamepadState& st) {
         g_hid_buttons.feed(st.buttons);
         g_hid_lt.feed(st.lt);
         g_hid_rt.feed(st.rt);
+        g_polled_buttons.feed(st.buttons);
+        g_polled_lt.feed(st.lt);
+        g_polled_rt.feed(st.rt);
+        constexpr float kMoved = 0.3f;
+        g_pad_used = g_pad_used || st.buttons != 0 || st.lt > kMoved || st.rt > kMoved || std::fabs(st.lx) > kMoved ||
+                     std::fabs(st.ly) > kMoved || std::fabs(st.rx) > kMoved || std::fabs(st.ry) > kMoved;
     }
     g_gp_seq.fetch_add(1, std::memory_order_release);
     // The main run loop shows it to the game: as a GameController pad (pump_virtual_gamepad) and as a HID game pad
@@ -3815,6 +4022,18 @@ void set_virtual_gamepad_state(const VirtualGamepadState& st) {
 }
 
 bool gc_gamepad_read_by_game() { return g_gc_pad_read.load(std::memory_order_acquire); }
+void note_gamepad_read_by_game() { g_gc_pad_read.store(true, std::memory_order_release); }
+
+VirtualGamepadState polled_gamepad_state(int64_t now_ns, bool& used) {
+    std::lock_guard lock(g_gp_mtx);
+    VirtualGamepadState st = g_gp_pending;
+    int64_t due_ns = 0;  // the caller comes back by itself
+    st.buttons = g_polled_buttons.shown(now_ns, due_ns);
+    st.lt = g_polled_lt.shown(st.lt, now_ns, due_ns);
+    st.rt = g_polled_rt.shown(st.rt, now_ns, due_ns);
+    used = g_pad_used;
+    return st;
+}
 
 VirtualGamepadState current_virtual_gamepad_state() {
     std::lock_guard lock(g_gp_mtx);
@@ -3869,8 +4088,8 @@ void push_mouse_move_absolute(float nx, float ny) {
     {
         std::lock_guard lock(g_input_mtx);
         cursor_place_default_locked();
-        const double x = cursor_clamp_x(static_cast<double>(nx) * view_w());
-        const double y = cursor_clamp_y((1.0 - static_cast<double>(ny)) * view_h());
+        const double x = cursor_clamp_x(on_picture(g_place_x, nx) * view_w());
+        const double y = cursor_clamp_y((1.0 - on_picture(g_place_y, ny)) * view_h());
         const double dx = x - g_cursor_x, dy = g_cursor_y - y;  // deltaY: + = down
         g_cursor_warped = false;  // a finger on the picture is the newer word
         g_cursor_x = x;
@@ -3883,11 +4102,12 @@ void push_mouse_move_absolute(float nx, float ny) {
 
 void push_mouse_pointer(float nx, float ny, float dnx, float dny) {
     if (!std::isfinite(nx) || !std::isfinite(ny) || !std::isfinite(dnx) || !std::isfinite(dny)) return;
-    const double dx = static_cast<double>(dnx) * view_w(), dy = static_cast<double>(dny) * view_h();
+    const double dx = static_cast<double>(dnx) / place_axis(g_place_x).size * view_w();
+    const double dy = static_cast<double>(dny) / place_axis(g_place_y).size * view_h();
     {
         std::lock_guard lock(g_input_mtx);
-        g_cursor_x = cursor_clamp_x(static_cast<double>(nx) * view_w());
-        g_cursor_y = cursor_clamp_y((1.0 - static_cast<double>(ny)) * view_h());
+        g_cursor_x = cursor_clamp_x(on_picture(g_place_x, nx) * view_w());
+        g_cursor_y = cursor_clamp_y((1.0 - on_picture(g_place_y, ny)) * view_h());
         enqueue_move_locked(dx, dy);
     }
     gc_mouse_feed(dx, -dy, -1, false, 0.0, 0.0);
@@ -3898,8 +4118,8 @@ bool take_cursor_warp(float& nx, float& ny) {
     std::lock_guard lock(g_input_mtx);
     if (!g_cursor_warped) return false;
     g_cursor_warped = false;
-    nx = static_cast<float>(g_cursor_x / std::max(view_w(), 1.0));
-    ny = static_cast<float>(1.0 - g_cursor_y / std::max(view_h(), 1.0));
+    nx = static_cast<float>(std::clamp(on_surface(g_place_x, g_cursor_x / std::max(view_w(), 1.0)), 0.0, 1.0));
+    ny = static_cast<float>(std::clamp(on_surface(g_place_y, 1.0 - g_cursor_y / std::max(view_h(), 1.0)), 0.0, 1.0));
     return true;
 }
 
@@ -6995,7 +7215,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) {
                 auto* d = static_cast<NSDateObj*>(objc::alloc_object(c, sizeof(NSDateObj)));
                 d->abs_time = reference_date_now();
-                return static_cast<objc::ObjcObject*>(objc::autorelease_object(d));
+                return objc::autorelease_owed(d);  // freed with the pool after a wait for it (vouch_unkept)
             }));
         // +distantPast / +distantFuture are constants: one object each for the whole run, holding the creation
         // reference so a balanced retain / release by the caller never frees it. They used to allocate a new object
@@ -7023,7 +7243,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL, double sec) {
                 auto* d = static_cast<NSDateObj*>(objc::alloc_object(c, sizeof(NSDateObj)));
                 d->abs_time = reference_date_now() + sec;
-                return static_cast<objc::ObjcObject*>(objc::autorelease_object(d));
+                return objc::autorelease_owed(d);
             }));
     }
 

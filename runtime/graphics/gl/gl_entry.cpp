@@ -5,6 +5,7 @@
 #include <dlfcn.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -22,6 +23,7 @@
 #endif
 #include "gl_api.hpp"
 #include "gl_host.hpp"
+#include "gl_shader_source.hpp"
 
 namespace machlator::gfx::gl {
 namespace {
@@ -72,6 +74,7 @@ namespace machlator::gfx::gl {
 namespace {
 
 void* thunk_target(const char* name);
+void* gl_proc(const char* name);
 
 }  // namespace
 }  // namespace machlator::gfx::gl
@@ -156,6 +159,7 @@ void init_egl() {
     bool ok = load(lib, e.GetProcAddress, "eglGetProcAddress") && load(lib, e.GetError, "eglGetError") &&
               load(lib, e.Initialize, "eglInitialize") && load(lib, e.QueryString, "eglQueryString") &&
               load(lib, e.BindAPI, "eglBindAPI") && load(lib, e.ChooseConfig, "eglChooseConfig") &&
+              load(lib, e.GetConfigAttrib, "eglGetConfigAttrib") &&
               load(lib, e.CreateContext, "eglCreateContext") && load(lib, e.DestroyContext, "eglDestroyContext") &&
               load(lib, e.CreatePbufferSurface, "eglCreatePbufferSurface") &&
               load(lib, e.DestroySurface, "eglDestroySurface") && load(lib, e.MakeCurrent, "eglMakeCurrent") &&
@@ -203,6 +207,9 @@ void init_egl() {
     load_gl(e.BindBuffer, "glBindBuffer");
     load_gl(e.PixelStorei, "glPixelStorei");
     load_gl(e.ReadPixels, "glReadPixels");
+    load_gl(e.DrawBuffer, "glDrawBuffer");
+    load_gl(e.DebugMessageCallback, "glDebugMessageCallback");
+    load_gl(e.DebugMessageControl, "glDebugMessageControl");
     if (!ok) {
         MLR_LOGE(kTag, "EGL: the host GL lacks a function the runtime calls: no OpenGL");
         return;
@@ -238,7 +245,30 @@ struct MacAnswers {
 std::mutex g_answers_mtx;
 std::unique_ptr<MacAnswers> g_answers[2];  // legacy, core
 
-bool mac_has_extension(std::string_view name) {
+// All the extensions a Mac reports for a core context (Apple's OpenGL Capabilities Tables, the page on Core; the same
+// names as in its gl3ext.h). Everything else that is in 4.1 it does not name. A game finds what it may use by these, so a
+// longer list sends it into code no Mac has ever run (eON chooses a dozen of its ways by them). Sorted.
+constexpr const char* kMacCoreExtensions[] = {
+    "GL_APPLE_client_storage", "GL_APPLE_container_object_shareable", "GL_APPLE_flush_render",
+    "GL_APPLE_object_purgeable", "GL_APPLE_rgb_422", "GL_APPLE_row_bytes", "GL_APPLE_texture_range",
+    "GL_ARB_ES2_compatibility", "GL_ARB_blend_func_extended", "GL_ARB_draw_buffers_blend", "GL_ARB_draw_indirect",
+    "GL_ARB_explicit_attrib_location", "GL_ARB_gpu_shader5", "GL_ARB_gpu_shader_fp64", "GL_ARB_instanced_arrays",
+    "GL_ARB_internalformat_query", "GL_ARB_occlusion_query2", "GL_ARB_sample_shading", "GL_ARB_sampler_objects",
+    "GL_ARB_separate_shader_objects", "GL_ARB_shader_bit_encoding", "GL_ARB_shader_subroutine",
+    "GL_ARB_shading_language_include", "GL_ARB_tessellation_shader", "GL_ARB_texture_buffer_object_rgb32",
+    "GL_ARB_texture_cube_map_array", "GL_ARB_texture_gather", "GL_ARB_texture_query_lod", "GL_ARB_texture_rgb10_a2ui",
+    "GL_ARB_texture_storage", "GL_ARB_texture_swizzle", "GL_ARB_timer_query", "GL_ARB_transform_feedback2",
+    "GL_ARB_transform_feedback3", "GL_ARB_vertex_attrib_64bit", "GL_ARB_vertex_type_2_10_10_10_rev",
+    "GL_ARB_viewport_array", "GL_ATI_texture_mirror_once", "GL_EXT_debug_label", "GL_EXT_debug_marker",
+    "GL_EXT_depth_bounds_test", "GL_EXT_framebuffer_multisample_blit_scaled", "GL_EXT_texture_compression_s3tc",
+    "GL_EXT_texture_filter_anisotropic", "GL_EXT_texture_mirror_clamp", "GL_EXT_texture_sRGB_decode",
+    "GL_NV_texture_barrier"};
+static_assert(std::is_sorted(std::begin(kMacCoreExtensions), std::end(kMacCoreExtensions),
+                             [](std::string_view a, std::string_view b) { return a < b; }));
+
+bool mac_has_extension(std::string_view name, bool core_41) {
+    const auto less = [](std::string_view a, std::string_view b) { return a < b; };
+    if (core_41 && !std::binary_search(std::begin(kMacCoreExtensions), std::end(kMacCoreExtensions), name, less)) return false;
     return !std::binary_search(std::begin(kGlExtensionsWithoutMacFunctions), std::end(kGlExtensionsWithoutMacFunctions),
                                name, [](std::string_view a, std::string_view b) { return a < b; });
 }
@@ -271,13 +301,15 @@ const MacAnswers* mac_answers() {
     }
     GLint n = 0;
     e->GetIntegerv(GL_NUM_EXTENSIONS, &n);
+    // A host below 4.1 says by its extensions what a Mac says by its version number: there the list stays the host's.
+    const bool core_41 = core && a->major * 10 + a->minor >= 41;
     for (GLint i = 0; e->GetStringi && i < n; ++i) {
         const char* name = reinterpret_cast<const char*>(e->GetStringi(GL_EXTENSIONS, static_cast<GLuint>(i)));
-        if (name && mac_has_extension(name)) a->list.emplace_back(name);
+        if (name && mac_has_extension(name, core_41)) a->list.emplace_back(name);
     }
     for (const std::string& name : a->list) a->extensions += (a->extensions.empty() ? "" : " ") + name;
-    MLR_LOGI(kTag, "%s context: told GL %s (the host's %d.%d), %zu of %d extensions (the others have functions a Mac "
-             "does not export)", core ? "Core" : "Legacy", a->version.c_str(), major, minor, a->list.size(), n);
+    MLR_LOGI(kTag, "%s context: told GL %s (the host's %d.%d), %zu of %d extensions (a Mac does not have the "
+             "others)", core ? "Core" : "Legacy", a->version.c_str(), major, minor, a->list.size(), n);
     g_answers[core] = std::move(a);
     return g_answers[core].get();
 }
@@ -309,6 +341,44 @@ const uint8_t* mac_glGetStringi(GLenum name, GLuint index) {
         }
     }
     return e->GetStringi(name, index);
+}
+
+// The game's GLSL, changed only where Apple's compiler takes what Mesa's refuses (gl_shader_source.hpp).
+std::string mac_source(GLsizei count, const char* const* strings, const GLint* lengths) {
+    std::string whole;
+    for (GLsizei i = 0; i < count; ++i) {
+        if (!strings[i]) return {};  // the host's error
+        whole += lengths && lengths[i] >= 0 ? std::string_view(strings[i], static_cast<size_t>(lengths[i]))
+                                            : std::string_view(strings[i]);
+    }
+    std::string changed = outputs_set_in_main(whole);
+    static std::atomic<bool> s_told{false};
+    if (!changed.empty() && !s_told.exchange(true)) {
+        MLR_LOGI(kTag, "The game's GLSL gives outputs their values where they are declared, which only Apple's compiler "
+                 "takes: they are set in main() instead (logged once)");
+    }
+    return changed;
+}
+
+// Also as glShaderSourceARB: its GLhandleARB is a pointer on macOS, the same register with the number in its low half.
+template <bool kArb>
+void mac_glShaderSource(GLuint shader, GLsizei count, const char* const* strings, const GLint* lengths) {
+    static const auto host = reinterpret_cast<void (*)(GLuint, GLsizei, const char* const*, const GLint*)>(
+        gl_proc(kArb ? "glShaderSourceARB" : "glShaderSource"));
+    if (count == 0 && !strings) return;  // a game drops a compiled shader's text so; Mesa calls it an error
+    const std::string changed = count > 0 && strings ? mac_source(count, strings, lengths) : std::string();
+    if (changed.empty()) return host(shader, count, strings, lengths);
+    const char* const text = changed.c_str();
+    host(shader, 1, &text, nullptr);
+}
+
+GLuint mac_glCreateShaderProgramv(GLenum type, GLsizei count, const char* const* strings) {
+    static const auto host =
+        reinterpret_cast<GLuint (*)(GLenum, GLsizei, const char* const*)>(gl_proc("glCreateShaderProgramv"));
+    const std::string changed = count > 0 && strings ? mac_source(count, strings, nullptr) : std::string();
+    if (changed.empty()) return host(type, count, strings);
+    const char* const text = changed.c_str();
+    return host(type, 1, &text);
 }
 
 void mac_glGetIntegerv(GLenum name, GLint* data) {
@@ -407,6 +477,9 @@ void* resolve_gl_import(const std::string& lib_base, const std::string& sym) {
         if (egl_library()) MLR_LOGW(kTag, "%s: the host GL has no such function", entry->name);
         return nullptr;
     }
+    if (name == "glShaderSource") return reinterpret_cast<void*>(&mac_glShaderSource<false>);
+    if (name == "glShaderSourceARB") return reinterpret_cast<void*>(&mac_glShaderSource<true>);
+    if (name == "glCreateShaderProgramv") return reinterpret_cast<void*>(&mac_glCreateShaderProgramv);
     if (entry->bind == GlBind::kDirect) return host;
     std::lock_guard lock(g_resolve_mtx);
     if (!g_gl_thunk_targets[entry->index]) MLR_LOGI(kTag, "%s: bound through a calling-convention thunk", entry->name);

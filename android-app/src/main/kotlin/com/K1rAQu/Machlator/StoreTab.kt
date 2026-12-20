@@ -55,12 +55,15 @@ class StoreTab(
         val found = games.filter { q.isEmpty() || name(it).lowercase().contains(q) }.mapNotNull { g -> state(g)?.let { g to it } }
         val rows = found.filter { (g, s) -> StoreListing.shown(s, all, declaredArm(g)) }
         val hidden = found.count { (g, s) -> s != StoreListing.State.CHECKING && !StoreListing.shown(s, all, declaredArm(g)) }
-        return Picked(if (all) rows.sortedBy { (_, s) -> if (StoreListing.runs(s)) 0 else 1 } else rows, hidden)
+        return Picked(if (all) rows.sortedBy { (_, s) -> StoreListing.rank(s) } else rows, hidden)
     }
 
     /** What is said under a game's name of how it stands here, and its colour; null when nothing speaks against it. */
     private fun mark(state: StoreListing.State, shop: String, wrapper: String?, checking: Boolean): Pair<String, Int>? = when (state) {
         StoreListing.State.ARM, StoreListing.State.DECLARED -> null
+        StoreListing.State.EON -> tr("eON: a Windows game with its own ARM64 translator, experimental",
+            "eON: Windows-игра со своим переводчиком под ARM64, экспериментально",
+            "eON: Windows-гра зі своїм перекладачем під ARM64, експериментально") to Ui.WARN
         StoreListing.State.INTEL -> tr("Intel only, needs Rosetta: will not run here", "Только Intel, нужна Rosetta: здесь не запустится",
             "Лише Intel, потрібна Rosetta: тут не запуститься") to Ui.DANGER
         StoreListing.State.WRAPPER -> wrapperMark(wrapper ?: "Wine") to Ui.DANGER
@@ -846,9 +849,9 @@ class StoreTab(
         val tryWrapper = exe?.info?.hasArm64 == true && wrapper?.translatesForArm == true
         val arm = exe?.info?.hasArm64 == true && (wrapper == null || tryWrapper)
         when {
-            tryWrapper -> line(tr("A Windows game in an eON wrapper that has its own arm64 translator. It may run; no such game has been tested yet.",
-                "Windows-игра в обёртке eON, у которой есть свой переводчик под arm64. Может запуститься, но такие игры ещё не проверялись.",
-                "Windows-гра в обгортці eON, яка має власний перекладач під arm64. Може запуститися, але такі ігри ще не перевірялися."), Ui.WARN)
+            tryWrapper -> line(tr("A Windows game in an eON wrapper that has its own arm64 translator. It may run, but support for such games is experimental.",
+                "Windows-игра в обёртке eON, у которой есть свой переводчик под arm64. Может запуститься, но поддержка таких игр экспериментальная.",
+                "Windows-гра в обгортці eON, яка має власний перекладач під arm64. Може запуститися, але підтримка таких ігор експериментальна."), Ui.WARN)
             // A second check beside the executable's: an arm64 executable may be the wrapper itself.
             wrapper != null -> line(tr("A Windows game in an ${wrapper.kind} wrapper (or Cider / Wine): Machlator will not run it. " +
                 "Found: ${wrapper.evidence.joinToString("; ")}",

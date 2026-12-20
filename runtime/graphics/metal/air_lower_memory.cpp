@@ -859,6 +859,72 @@ bool AirLowering::ptr_read_through(uint32_t vid) {
     return vid >= ptr_read_val.size() || ptr_read_val[vid] != 0;
 }
 
+// A <2 / 4 x 32-bit> load whose every use is extractelement with a run-time index, in the load's own block (so no spill or
+// phi asks for the vector). "data[i >> 2][i & 3]" on a float4 array, the usual way to keep scalars in a constant buffer.
+bool AirLowering::lane_load_wanted(uint32_t vid) {
+    const size_t n = mod.values.size();
+    if (lane_load_val.empty()) {
+        lane_load_val.assign(n + 1, 0);
+        std::vector<uint32_t> load_bb(n, UINT32_MAX);
+        std::vector<uint8_t> takes(n, 0), other(n, 0);
+        for (const AirInst& in : mod.insts) {
+            if (in.rec_code != 20 /* LOAD */ || in.val_idx >= n || in.explicit_type >= mod.types.size()) continue;
+            const AirType& t = mod.types[in.explicit_type];
+            if (t.kind != AirType::Vector || (t.count != 2 && t.count != 4) || t.elems.empty() ||
+                t.elems[0] >= mod.types.size()) {
+                continue;
+            }
+            const AirType& e = mod.types[t.elems[0]];
+            if ((e.kind == AirType::Float || e.kind == AirType::Int) && e.bits == 32) load_bb[in.val_idx] = in.bb_idx;
+        }
+        for (const AirInst& in : mod.insts) {
+            const bool take = in.rec_code == 6 /* EXTRACTELT */ && in.args.size() >= 2 && in.args[0] < n && in.args[1] < n &&
+                              in.args[0] != in.args[1] && load_bb[in.args[0]] == in.bb_idx &&
+                              mod.values[in.args[1]].kind != AirValue::Const;
+            for (size_t k = 0; k < in.args.size(); ++k) {
+                const uint32_t a = in.args[k];
+                if (a >= n) continue;
+                if (take && k == 0) {
+                    if (takes[a] < 255) ++takes[a];
+                } else {
+                    other[a] = 1;
+                }
+            }
+            for (const auto& inc : in.phi_incoming) {
+                if (inc.first >= 0 && static_cast<size_t>(inc.first) < n) other[static_cast<size_t>(inc.first)] = 1;
+            }
+        }
+        for (size_t v = 0; v < n; ++v) {
+            // As many single words as the vector has, or more, would read no less than the vector.
+            lane_load_val[v] = load_bb[v] != UINT32_MAX && takes[v] != 0 && takes[v] < 3 && other[v] == 0;
+        }
+    }
+    return vid < n && lane_load_val[vid] != 0;
+}
+
+// Leaves the load out and remembers where its words are, when its address already has a run-time part: the driver cannot
+// keep such a load in its preamble, reads all four words in every pixel and picks one with three selects. No Man's Sky's
+// terrain reflection shader does that 54 times a pixel (2026-12-19). At a constant offset the words become shader constants,
+// and the selects are cheaper than a read: left as it is.
+bool AirLowering::try_lane_load(const AirInst& inst, uint64_t align) {
+    const AirValue& pv = mod.values[inst.args[0]];
+    const uint32_t root = pv.guarded_dyn_signed ? pv.guarded_dyn_base : pv.guarded_root;
+    const uint32_t dyn = pv.guarded_dyn_signed ? 0 : pv.guarded_dyn;
+    if (root == 0 || (!pv.guarded_dyn_signed && dyn == 0) || (pv.guarded_off & 3u) != 0 || !lane_load_wanted(inst.val_idx)) {
+        return false;
+    }
+    const AirType& t = mod.types[inst.explicit_type];
+    LaneLoad l;
+    l.elem_air_t = t.elems[0];
+    l.root = root;
+    l.off = pv.guarded_off;
+    l.dyn = dyn;
+    l.lanes = static_cast<uint32_t>(t.count);
+    l.align = align;
+    lane_loads[inst.val_idx] = l;
+    return true;
+}
+
 // How many low bits of an integer value are surely zero (0 = not known).
 uint32_t AirLowering::low_zero_bits(uint32_t vid, int depth) {
     if (depth > 8 || vid >= mod.values.size()) return 0;
@@ -2130,6 +2196,7 @@ void AirLowering::lower_load(const AirInst& inst) {
         // it with constant words only.
         uint32_t root_id = 0;
         const bool ro = is_constant_ptr(pvi);  // read-only Block access (see ro_block_ptr_type)
+        if (ro && ptr_preguarded && align >= 4 && try_lane_load(inst, align)) return;
         if (ptr_preguarded && align >= 4) {  // emit_root_load reads whole words (Aligned 4)
             const AirValue& pv = mod.values[pvi];  // emit_root_load does not touch mod.values
             root_id = pv.guarded_dyn_signed

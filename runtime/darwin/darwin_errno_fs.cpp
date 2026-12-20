@@ -2391,6 +2391,27 @@ extern "C" char* darwin_mktemp(char* tmpl) {
     return tmpl;
 }
 
+int host_volume_stat(const std::string& host_path, struct ::statvfs* out) {
+    if (::statvfs(host_path.c_str(), out) != 0) return -1;
+    std::string answered = host_path;
+    if (out->f_bavail == 0 && host_path.find_first_not_of('/') == std::string::npos) {
+        struct ::statvfs home {};
+        const char* h = std::getenv("HOME");
+        if (h && *h && ::statvfs(h, &home) == 0 && home.f_bavail > 0) {
+            *out = home;
+            answered = h;
+        }
+    }
+    static std::atomic<int> s_logged{0};
+    if (s_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+        const uint64_t unit = out->f_frsize ? out->f_frsize : out->f_bsize;
+        MLR_LOGI(kTag, "free space of '%s' (volume of '%s'): %llu of %llu MiB", host_path.c_str(), answered.c_str(),
+                 static_cast<unsigned long long>((out->f_bavail * unit) >> 20),
+                 static_cast<unsigned long long>((out->f_blocks * unit) >> 20));
+    }
+    return 0;
+}
+
 extern "C" int darwin_statvfs(const char* path, DarwinStatvfs* out) {
     if (!out) {
         g_darwin_errno = kDarwinEFAULT;
@@ -2398,19 +2419,21 @@ extern "C" int darwin_statvfs(const char* path, DarwinStatvfs* out) {
     }
     struct statvfs sv{};
     std::string mapped = remap_darwin_path(path);
-    int r = ::statvfs(mapped.c_str(), &sv);
+    int r = host_volume_stat(mapped, &sv);
     if (r < 0) {
         sync_darwin_errno_from_host();
         return r;
     }
     out->f_bsize = sv.f_bsize;
     out->f_frsize = sv.f_frsize;
-    out->f_blocks = static_cast<uint32_t>(sv.f_blocks);
-    out->f_bfree = static_cast<uint32_t>(sv.f_bfree);
-    out->f_bavail = static_cast<uint32_t>(sv.f_bavail);
-    out->f_files = static_cast<uint32_t>(sv.f_files);
-    out->f_ffree = static_cast<uint32_t>(sv.f_ffree);
-    out->f_favail = static_cast<uint32_t>(sv.f_favail);
+    // Darwin's counts are 32 bits here: a larger one is the largest, not its low half.
+    const auto count = [](uint64_t v) { return static_cast<uint32_t>(std::min<uint64_t>(v, UINT32_MAX)); };
+    out->f_blocks = count(sv.f_blocks);
+    out->f_bfree = count(sv.f_bfree);
+    out->f_bavail = count(sv.f_bavail);
+    out->f_files = count(sv.f_files);
+    out->f_ffree = count(sv.f_ffree);
+    out->f_favail = count(sv.f_favail);
     out->f_fsid = sv.f_fsid;
     out->f_flag = sv.f_flag;
     out->f_namemax = sv.f_namemax;

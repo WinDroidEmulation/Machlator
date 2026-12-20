@@ -74,6 +74,7 @@ def main() -> int:
         ROOT / "runtime" / "objc" / "objc_runtime.cpp",
         ROOT / "runtime" / "frameworks" / "frameworks_core.cpp",
         ROOT / "runtime" / "audio" / "audio_shim.cpp",
+        ROOT / "runtime" / "audio" / "audio_converter.cpp",
         # Games run from a PC: the darwin layer's file calls pass through runtime/vfs.
         ROOT / "runtime" / "darwin" / "darwin_commoncrypto.cpp",
         ROOT / "runtime" / "vfs" / "net_crypto.cpp",

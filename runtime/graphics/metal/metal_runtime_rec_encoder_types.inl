@@ -113,6 +113,8 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     bool is_velocity_pass = false;
     VkViewport cur_vp{};
     VkRect2D cur_sc{};
+    bool split = false;     // this pass draws one half of its target (set_split_pass): every scissor is cut to split_sc
+    VkRect2D split_sc{};
     StageArgs vs_args{};
     StageArgs fs_args{};
     uint64_t vs_args_bda = 0;

@@ -4268,6 +4268,16 @@ void set_dispatch_guard(const uint8_t hash[6], DispatchGuardFn fn) {
     g_dispatch_guard_fn = fn;
 }
 
+void set_split_pass(const SplitPass& pass) {
+    const char* v = std::getenv("MACHLATOR_SPLIT_PASS");
+    const bool off = v && *v == '0';
+    if (!off) g_split_pass = pass;
+    MLR_LOGI(kTag, "Passes into %ux%u targets (format %llu, %u mips): %s", pass.width, pass.height,
+             static_cast<unsigned long long>(pass.color_format), pass.mips,
+             off ? "drawn whole in every frame (MACHLATOR_SPLIT_PASS=0)"
+                 : "one half per frame, the other keeps the last one (asked for by the game's profile)");
+}
+
 void set_velocity_pass_capture(bool on) {
     if (mtlfx::fg_snap::g_vel_capture.exchange(on, std::memory_order_relaxed) == on) return;
     MLR_LOGI(kTag, "Game frame generation: motion vectors from the game's velocity pass (RG16Float next to the depth) when "

@@ -735,8 +735,8 @@ bool prepare_locked(MlrMTLCommandBuffer* cb, uint32_t ring, uint64_t seq, MlrMTL
 
 // The game writes a drawable's texture (a render pass into it, a blit copy into it): the frame in it is the one whose
 // upscaler pass came last on this thread, so the texture takes that snapshot's number. The present path reads it
-// (tagged_prep) instead of guessing by time. Why: Lies of P (UE4) presents from a scheduled handler, which runs on the
-// completion thread, and the composite is committed by the present thread after that; by then the game's RHI thread
+// (tagged_prep) instead of guessing by time. Why: Lies of P (UE4) presents from a scheduled handler, which runs on a
+// thread of its own (the completion thread up to 0.5.16), and the composite is committed by the present thread after that; by then the game's RHI thread
 // has often encoded the next frame's upscaler. Up to 0.2.33 the present took the newest prepared set at that moment:
 // 30-60 % of the frames got the next frame's depth / motion and the frame after them none (logs of 2026-12-08: a
 // generated frame on 0.4-0.7 of the game's frames, the history restarted every time, frames on screen 8 ms and then

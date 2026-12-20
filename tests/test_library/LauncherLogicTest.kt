@@ -7,6 +7,7 @@
 
 import com.K1rAQu.Machlator.AppRelease
 import com.K1rAQu.Machlator.GameProfiles
+import com.K1rAQu.Machlator.RecordNames
 import com.K1rAQu.Machlator.LaunchScript
 import com.K1rAQu.Machlator.LibraryIds
 import com.K1rAQu.Machlator.NpuFiles
@@ -47,6 +48,13 @@ fun runtimeVarsTests() {
     eq("vars: a line added", RuntimeVars.with("A=1", "B", "2"), "A=1\nB=2")
     eq("vars: a line replaced", RuntimeVars.with("export B = 5\n\nA=1\nBB=3", "B", "2"), "A=1\nBB=3\nB=2")
     eq("vars: a line removed", RuntimeVars.with("A=1\nB=2\n# B=3\nword", "B", null), "A=1\n# B=3\nword")
+    eq("switch: off by default, not set / set", listOf(null, "1").map { RuntimeVars.ticked(it, "1", false) }, listOf(false, true))
+    eq("switch: on by default, not set / turned off / set to on by hand",
+        listOf(null, "0", "1").map { RuntimeVars.ticked(it, "0", true) }, listOf(true, false, true))
+    eq("switch: the line of a tick and of no tick, off by default",
+        listOf(true, false).map { RuntimeVars.valueFor(it, "1", false) }, listOf("1", null))
+    eq("switch: the line of a tick and of no tick, on by default",
+        listOf(true, false).map { RuntimeVars.valueFor(it, "0", true) }, listOf(null, "0"))
     fun moved(text: String, profile: Boolean = false) = RuntimeVars.moveOut(text, profile).let { it.text to it.textureSide }
     eq("vars: the old switches leave the field",
         moved("MACHLATOR_TEXTURE_MAX=256\nMACHLATOR_SPARSE_HEAPS=1\nMACHLATOR_DRIVER_HEAP=1"), "MACHLATOR_SPARSE_HEAPS=1" to 256)
@@ -60,6 +68,22 @@ fun runtimeVarsTests() {
     eq("memory profile: phones of 8, 12, 16 GB, unknown",
         listOf(7400, 11170, 15100, 0).map { GameProfiles.savesMemoryByItself(robocop, it) }, listOf(true, true, false, false))
     eq("memory profile: Assassin's Creed Shadows", GameProfiles.savesMemoryByItself("com.ubisoft.assassinscreed.Red.mobile", 11170), true)
+    val nms = "uk.co.hellogames.nms"
+    eq("memory profile: No Man's Sky, textures of 512, heaps as they are",
+        GameProfiles.textureSideByItself(nms, 11170) to GameProfiles.sparseHeapsByItself(nms, 11170), 512 to false)
+    eq("memory profile: RoboCop, textures of 256, heaps where used",
+        GameProfiles.textureSideByItself(robocop, 11170) to GameProfiles.sparseHeapsByItself(robocop, 11170), 256 to true)
+    eq("memory profile: nothing by itself with 16 GB",
+        GameProfiles.textureSideByItself(nms, 15100) to GameProfiles.sparseHeapsByItself(robocop, 15100), 0 to false)
+    eq("memory profile: no texture limit for another game", GameProfiles.textureSideByItself("com.aspyr.civ6.steam", 7400), 0)
+    val at = java.time.LocalDateTime.of(2026, 12, 19, 23, 5, 9)
+    eq("video name: plain", RecordNames.file("No Man's Sky", at), "No Man's Sky 2026-12-19_23-05-09.mp4")
+    eq("video name: signs a file name cannot hold", RecordNames.file("RoboCop: Rogue/City?", at), "RoboCop Rogue City 2026-12-19_23-05-09.mp4")
+    eq("video name: no name", RecordNames.file(" ..", at), "Machlator 2026-12-19_23-05-09.mp4")
+    eq("Java options: none for another game", GameProfiles.javaOptionsByItself("com.aspyr.civ6.steam", 7400), "")
+    eq("Java options: Project Zomboid with 12 GB keeps the game's own heap",
+        GameProfiles.javaOptionsByItself("Project Zomboid", 11170).let { it.contains("-Xmx") to it.contains("MaxGCPauseMillis=120") }, false to true)
+    eq("Java options: 2 GB of heap with 8 GB", GameProfiles.javaOptionsByItself("Project Zomboid", 7400).contains("-Xmx2048m"), true)
     eq("memory profile: no other game", GameProfiles.savesMemoryByItself("com.aspyr.civ6.steam", 7400), false)
 }
 

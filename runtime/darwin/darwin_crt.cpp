@@ -252,6 +252,7 @@ int darwin_os_sync_wake_by_address_any(void*, size_t, uint32_t);
 int darwin_os_sync_wake_by_address_all(void*, size_t, uint32_t);
 uint64_t darwin_game_mach_absolute_time();
 int darwin_mach_timebase_info(DarwinMachTimebaseInfo*);
+int darwin_mach_wait_until(uint64_t);
 int darwin_clock_gettime(int, DarwinTimespec*);
 int darwin_game_clock_gettime(int, DarwinTimespec*);
 int darwin_clock_getres(int, DarwinTimespec*);
@@ -1548,14 +1549,17 @@ extern "C" void darwin_note_opened_file(FILE* f, const char* host_path, const ch
     // Also a Logs folder of the game's own under Application Support (Civilization VI 1.4.6:
     // ".../Firaxis Games/Sid Meier's Civilization VI/Logs/Net.log", Lua.log, ...), which is in the app's private
     // storage where the player cannot read it.
+    // And files there that are logs by their name: *.log, and eON's own (eon.txt: what it finds wrong with the OpenGL).
+    const size_t slash = p.rfind('/');
+    const std::string name = slash == std::string::npos ? p : p.substr(slash + 1);
+    const bool by_name = name == "eon.txt" || (name.size() > 4 && name.compare(name.size() - 4, 4, ".log") == 0);
     if (p.find("/Library/Logs/") == std::string::npos &&
-        (p.find("/Application Support/") == std::string::npos || p.find("/Logs/") == std::string::npos)) {
+        (p.find("/Application Support/") == std::string::npos || (!by_name && p.find("/Logs/") == std::string::npos))) {
         return;
     }
-    const size_t slash = p.rfind('/');
     std::lock_guard lock(g_game_log_mtx);
     auto [it, added] = g_game_logs.try_emplace(f);
-    it->second.name = slash == std::string::npos ? p : p.substr(slash + 1);
+    it->second.name = name;
     it->second.pending.clear();
     it->second.lines = 0;
     if (added) g_game_log_count.fetch_add(1, std::memory_order_release);
@@ -2380,6 +2384,7 @@ void register_darwin_symbols(
     // Palworld (0.1.60): looked up weakly, null. The same clock in this runtime (it also runs during sleep is the only
     // difference on Darwin; the game is not running then).
     reg("_mach_continuous_time", &darwin_game_mach_absolute_time);
+    reg("_mach_wait_until", &darwin_mach_wait_until);
     reg("_mach_timebase_info", &darwin_mach_timebase_info);
     reg("_clock_gettime", &darwin_game_clock_gettime);
     reg("_clock_getres", &darwin_clock_getres);

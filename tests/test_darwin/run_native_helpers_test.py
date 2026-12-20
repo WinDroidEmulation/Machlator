@@ -6,6 +6,7 @@
   vsync_pacer_test        runtime/frameworks/vsync_pacer.hpp: display link ticks on the panel's refreshes
   thread_placement_test   runtime/darwin/thread_placement_logic.hpp: cores and clock for the frame threads
   wake_chain_test         runtime/darwin/darwin_sync.cpp: who wakes a semaphore's sleepers, under load
+  cond_var_test           runtime/darwin/darwin_sync.cpp: the game's condition variables, no signal lost
 
 None needs a game or the rest of the runtime. Without a phone on adb the tests are only built (the build itself
 checks that they compile for arm64); the sources also run on a Linux PC:
@@ -29,7 +30,8 @@ WORK = ROOT / "work" / "native_helpers_test"
 sys.path.insert(0, str(ROOT / "tools"))
 import toolchain  # noqa: E402
 
-TESTS = ["fork_in_place_test", "steam_sem_compat_test", "vsync_pacer_test", "thread_placement_test", "wake_chain_test"]
+TESTS = ["fork_in_place_test", "steam_sem_compat_test", "vsync_pacer_test", "thread_placement_test", "wake_chain_test",
+         "cond_var_test"]
 
 
 def run(cmd: list[str | Path]) -> None:

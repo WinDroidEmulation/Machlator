@@ -89,7 +89,7 @@ def make_app() -> Path:
     board.mkdir(parents=True)
     make_code_storyboard(app / "Contents" / "Resources" / "Client.storyboardc")
     (app / "Contents" / "Info.plist").write_bytes(plistlib.dumps({
-        "CFBundleExecutable": "game", "NSPrincipalClass": "NSApplication", "NSMainStoryboardFile": "Main"}))
+        "CFBundleExecutable": "game", "NSPrincipalClass": "GameApplication", "NSMainStoryboardFile": "Main"}))
     window, client, login = "NSWindowController-B8D-0N-5wS", "NSViewController-XfG-lQ-9wD", "NSViewController-L0g-In-pnl"
     client_view, login_view = "XfG-lQ-9wD-view-m2S-Jp-Qdl", "L0g-In-pnl-view-v1W-aa-Bcd"
     (board / "Info.plist").write_bytes(plistlib.dumps({

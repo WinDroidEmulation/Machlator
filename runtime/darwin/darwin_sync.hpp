@@ -18,6 +18,8 @@
 // set_legacy_sync(true) (launcher debug mode "Runtime A/B", set by the runner before any game thread exists) puts
 // dispatch semaphores, Mach semaphores and os_unfair_lock back on the code paths used before stage 2.
 
+#include <pthread.h>
+
 #include <atomic>
 #include <cstdint>
 #include <ctime>
@@ -117,6 +119,39 @@ private:
     unsigned kind() const noexcept { return static_cast<unsigned>(kind_.load(std::memory_order_relaxed)); }
 };
 
+// The condition variable behind the game's pthread_cond_t (0.5.14). Bionic's puts every waiter to sleep at once, and every
+// signal to it is a system call of the thread that signals. A game that hands its render thread work in small pieces
+// (The Witcher: 10 000 waits a second, each some 50 us) spent half of its main thread's time on those. This one is made
+// as bionic's is, a number every signal changes, with two differences: a thread whose waits are short on the whole stays
+// awake for up to 100 us, its core standing still, as FutexSemaphore's waiters do; and a signal with nobody asleep is one
+// atomic operation.
+//   state_ = number (high half, the futex word) | sleepers (low half). A signal is one fetch_add and, with sleepers,
+//   FUTEX_WAKE on the address: it does not look at the object again, which the woken thread may have destroyed.
+//   A waiter reads the number while it still holds the mutex, so no signal after that is missed.
+class CondVar {
+public:
+    CondVar() = default;
+    CondVar(const CondVar&) = delete;
+    CondVar& operator=(const CondVar&) = delete;
+
+    // `deadline` is absolute on `clock` (CLOCK_REALTIME or CLOCK_MONOTONIC); null: none. 0, ETIMEDOUT, EINVAL for a
+    // deadline that is no time, or what unlocking the mutex gave. May return 0 without a signal, as POSIX allows.
+    int wait(pthread_mutex_t* m, clockid_t clock, const timespec* deadline) noexcept;
+    void signal() noexcept { wake(1); }
+    void broadcast() noexcept { wake(INT32_MAX); }
+
+    // From a pool whose memory is used for these only: a thread on its way out of a wait still takes itself off the
+    // sleepers after another one has destroyed the variable (allowed right after a broadcast). The state goes on.
+    static CondVar* take();
+    static void give_back(CondVar* c);
+
+private:
+    void wake(int count) noexcept;
+    uint32_t* futex_word() noexcept { return reinterpret_cast<uint32_t*>(&state_) + 1; }  // little endian
+
+    std::atomic<uint64_t> state_{0};
+};
+
 // os_unfair_lock. `word` is the game's 32-bit lock (OS_UNFAIR_LOCK_INIT = 0). Flags: OS_UNFAIR_LOCK_ADAPTIVE_SPIN
 // (0x40000) gets the long adaptive spin, no flag a short one; OS_UNFAIR_LOCK_DATA_SYNCHRONIZATION (0x10000) is a
 // kernel scheduling hint with no Linux equivalent. Each distinct flags value is logged once with its caller.
@@ -143,8 +178,19 @@ struct SemStats {
     static constexpr int kLengths = 7;
     uint64_t length[kLengths] = {};  // slow waits by their length: under 5, 15, 40, 100, 300, 1000 us, longer
 };
+struct CondStats {
+    uint64_t waits = 0;       // pthread_cond_wait and its timed forms
+    uint64_t stayed = 0;      // of them, those that stayed awake for a while
+    uint64_t stay_hits = 0;   // ... and were signalled in that time
+    uint64_t stay_ns = 0;     // the time they stood still
+    uint64_t sleeps = 0;      // FUTEX_WAIT calls
+    uint64_t signals = 0;     // signals and broadcasts
+    uint64_t wake_calls = 0;  // of them, those that made a system call
+    uint64_t lock_waits = 0;  // the mutex was still held when a waiter came back, and it slept for it
+};
 struct SyncStats {
     SemStats sem[3];               // indexed by SemKind
+    CondStats cond;
     uint64_t lock_contended = 0;   // os_unfair_lock acquisitions that missed the first CAS
     uint64_t lock_spin_hits = 0;   // of those, acquired while spinning
     uint64_t lock_sleeps = 0;      // FUTEX_WAIT calls

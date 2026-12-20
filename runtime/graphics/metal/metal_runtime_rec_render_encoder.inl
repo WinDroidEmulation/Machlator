@@ -611,6 +611,33 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
         }
     }
     const uint32_t n_color = sig.color_count();
+    VkRect2D drawn{{0, 0}, area};  // what the pass draws of its attachments
+    enc->split = false;
+    if (g_split_pass.width != 0 && ext.width == g_split_pass.width && ext.height == g_split_pass.height && !partial_area &&
+        !parallel && !swap_tex && n_color == 1 && catts[0] && da && dsv != VK_NULL_HANDLE) {
+        const MlrMTLTexture* t = catts[0]->texture;
+        if (t && t->mtl_pixel_format == g_split_pass.color_format && t->mipmap_level_count == g_split_pass.mips &&
+            catts[0]->level == 0 && catts[0]->load_action == 1 && da->load_action == 1 && !catts[0]->resolve_texture) {
+            PassPart part;
+            {
+                std::lock_guard lock(g_split_mtx);
+                part = g_split_history.next(reinterpret_cast<uint64_t>(t->vk_img.image),
+                                            g_present_count.load(std::memory_order_relaxed));
+            }
+            if (part != PassPart::Whole) {
+                const PartRect r = part_rect(part, ext.width, ext.height);
+                drawn = {{r.x, r.y}, {r.w, r.h}};
+                enc->split = true;
+                enc->split_sc = drawn;
+                static std::atomic<uint32_t> s_split{0};
+                const uint32_t n = s_split.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n == 1 || (n & (n - 1)) == 0) {
+                    MLR_LOGI(kTag, "Pass into texture id=0x%llx (%ux%u) drawn by halves: %u so far",
+                             static_cast<unsigned long long>(t->gpu_id), ext.width, ext.height, n);
+                }
+            }
+        }
+    }
     // Framebuffer fetch ([[color(n)]] read in a fragment shader): once a pipeline that reads its colour attachments
     // was created, every pass with colour attachments is made a fetch pass (its colour attachments are also its input
     // attachments, GENERAL layout), so pipelines with and without fetch draw into the same passes. Each colour
@@ -1124,7 +1151,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
     VkRenderPassBeginInfo rpbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
     rpbi.renderPass = rp;
     rpbi.framebuffer = enc->active_fb;
-    rpbi.renderArea = {{0, 0}, area};
+    rpbi.renderArea = drawn;
     rpbi.clearValueCount = static_cast<uint32_t>(clears.size());
     rpbi.pClearValues = clears.data();
     vis_pool_begin_locked(enc, cb);  // occlusion queries: reset outside the pass
@@ -1153,7 +1180,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
     // Flip viewport Y (Vulkan 1.1+ negative height) so Metal top-left NDC matches Vulkan.
     VkViewport vp{0.0f, static_cast<float>(ext.height), static_cast<float>(ext.width),
                   -static_cast<float>(ext.height), 0.0f, 1.0f};
-    VkRect2D sc{{0, 0}, area};
+    VkRect2D sc = drawn;
     enc->cur_vp = vp;
     enc->cur_sc = sc;
     enc->ubo_pushed.valid = false;  // nothing of this encoder is in set kUboSet yet (command buffers are pooled)
@@ -1287,6 +1314,12 @@ void enc_set_scissor(MlrMTLRenderCommandEncoder* enc, objc::SEL, MTLScissorRect 
     if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE) return;
     VkRect2D r{{static_cast<int32_t>(sr.x), static_cast<int32_t>(sr.y)},
                {static_cast<uint32_t>(sr.width), static_cast<uint32_t>(sr.height)}};
+    if (enc->split) {
+        const VkRect2D& to = enc->split_sc;
+        const PartRect c = cut_rect({r.offset.x, r.offset.y, r.extent.width, r.extent.height},
+                                    {to.offset.x, to.offset.y, to.extent.width, to.extent.height});
+        r = {{c.x, c.y}, {c.w, c.h}};
+    }
     if (std::memcmp(&enc->cur_sc, &r, sizeof(r)) == 0) return;  // see enc_set_viewport
     enc->cur_sc = r;
     if (!legacy_record_paths()) {  // R5: recorded by the next draw (apply_raster_state_locked)

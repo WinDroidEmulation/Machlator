@@ -15,6 +15,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -29,6 +30,7 @@
 #include "gl_api.hpp"
 #include "gl_frames.hpp"
 #include "gl_host.hpp"
+#include "gl_selftest.hpp"
 
 namespace machlator::gfx::gl {
 namespace {
@@ -130,6 +132,7 @@ struct Context {
     uint32_t failed_w = 0, failed_h = 0;  // the size no pbuffer could be made for (not tried again)
     uint32_t drawable_serial = 0;         // bumped by setView: and each new pbuffer: the presenter is made again
     bool bound = false;
+    bool errors_reported = false;  // report_gl_errors was called
     pthread_t bound_thread{};
     EGLSurface bound_surface = nullptr;  // what is current with it on bound_thread
     int32_t swap_interval = 1;
@@ -229,21 +232,36 @@ int32_t describe(const PixelFormat* pf, int32_t attr) {
 
 // --- contexts ---------------------------------------------------------------------------------------------------------
 
-EGLConfig choose_config(const Egl* e, const PixelFormat* pf) {
-    const EGLint attrs[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
-                            EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, pf->alpha > 0 ? 8 : 0,
-                            EGL_DEPTH_SIZE, pf->depth, EGL_STENCIL_SIZE, pf->stencil,
-                            EGL_SAMPLE_BUFFERS, pf->samples > 0 ? 1 : 0, EGL_SAMPLES, pf->samples, EGL_NONE};
-    EGLConfig cfg = nullptr;
-    EGLint n = 0;
-    if (!e->ChooseConfig(e->dpy, attrs, &cfg, 1, &n) || n < 1) return nullptr;
-    return cfg;
+// The errors the host GL raises and the messages of shaders it does not compile, into the log: the game sees them too,
+// but rarely says so. MACHLATOR_GL_ERRORS=0 turns it off. Any thread of the driver may call this.
+void on_gl_message(GLenum source, GLenum type, GLuint, GLenum, GLsizei len, const char* text, const void*) {
+    constexpr uint32_t kMost = 80;
+    static std::atomic<uint32_t> s_logged{0};
+    if (type != GL_DEBUG_TYPE_ERROR || !text || s_logged.load(std::memory_order_relaxed) >= kMost) return;
+    const uint32_t n = s_logged.fetch_add(1, std::memory_order_relaxed);
+    if (n >= kMost) return;
+    const int size = len >= 0 ? static_cast<int>(len) : static_cast<int>(std::strlen(text));
+    MLR_LOGW(kTag, "OpenGL %s: %.*s%s", source == GL_DEBUG_SOURCE_SHADER_COMPILER ? "shader compiler" : "error",
+             std::min(size, 900), text, n + 1 == kMost ? " (no more of these are logged)" : "");
+}
+
+// On the thread that has the context current, once per context.
+void report_gl_errors(const Egl* e) {
+    static const bool s_off = [] {
+        const char* v = std::getenv("MACHLATOR_GL_ERRORS");
+        return v && std::strcmp(v, "0") == 0;
+    }();
+    if (s_off || !e->DebugMessageCallback || !e->DebugMessageControl) return;
+    e->DebugMessageControl(GL_DONT_CARE, GL_DONT_CARE, GL_DONT_CARE, 0, nullptr, 0);
+    e->DebugMessageControl(GL_DONT_CARE, GL_DEBUG_TYPE_ERROR, GL_DONT_CARE, 0, nullptr, 1);
+    e->DebugMessageCallback(&on_gl_message, nullptr);
+    e->Enable(GL_DEBUG_OUTPUT);
 }
 
 Context* new_context(PixelFormat* pf, Context* share, CGLError& err) {
     const Egl* e = egl();
     if (!e) return err = kCGLBadAlloc, nullptr;
-    EGLConfig cfg = choose_config(e, pf);
+    EGLConfig cfg = choose_config(e, pf->alpha > 0, pf->depth, pf->stencil, pf->samples);
     if (!cfg) {
         MLR_LOGE(kTag, "No EGL config for the pixel format (depth %d stencil %d samples %d)", pf->depth, pf->stencil,
                  pf->samples);
@@ -273,7 +291,13 @@ Context* new_context(PixelFormat* pf, Context* share, CGLError& err) {
     pf->refs.fetch_add(1, std::memory_order_relaxed);
     c->config = cfg;
     c->egl_context = ctx;
-    MLR_LOGI(kTag, "Context %p: %s%s", static_cast<void*>(c), pf->core() ? "4.1 core" : "compatibility",
+    EGLint bits[4] = {};
+    e->GetConfigAttrib(e->dpy, cfg, EGL_RED_SIZE, &bits[0]);
+    e->GetConfigAttrib(e->dpy, cfg, EGL_GREEN_SIZE, &bits[1]);
+    e->GetConfigAttrib(e->dpy, cfg, EGL_BLUE_SIZE, &bits[2]);
+    e->GetConfigAttrib(e->dpy, cfg, EGL_ALPHA_SIZE, &bits[3]);
+    MLR_LOGI(kTag, "Context %p: %s, color bits %d %d %d %d%s", static_cast<void*>(c),
+             pf->core() ? "4.1 core" : "compatibility", bits[0], bits[1], bits[2], bits[3],
              share ? ", sharing objects with another" : "");
     err = kCGLNoError;
     return c;
@@ -376,6 +400,8 @@ CGLError make_current(Context* c) {
         c->bound = true;
         c->bound_thread = pthread_self();
         c->bound_surface = surface;
+        if (!std::exchange(c->errors_reported, true)) report_gl_errors(e);
+        if (surface) name_only_buffer(e);
         pthread_setspecific(g_thread_key, c);
     } else {
         pthread_setspecific(g_thread_key, nullptr);
@@ -629,12 +655,47 @@ bool make_presenter(Context* c, void* view, uint32_t w, uint32_t h, uint32_t ser
 
     VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     if (vkCreateFence(g_vk->device(), &fci, nullptr, &p.fence) != VK_SUCCESS) return fail("no fence");
+    static std::atomic<bool> s_tested{false};
+    if (!s_tested.exchange(true)) {
+        const SelfTest t = run_self_test(e);
+        if (!e->MakeCurrent(e->dpy, c->bound_surface, c->bound_surface, c->egl_context)) {
+            return fail("the context could not be made current again");
+        }
+        MLR_LOGI(kTag, "OpenGL self-test %s: %s", t.ok ? "passed" : "FAILED", t.text.c_str());
+    }
     MLR_LOGI(kTag, "Context %p: frames go to a %u-image swapchain %ux%u on the layer %p of view %p, %s",
              static_cast<void*>(c), p.count, w, h, layer, view,
              p.way == FrameWay::kDmaBuf     ? "through dma-bufs"
              : p.way == FrameWay::kMemoryFd ? "through shared memory (the driver has no dma-bufs)"
                                             : "read back by the CPU (slower: the driver shares no memory with OpenGL)");
     return true;
+}
+
+// What the game drew and what the shown image holds, at a few frames: a black screen whose frames come regularly is
+// either the game's drawing or the way to the screen, and nothing else in the log tells which (The Witcher, log
+// 2026-12-19 172656). Over once a picture was seen. Framebuffer 0 is bound for reading; the frame is finished.
+void log_frame_look(const Egl* e, Context* c, uint32_t n, const LinearImage& shown, uint32_t w, uint32_t h) {
+    static std::atomic<bool> s_seen{false};
+    if (s_seen.load(std::memory_order_relaxed) || !can_read_back(e)) return;
+    if (n != 30 && n != 150 && n != 600 && (n == 0 || n % 1800 != 0)) return;
+    std::vector<uint8_t> frame(size_t{w} * h * 4);
+    LinearImage copy;
+    copy.pixels = frame.data();
+    copy.pitch = uint64_t{w} * 4;
+    read_back_frame(e, copy, w, h);
+    const FrameLook drawn = look_at(frame.data(), copy.pitch, w, h);
+    char arrived[96] = "its memory is not visible here";
+    bool dark = false;
+    if (shown.pixels) {
+        const FrameLook l = look_at(shown.pixels, shown.pitch, w, h);
+        std::snprintf(arrived, sizeof(arrived), "%u.%u %% lit, mean color %u %u %u %u", l.lit / 10, l.lit % 10, l.mean[0],
+                      l.mean[1], l.mean[2], l.mean[3]);
+        dark = drawn.lit > 0 && l.lit == 0;
+    }
+    MLR_LOGI(kTag, "Context %p: frame %u as the game drew it: %u.%u %% lit, mean color %u %u %u %u | in the image that is "
+             "shown: %s%s", static_cast<void*>(c), n, drawn.lit / 10, drawn.lit % 10, drawn.mean[0], drawn.mean[1],
+             drawn.mean[2], drawn.mean[3], arrived, dark ? " -- LOST on the way" : "");
+    if (drawn.lit > 0 && !dark) s_seen.store(true, std::memory_order_relaxed);
 }
 
 // Framebuffer 0 into the next swapchain image, then the present. On the thread that has `c` current.
@@ -700,18 +761,19 @@ void present(Context* c) {
         if (scissor) e->Enable(GL_SCISSOR_TEST);
         e->BindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(draw_fb));
     }
-    e->ReadBuffer(static_cast<GLenum>(read_buffer));
-    e->BindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(read_fb));
     // The image is complete before the present reads it.
     if (p.way != FrameWay::kReadBack) e->Finish();
+    static std::atomic<uint32_t> s_frames{0};
+    const uint32_t n = s_frames.fetch_add(1, std::memory_order_relaxed);
+    log_frame_look(e, c, n, p.linear[idx], width, height);
+    e->ReadBuffer(static_cast<GLenum>(read_buffer));
+    e->BindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(read_fb));
 
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pi.swapchainCount = 1;
     pi.pSwapchains = &p.swapchain;
     pi.pImageIndices = &idx;
     const VkResult pr = vkd<PFN_vkQueuePresentKHR>("vkQueuePresentKHR")(g_vk->graphics_queue(), &pi);
-    static std::atomic<uint32_t> s_frames{0};
-    const uint32_t n = s_frames.fetch_add(1, std::memory_order_relaxed);
     if (n < 3 || pr < 0) {
         MLR_LOGI(kTag, "Context %p: frame %u presented (image %u, VkResult %d)", static_cast<void*>(c), n, idx,
                  static_cast<int>(pr));

@@ -850,7 +850,13 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
              "_NSWindowDidChangeScreenProfileNotification", "_NSBackingPropertyOldScaleFactorKey",
              "_NSBackingPropertyOldColorSpaceKey", "_NSDeviceRGBColorSpace", "_NSFilenamesPboardType",
              "_NSWorkspaceActiveSpaceDidChangeNotification", "_NSWorkspaceSessionDidBecomeActiveNotification",
-             "_NSWorkspaceSessionDidResignActiveNotification"}) {
+             "_NSWorkspaceSessionDidResignActiveNotification",
+             // No Man's Sky asks for the first with a nil name otherwise, i.e. for EVERY notification of the application, and
+             // shuts its engine down on each.
+             "_NSApplicationWillTerminateNotification", "_NSWindowWillBeginSheetNotification",
+             "_NSWindowDidEndSheetNotification", "_NSWorkspaceDidActivateApplicationNotification",
+             "_NSWorkspaceDidDeactivateApplicationNotification",
+             "_NSTextInputContextKeyboardSelectionDidChangeNotification"}) {
         reg_ak(s, new void*(framework_string_constant(s + 1)));
     }
     reg_ak("_NSRectFill", +[](double, double, double, double) {});

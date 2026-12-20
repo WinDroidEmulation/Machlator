@@ -442,18 +442,30 @@ internal object PicturePage {
         }
     }
 
+    /** The whole screen or the launcher's ratio (user, 2026-12-19: the ratios themselves are the launcher's only). */
+    @Suppress("UNUSED_PARAMETER")
     private fun widescreen(h: OverlayHost, item: OverlayItem) {
         val live = h.live
-        h.selectRow(tr("Aspect ratio", "Соотношение сторон", "Співвідношення сторін"),
-            tr("The height stays, the width follows. Screen: the phone's or tablet's own shape, no black bars.",
-                "Высота остаётся, ширина следует соотношению. «Экран»: пропорции телефона или планшета, без чёрных полос.",
-                "Висота залишається, ширина йде за співвідношенням. «Екран»: пропорції телефона чи планшета, без чорних смуг."),
-            LiveSettings.ASPECT_LABELS, live.aspectMode, tag = h.tagOf(item)) { i ->
-            h.onAspect(i)
-            live.aspectMode = i
+        h.switchRow(tr("Full screen", "На весь экран", "На весь екран"),
+            tr("No black bars. A game that follows its screen's size shows more of the picture; another one is enlarged until it covers the screen.",
+                "Без чёрных полос. Игра, которая подстраивается под размер экрана, покажет больше; остальные увеличатся, пока не закроют экран.",
+                "Без чорних смуг. Гра, яка підлаштовується під розмір екрана, покаже більше; інші збільшаться, доки не закриють екран."),
+            live.widescreen) { on ->
+            live.aspectMode = ScreenShape.forFullScreen(on, h.facts.launchedAspect)
+            h.onAspect(live.aspectMode)
             h.save()
-            // The spatial upscaler's sizes follow the new shape.
-            if (OverlayModel.spatialUpscalers(h.facts)) h.rebuild()
+            h.rebuild()  // the choice below, and the spatial upscaler's sizes, which follow the new shape
+        }
+        if (!live.widescreen) return
+        h.selectRow(tr("If the game keeps its shape", "Если игра не подстроилась", "Якщо гра не підлаштувалася"),
+            tr("Cut edges: right proportions, but the top and bottom of the picture, with what the game shows there, are lost. Stretch: everything is seen, but wider than it should be.",
+                "«Обрезать края»: пропорции верные, но верх и низ картинки вместе с тем, что там показывает игра, не видны. «Растянуть»: видно всё, но картинка шире, чем должна быть.",
+                "«Обрізати краї»: пропорції правильні, але верх і низ картинки разом із тим, що там показує гра, не видно. «Розтягнути»: видно все, але картинка ширша, ніж має бути."),
+            listOf(tr("Cut edges", "Обрезать края", "Обрізати краї"), tr("Stretch", "Растянуть", "Розтягнути")),
+            if (live.fullScreenStretch) 1 else 0) { i ->
+            live.fullScreenStretch = i == 1
+            MachlatorJni.nativeSetScreenFill(ScreenShape.fill(live.aspectMode, live.fullScreenStretch))
+            h.save()
         }
     }
 }

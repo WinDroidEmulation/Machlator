@@ -601,14 +601,18 @@ class MainActivity : Activity() {
     private fun gameRootPath(): String = game.dataRoot.trim()
 
     /** A runtime switch the debug variables window offers: the line it puts in the variables field, and what it does. */
-    private class RuntimeSwitch(val name: String, val value: String, val hint: String)
+    // Every variable a player is asked to set for a test belongs in this window, so that nobody types it by hand (owner,
+    // 2026-12-19): a new MACHLATOR_* on/off variable of the runtime gets its line in runtimeSwitches() with the same change.
+    // What the runtime does by itself is [onByDefault]: its box is ticked, and taking the tick out writes the line that
+    // turns it off (owner, 2026-12-20: before, a tick turned such a thing off).
+    private class RuntimeSwitch(val name: String, val value: String, val hint: String, val onByDefault: Boolean = false)
 
     private fun runtimeSwitches(): List<Pair<String, List<RuntimeSwitch>>> = listOf(
         tr("Saves", "Сохранения", "Збереження") to listOf(
             RuntimeSwitch("MACHLATOR_CLOUD_SAVES", "off", tr(
-                "Turns off the download of the game's Steam Cloud saves before a start with Steam (on by default).",
-                "Выключает скачивание сохранений игры из Steam Cloud перед запуском через Steam (по умолчанию включено).",
-                "Вимикає завантаження збережень гри зі Steam Cloud перед запуском через Steam (типово увімкнено)."))),
+                "On by default: the game's Steam Cloud saves are downloaded before a start with Steam. Untick to leave them alone.",
+                "По умолчанию включено: перед запуском через Steam скачиваются сохранения игры из Steam Cloud. Снимите галочку, чтобы их не трогать.",
+                "Типово увімкнено: перед запуском через Steam завантажуються збереження гри зі Steam Cloud. Зніміть позначку, щоб їх не чіпати."), onByDefault = true)),
         tr("Shaders", "Шейдеры", "Шейдери") to listOf(
             RuntimeSwitch("MACHLATOR_SHADER_AUDIT", "1", tr(
                 "The shader translator's warnings in the log, and each such shader's AIR and SPIR-V in the dump folder.",
@@ -627,6 +631,10 @@ class MainActivity : Activity() {
                 "Вычислительные задачи игры идут строго одна за другой, как раньше, даже там, где игра разрешает выполнять их одновременно. Если картинка мерцает или в ней шум, включите для сравнения.",
                 "Обчислювальні завдання гри йдуть суворо одне за одним, як раніше, навіть там, де гра дозволяє виконувати їх одночасно. Якщо картинка мерехтить або в ній шум, увімкніть для порівняння."))),
         tr("Picture checks", "Проверка картинки", "Перевірка картинки") to listOf(
+            RuntimeSwitch("MACHLATOR_SPLIT_PASS", "0", tr(
+                "On by default. No Man's Sky: the map its reflections and ambient light come from is drawn by halves, one per frame, which is faster. Untick to draw it whole in every frame, as the game asks, and compare reflections and speed.",
+                "По умолчанию включено. No Man's Sky: карта, из которой берутся отражения и рассеянный свет, рисуется по половине за кадр, это быстрее. Снимите галочку, чтобы она рисовалась целиком в каждом кадре, как просит игра, и сравните отражения и скорость.",
+                "Типово увімкнено. No Man's Sky: карта, з якої беруться відображення й розсіяне світло, малюється по половині за кадр, це швидше. Зніміть позначку, щоб вона малювалася цілком у кожному кадрі, як просить гра, і порівняйте відображення й швидкість."), onByDefault = true),
             RuntimeSwitch("MACHLATOR_BINDLESS_FALLBACK", "magenta", tr(
                 "Textures the game samples but never gave show magenta instead of black.",
                 "Текстуры, которые игра читает, но не передала, видны пурпурными, а не чёрными.",
@@ -645,9 +653,9 @@ class MainActivity : Activity() {
                 "Змішування вимкнено: малювання з альфою 0 однаково видно."))),
         tr("Memory", "Память", "Пам'ять") to listOf(
             RuntimeSwitch(RuntimeVars.DRIVER_HEAP, "0", tr(
-                "Turns off our fast allocator for Turnip's small memory blocks, which is on by default and builds shaders and pipelines faster. Tick it if the game crashes, to compare. No effect on Qualcomm's driver: it always uses Android's own.",
-                "Выключает наш быстрый распределитель мелких блоков памяти для Turnip: по умолчанию он включён и ускоряет сборку шейдеров и пайплайнов. Отметьте для сравнения, если игра вылетает. На драйвер Qualcomm не влияет: он всегда берёт память у системы.",
-                "Вимикає наш швидкий розподілювач дрібних блоків пам'яті для Turnip: типово він увімкнений і пришвидшує збирання шейдерів і пайплайнів. Позначте для порівняння, якщо гра вилітає. На драйвер Qualcomm не впливає: він завжди бере пам'ять у системи.")),
+                "On by default: our fast allocator for Turnip's small memory blocks, which builds shaders and pipelines faster. Untick it if the game crashes, to compare. No effect on Qualcomm's driver: it always uses Android's own.",
+                "По умолчанию включено: наш быстрый распределитель мелких блоков памяти для Turnip, он ускоряет сборку шейдеров и пайплайнов. Снимите галочку для сравнения, если игра вылетает. На драйвер Qualcomm не влияет: он всегда берёт память у системы.",
+                "Типово увімкнено: наш швидкий розподілювач дрібних блоків пам'яті для Turnip, він пришвидшує збирання шейдерів і пайплайнів. Зніміть позначку для порівняння, якщо гра вилітає. На драйвер Qualcomm не впливає: він завжди бере пам'ять у системи."), onByDefault = true),
             RuntimeSwitch("MACHLATOR_HEAP_SCAN", "1", tr(
                 "Every ~30 s logs how much of the game's placement heaps holds data (which parts could stay without memory). Costs a short pause each time.",
                 "Примерно раз в 30 с пишет в лог, какая часть куч размещения игры заполнена данными (какие части могли бы обойтись без памяти). Каждый раз даёт короткую паузу.",
@@ -656,6 +664,10 @@ class MainActivity : Activity() {
                 "Experimental: the game's placement heaps get memory only where it puts its buffers and textures or first writes (textures laid over each other share it, as on a Mac), not their whole size at once (sparse binding; Turnip). Meant for games that reserve far more than they use (Assassin's Creed Shadows); what only the GPU writes elsewhere in a heap is lost.",
                 "Экспериментально: кучи размещения игры получают память только там, где игра кладёт свои буферы и текстуры или впервые пишет (наложенные друг на друга текстуры делят её, как на Mac), а не сразу на весь размер (sparse; Turnip). Для игр, которые резервируют гораздо больше, чем используют (Assassin's Creed Shadows); то, что пишет в другие места кучи только видеокарта, теряется.",
                 "Експериментально: купи розміщення гри отримують пам'ять лише там, де гра кладе свої буфери й текстури або вперше пише (накладені одна на одну текстури ділять її, як на Mac), а не одразу на весь розмір (sparse; Turnip). Для ігор, які резервують набагато більше, ніж використовують (Assassin's Creed Shadows); те, що пише в інші місця купи лише відеокарта, втрачається.")),
+            RuntimeSwitch("MACHLATOR_SPARSE_KEEP", "1", tr(
+                "Only with MACHLATOR_SPARSE_HEAPS: memory a heap once got stays until the heap is gone, as before. Takes more memory; to compare when the picture is wrong.",
+                "Только вместе с MACHLATOR_SPARSE_HEAPS: память, которую куча однажды получила, остаётся у неё до удаления, как раньше. Занимает больше памяти; для сравнения, если картинка неправильная.",
+                "Лише разом з MACHLATOR_SPARSE_HEAPS: пам'ять, яку купа одного разу отримала, лишається в неї до видалення, як раніше. Займає більше пам'яті; для порівняння, якщо картинка неправильна.")),
             RuntimeSwitch("MACHLATOR_SPARSE_SYNC", "1", tr(
                 "Only with MACHLATOR_SPARSE_HEAPS: every change of the game's memory waits until the graphics chip has finished its work. Slower; a test for games that end with a hung graphics chip.",
                 "Только вместе с MACHLATOR_SPARSE_HEAPS: каждое изменение памяти игры ждёт, пока видеокарта закончит свою работу. Медленнее; проверка для игр, которые вылетают из-за зависания видеокарты.",
@@ -663,16 +675,40 @@ class MainActivity : Activity() {
             // This game has a switch of its own for it (memoryProfilePanel).
             .filter { it.name != RuntimeVars.SPARSE_HEAPS || !GameProfiles.hasMemoryProfile(game.bundleId) },
         tr("Processor", "Процессор", "Процесор") to listOf(
+            RuntimeSwitch("MACHLATOR_FSR4_NPU_LOG", "2", tr(
+                "FSR 4 Lite on the NPU: all messages of Qualcomm's library go to the log, not only its warnings. For when FSR 4 Lite does not start on the NPU.",
+                "FSR 4 Lite на NPU: в лог идут все сообщения библиотеки Qualcomm, а не только предупреждения. Если FSR 4 Lite на NPU не включается.",
+                "FSR 4 Lite на NPU: у лог ідуть усі повідомлення бібліотеки Qualcomm, а не лише попередження. Якщо FSR 4 Lite на NPU не вмикається.")),
             RuntimeSwitch("MACHLATOR_CLOCK_SPIN", "1", tr(
                 "A game thread that waits for the next frame by reading the clock over and over keeps a core busy, as before; without this it sleeps in short steps. To compare load and smoothness.",
                 "Поток игры, который ждёт следующего кадра, непрерывно спрашивая время, занимает ядро целиком, как раньше; без этого он спит короткими шагами. Чтобы сравнить нагрузку и плавность.",
                 "Потік гри, який чекає на наступний кадр, безперервно питаючи час, займає ядро повністю, як раніше; без цього він спить короткими кроками. Щоб порівняти навантаження й плавність."))),
         "OpenGL" to listOf(
+            RuntimeSwitch("MACHLATOR_GL_ERRORS", "0", tr(
+                "On by default: OpenGL errors go to the log. Untick to see whether collecting them costs speed.",
+                "По умолчанию включено: ошибки OpenGL пишутся в лог. Снимите галочку, чтобы проверить, не замедляет ли это игру.",
+                "Типово увімкнено: помилки OpenGL пишуться в лог. Зніміть позначку, щоб перевірити, чи не сповільнює це гру."), onByDefault = true),
+            RuntimeSwitch("ZINK_DEBUG", "noshobj,nobgc", tr(
+                "OpenGL games: the driver builds a new pipeline whole before the first draw with it, not from separate shaders while the game goes on. New things can appear with a short stop. For games where the graphics chip hangs while a world loads (The Witcher), to compare.",
+                "Для игр на OpenGL: драйвер собирает новый пайплайн целиком до первой отрисовки, а не рисует отдельными шейдерами, пока идёт сборка. При появлении нового возможны короткие остановки. Для сравнения в играх, где видеокарта зависает при загрузке мира (The Witcher).",
+                "Для ігор на OpenGL: драйвер збирає новий пайплайн повністю до першого малювання, а не малює окремими шейдерами, поки триває збирання. Під час появи нового можливі короткі зупинки. Для порівняння в іграх, де відеокарта зависає під час завантаження світу (The Witcher).")),
             RuntimeSwitch("MACHLATOR_GL_PROBE", "1", tr(
                 "A few seconds after the start, makes an OpenGL context through Zink once and logs what it is (works with any game, also one without OpenGL).",
                 "Через несколько секунд после запуска один раз создаёт контекст OpenGL через Zink и пишет в лог, что получилось (работает с любой игрой, даже без OpenGL).",
                 "Через кілька секунд після запуску один раз створює контекст OpenGL через Zink і пише в лог, що вийшло (працює з будь-якою грою, навіть без OpenGL)."))),
         tr("Crashes", "Падения", "Падіння") to listOf(
+            RuntimeSwitch("MACHLATOR_ADDRESS_REPORT", "1", tr(
+                "When the graphics driver fails, the log says which picture or buffer it was reading, also one already freed. Without GPU breadcrumbs, whose extra waits can hide the fault. For games that end with a lost graphics device.",
+                "При сбое видеодрайвера лог называет картинку или буфер, которые он читал, в том числе уже удалённые. Без GPU breadcrumbs: их лишние ожидания могут скрыть сбой. Для игр, которые вылетают с потерей видеокарты.",
+                "Під час збою відеодрайвера лог називає картинку або буфер, які він читав, зокрема вже видалені. Без GPU breadcrumbs: їхні зайві очікування можуть приховати збій. Для ігор, які вилітають із втратою відеокарти.")),
+            RuntimeSwitch("MACHLATOR_INDIRECT_PLAIN", "1", tr(
+                "Turnip: draws whose size the graphics chip works out itself are given to it as they are, also empty ones, as before. The empty ones are the likely cause of a hung chip; only to compare.",
+                "Turnip: отрисовки, размер которых видеокарта считает сама, передаются ей как есть, даже пустые, как раньше. Пустые — вероятная причина зависания видеокарты; только для сравнения.",
+                "Turnip: малювання, розмір яких відеокарта обчислює сама, передаються їй як є, навіть порожні, як раніше. Порожні — імовірна причина зависання відеокарти; лише для порівняння.")),
+            RuntimeSwitch("MACHLATOR_SCHEDULED_LATE", "1", tr(
+                "A game that shows its frame right after handing it to the graphics chip waits for the chip's earlier work again, as before 0.5.17. Only to compare (Unity games, Lies of P).",
+                "Игра, которая показывает кадр сразу после отправки видеокарте, снова ждёт её предыдущую работу, как до 0.5.17. Только для сравнения (игры на Unity, Lies of P).",
+                "Гра, яка показує кадр одразу після надсилання відеокарті, знову чекає на її попередню роботу, як до 0.5.17. Лише для порівняння (ігри на Unity, Lies of P).")),
             RuntimeSwitch("MACHLATOR_TRACE_SIGNALS", "1", tr(
                 "Logs every fault the game's own handlers take (for games whose crash handler hangs).",
                 "Пишет в лог каждый сбой, который ловят обработчики самой игры (для игр, у которых зависает свой обработчик падений).",
@@ -685,6 +721,7 @@ class MainActivity : Activity() {
 
     private fun runtimeSwitchesLabel(): String {
         val set = LogStorage.parseEnvVars(envVarsText()).associate { it.substringBefore('=') to it.substringAfter('=') }
+        // Changed ones only: what is on by itself is named when the player turned it off ("DRIVER_HEAP=0").
         val on = runtimeSwitches().flatMap { it.second }.filter { it.name in set }
             .map { it.name.removePrefix("MACHLATOR_") + set[it.name].let { v -> if (v == "1") "" else "=$v" } }
         return if (on.isEmpty()) tr("Runtime switches: none", "Переключатели рантайма: нет", "Перемикачі рантайму: немає")
@@ -698,8 +735,10 @@ class MainActivity : Activity() {
         runtimeSwitches().forEachIndexed { i, (title, switches) ->
             list.addView(ui.label(title, Ui.ACCENT, top = if (i == 0) 0 else 14))
             for (s in switches) {
-                list.addView(ui.check("${s.name}=${s.value}", s.hint, set[s.name] == s.value) { on ->
-                    envVarsField.setText(RuntimeVars.with(envVarsField.text.toString(), s.name, if (on) s.value else null))
+                list.addView(ui.check(if (s.onByDefault) s.name else "${s.name}=${s.value}", s.hint,
+                    RuntimeVars.ticked(set[s.name], s.value, s.onByDefault)) { on ->
+                    envVarsField.setText(RuntimeVars.with(envVarsField.text.toString(), s.name,
+                        RuntimeVars.valueFor(on, s.value, s.onByDefault)))
                     label.text = runtimeSwitchesLabel()
                     savePrefs()
                 }, ui.full(View(this), 0))
@@ -974,25 +1013,28 @@ class MainActivity : Activity() {
         pic.addView(resolutionBtn, ui.full(View(this), 0))
         // The screen's shape the game gets (user, 2026-12-09; up to 0.2.44 a 16:9 / widescreen switch).
         pic.addView(ui.label(tr("Aspect ratio", "Соотношение сторон", "Співвідношення сторін")))
-        val (aspectSeg, setAspect) = ui.segmented(LiveSettings.ASPECT_LABELS, live.aspectMode) { i ->
-            live.aspectMode = i
+        val (aspectSeg, setAspect) = ui.segmented(LiveSettings.ASPECT_LABELS, ScreenShape.ORDER.indexOf(live.aspectMode)) { i ->
+            live.aspectMode = ScreenShape.ORDER[i]
             resolutionBtn.text = resolutionLabel()
             savePrefs()
             refreshStatus()
         }
         pic.addView(aspectSeg)
         pic.addView(ui.body(tr("The height stays the chosen render height, the width follows the ratio. Screen: the own " +
-            "proportions of this phone or tablet, the picture fills it without bars (a real view, not a stretch). Wider means more pixels " +
-            "and more GPU load. A game that does not support a ratio shows bars or stretches it. Also switchable in the game.",
+            "proportions of this phone or tablet, the picture fills it without bars: a real wider view where the game follows, " +
+            "where it keeps its own shape, enlarged with its edges cut off (or stretched, a choice in the game's panel). Wider means more pixels and more GPU load. With another ratio a game that " +
+            "does not support it shows bars. Full screen can also be switched in the game.",
             "Высота остаётся выбранной высотой рендера, ширина следует соотношению. «Экран» — пропорции самого телефона или планшета, " +
-            "картинка на весь экран без полос (настоящий обзор, не растяжение). Шире — больше пикселей и нагрузка на " +
-            "GPU. Игра, которая не поддерживает соотношение, покажет полосы или растянет. Переключается и в игре.",
+            "картинка на весь экран без полос: если игра подстраивается — настоящий широкий обзор, если нет — увеличится, и края обрежутся (или растянется, по выбору в панели игры). " +
+            "Шире — больше пикселей и нагрузка на GPU. При другом соотношении игра, которая его не поддерживает, покажет " +
+            "полосы. «На весь экран» переключается и в игре.",
             "Висота залишається вибраною висотою рендера, ширина йде за співвідношенням. «Екран» — пропорції самого " +
-            "телефона чи планшета, картинка на весь екран без смуг (справжній огляд, не розтягування). Ширше — більше пікселів і " +
-            "навантаження на GPU. Гра, яка не підтримує співвідношення, покаже смуги або розтягне. Перемикається і в грі."),
+            "телефона чи планшета, картинка на весь екран без смуг: якщо гра підлаштовується — справжній широкий огляд, якщо ні — " +
+            "збільшиться, і краї обріжуться (або розтягнеться, на вибір у панелі гри). Ширше — більше пікселів і навантаження на GPU. За іншого співвідношення гра, яка його не підтримує, " +
+            "покаже смуги. «На весь екран» перемикається і в грі."),
             Ui.DIM, 11f))
         liveSync += {
-            setAspect(live.aspectMode)
+            setAspect(ScreenShape.ORDER.indexOf(live.aspectMode))
             resolutionBtn.text = resolutionLabel()
         }
         val (fpsBox, fpsBar) = ui.slider(tr("FPS limit", "Лимит FPS", "Ліміт FPS"), LiveSettings.FPS_SLIDER_OFF, LiveSettings.FPS_LIMIT_MAX,
@@ -1093,7 +1135,7 @@ class MainActivity : Activity() {
         val mode = live.aspectMode
         val ww = GameActivity.renderWidth(mode, h, w, screenAspect())
         if (ww == w) return "$name · $w×$h"
-        return "$name · ${ww}×$h (${LiveSettings.ASPECT_LABELS[mode]})"
+        return "$name · ${ww}×$h (${LiveSettings.aspectLabel(mode)})"
     }
 
     private fun chooseResolutionDialog() {
@@ -1116,10 +1158,10 @@ class MainActivity : Activity() {
 
     /** The longest side of a texture the game starts with: the player's choice, else what its memory profile says. */
     private fun textureMaxSide(): Int =
-        textureChoice ?: if (GameProfiles.savesMemoryByItself(game.bundleId, DEVICE_RAM_MB)) 256 else 0
+        textureChoice ?: GameProfiles.textureSideByItself(game.bundleId, DEVICE_RAM_MB)
 
     private fun sparseHeaps(): Boolean = GameProfiles.hasMemoryProfile(game.bundleId) &&
-        (sparseChoice ?: GameProfiles.savesMemoryByItself(game.bundleId, DEVICE_RAM_MB))
+        (sparseChoice ?: GameProfiles.sparseHeapsByItself(game.bundleId, DEVICE_RAM_MB))
 
     private fun addTextureQuality(panel: LinearLayout) {
         // Every game's (owner, 2026-12-19; up to 0.5.6 a debug variable): MACHLATOR_TEXTURE_MAX, taken at the next start.
@@ -2051,6 +2093,12 @@ class MainActivity : Activity() {
                     "игры. С ошибочным параметром игра не запустится: тогда очистите поле.",
                 "Для Java всередині гри; вони важливіші за параметри самої гри. -Xmx2g — не більше 2 ГБ пам'яті для " +
                     "Java-частини гри. З помилковим параметром гра не запуститься: тоді очистіть поле."), Ui.DIM, 11f))
+            val preset = GameProfiles.javaOptionsByItself(game.bundleId, DEVICE_RAM_MB)
+            if (preset.isNotEmpty()) {
+                launch.addView(ui.body(tr("This game already starts with: $preset. What you write above wins over them.",
+                    "Эта игра уже запускается с: $preset. То, что вы впишете выше, важнее.",
+                    "Ця гра вже запускається з: $preset. Те, що ви впишете вище, важливіше."), Ui.DIM, 11f))
+            }
         }
         col.addView(launch, ui.panelLp())
 
@@ -3047,7 +3095,8 @@ class MainActivity : Activity() {
             val options = LaunchScript.launchOptions(launchOptionsText())
             putExtra(GameActivity.EXTRA_PLAYER_ARGS, options.args.toTypedArray())
             // The later one of two variables of the same name wins: the debug tab's.
-            val java = javaOptionsText().lines().joinToString(" ") { it.trim() }.trim()
+            val java = (GameProfiles.javaOptionsByItself(game.bundleId, DEVICE_RAM_MB) + " " +
+                javaOptionsText().lines().joinToString(" ") { it.trim() }).trim()
             val saving = listOfNotNull(textureMaxSide().takeIf { it > 0 }?.let { "${RuntimeVars.TEXTURE_MAX}=$it" },
                 if (sparseHeaps()) "${RuntimeVars.SPARSE_HEAPS}=1" else null)
             val env = saving + options.env + (if (java.isEmpty()) emptyList() else listOf("_JAVA_OPTIONS=$java")) +

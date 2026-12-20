@@ -40,8 +40,8 @@ struct PipelineWarmupResult;  // metal_api.hpp
 // --- What the launcher and the runner call (metal_runtime.cpp) ---
 // Builds what is not built yet, before the game starts, in this order:
 //   1. recorded pipelines the game would stand still for: their work cannot be left out until they are there;
-//   2. the kernels of this file in `shader_files` (the game's .metallib files that lie in its bundle), five minutes of one
-//      start at most when the game follows: one thread then goes on while it runs;
+//   2. the kernels of this file in `shader_files` (the game's .metallib files that lie in its bundle) that the game would
+//      stand still for, five minutes of one start at most when the game follows: one thread then goes on while it runs;
 //   3. the other recorded pipelines: the game goes on without them until they are there.
 // How much of it (a setting of the game in the launcher, LiveSettings.START_*):
 enum class StartupBuild : int {
@@ -74,6 +74,16 @@ enum class KernelKind : uint8_t {
     EffectStart,  // RE Engine: makes the particles of an emitter ready; a few, shared by all effects
     EffectStep,   // RE Engine: emits or moves the particles of one effect
 };
+
+// How many one start builds at most; of a game that brings more, no simulation is built ahead.
+constexpr size_t kMaxKernels = 3000;
+// In which order they are built, and what a start waits for (0 and 1). First the few that many effects share, then RE
+// Engine's and the simulations the game has made a function of before, then the other simulations. `many`: the game
+// brings more than kMaxKernels. Such a game makes them all as it loads and uses a few, so that says nothing.
+inline int build_rank(KernelKind kind, bool made_before, bool many) {
+    if (kind == KernelKind::EffectStep) return 1;
+    return kind != KernelKind::Particles ? 0 : made_before && !many ? 1 : 2;
+}
 // A change of what kernel_kind() answers: the function index (FunctionRecord::kind) is started anew.
 constexpr int kKernelKindVersion = 3;
 // RE Engine's kernels by their function's name.

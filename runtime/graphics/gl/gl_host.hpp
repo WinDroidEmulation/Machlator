@@ -60,6 +60,10 @@ constexpr EGLint EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT = 0x3443;
 constexpr EGLint EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT = 0x3444;
 constexpr EGLint kDrmFormatAbgr8888 = 0x34324241;  // 'AB24': R8G8B8A8 in memory order
 
+constexpr GLenum GL_DONT_CARE = 0x1100;
+constexpr GLenum GL_DEBUG_OUTPUT = 0x92E0;
+constexpr GLenum GL_DEBUG_TYPE_ERROR = 0x824C;
+constexpr GLenum GL_DEBUG_SOURCE_SHADER_COMPILER = 0x8248;
 constexpr GLenum GL_TEXTURE_2D = 0x0DE1;
 constexpr GLenum GL_TEXTURE_BINDING_2D = 0x8069;
 constexpr GLenum GL_ACTIVE_TEXTURE = 0x84E0;
@@ -73,6 +77,8 @@ constexpr GLenum GL_COLOR_ATTACHMENT0 = 0x8CE0;
 constexpr GLenum GL_FRAMEBUFFER_COMPLETE = 0x8CD5;
 constexpr GLenum GL_READ_BUFFER = 0x0C02;
 constexpr GLenum GL_BACK = 0x0405;
+constexpr GLenum GL_FRONT = 0x0404;
+constexpr GLenum GL_DRAW_BUFFER = 0x0C01;
 constexpr GLenum GL_SCISSOR_TEST = 0x0C11;
 constexpr GLenum GL_FRAMEBUFFER_SRGB = 0x8DB9;
 constexpr GLenum GL_RASTERIZER_DISCARD = 0x8C89;
@@ -119,6 +125,7 @@ struct Egl {
     const char* (*QueryString)(EGLDisplay, EGLint) = nullptr;
     EGLBoolean (*BindAPI)(EGLenum) = nullptr;
     EGLBoolean (*ChooseConfig)(EGLDisplay, const EGLint*, EGLConfig*, EGLint, EGLint*) = nullptr;
+    EGLBoolean (*GetConfigAttrib)(EGLDisplay, EGLConfig, EGLint, EGLint*) = nullptr;
     EGLContext (*CreateContext)(EGLDisplay, EGLConfig, EGLContext, const EGLint*) = nullptr;
     EGLBoolean (*DestroyContext)(EGLDisplay, EGLContext) = nullptr;
     EGLSurface (*CreatePbufferSurface)(EGLDisplay, EGLConfig, const EGLint*) = nullptr;
@@ -143,6 +150,7 @@ struct Egl {
     void (*FramebufferTexture2D)(GLenum, GLenum, GLenum, GLuint, GLint) = nullptr;
     GLenum (*CheckFramebufferStatus)(GLenum) = nullptr;
     void (*ReadBuffer)(GLenum) = nullptr;
+    void (*DrawBuffer)(GLenum) = nullptr;
     void (*BlitFramebuffer)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum) = nullptr;
     void (*EGLImageTargetTexture2DOES)(GLenum, void*) = nullptr;
     void (*Finish)() = nullptr;
@@ -164,7 +172,49 @@ struct Egl {
     void (*BindBuffer)(GLenum, GLuint) = nullptr;
     void (*PixelStorei)(GLenum, GLint) = nullptr;
     void (*ReadPixels)(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void*) = nullptr;
+    // GL_KHR_debug of the host, for the log only (the game is not told of it); nullptr where it has none.
+    void (*DebugMessageCallback)(void (*)(GLenum, GLenum, GLuint, GLenum, GLsizei, const char*, const void*),
+                                 const void*) = nullptr;
+    void (*DebugMessageControl)(GLenum, GLenum, GLenum, GLsizei, const GLuint*, GLboolean) = nullptr;
 };
+
+// The config of a pixel format: color channels of 8 bits, as a Mac gives them for any color size a game asks for, with an
+// alpha channel only if it asks for one. eglChooseConfig sorts deeper channels first, and a request for 8 bits without
+// alpha gets 10 bits a channel as its first answer; no 8-bit config: that first answer.
+inline EGLConfig choose_config(const Egl* e, bool alpha, EGLint depth, EGLint stencil, EGLint samples) {
+    const EGLint attrs[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
+                            EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, alpha ? 8 : 0,
+                            EGL_DEPTH_SIZE, depth, EGL_STENCIL_SIZE, stencil,
+                            EGL_SAMPLE_BUFFERS, samples > 0 ? 1 : 0, EGL_SAMPLES, samples, EGL_NONE};
+    EGLConfig list[256] = {};
+    EGLint n = 0;
+    if (!e->ChooseConfig(e->dpy, attrs, list, 256, &n) || n < 1) return nullptr;
+    EGLConfig other_alpha = nullptr;
+    for (EGLint i = 0; i < n; ++i) {
+        EGLint r = 0, g = 0, b = 0, a = 0;
+        e->GetConfigAttrib(e->dpy, list[i], EGL_RED_SIZE, &r);
+        e->GetConfigAttrib(e->dpy, list[i], EGL_GREEN_SIZE, &g);
+        e->GetConfigAttrib(e->dpy, list[i], EGL_BLUE_SIZE, &b);
+        e->GetConfigAttrib(e->dpy, list[i], EGL_ALPHA_SIZE, &a);
+        if (r != 8 || g != 8 || b != 8) continue;
+        if (a == (alpha ? 8 : 0)) return list[i];
+        if (!other_alpha) other_alpha = list[i];
+    }
+    return other_alpha ? other_alpha : list[0];
+}
+
+// Framebuffer 0 is a pbuffer, which has a front buffer only. Mesa draws into that one when a game asks for GL_BACK (the
+// default), but glClearBuffer* takes the name literally and clears nothing (make_color_buffer_mask, main/clear.c). So
+// GL_FRONT is asked for in its place. The context is current with its drawable.
+inline void name_only_buffer(const Egl* e) {
+    if (!e->DrawBuffer) return;
+    GLint fb = 0, buffer = 0;
+    e->GetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fb);
+    if (fb) e->BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    e->GetIntegerv(GL_DRAW_BUFFER, &buffer);
+    if (static_cast<GLenum>(buffer) == GL_BACK) e->DrawBuffer(GL_FRONT);
+    if (fb) e->BindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(fb));
+}
 
 // The host's EGL on its surfaceless platform, loaded and initialized at the first call (any thread); nullptr when it
 // cannot be (logged once).

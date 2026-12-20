@@ -142,6 +142,16 @@ bool trace_guest_faults() {
     }();
     return on;
 }
+// A bad memory access is reported without the variable as well (0 turns that off): a game whose handler only prints
+// "Caught SIGSEGV" and ends left a log with no word of where (No Man's Sky 7.15, log 2026-12-19 171304). One report
+// per signal, so a game that tests addresses this way on purpose gets a single one.
+bool trace_guest_fault(int lsig) {
+    static const bool off = [] {
+        const char* v = std::getenv("MACHLATOR_TRACE_SIGNALS");
+        return v && std::strcmp(v, "0") == 0;
+    }();
+    return trace_guest_faults() || (!off && (lsig == SIGSEGV || lsig == SIGBUS));
+}
 
 // What the guest set for each signal it handles itself (by Linux number), and whether the kernel calls
 // guest_signal_thunk for it (a real handler) or has SIG_DFL / SIG_IGN / something the guest never set.
@@ -162,9 +172,9 @@ extern std::atomic<bool> g_watch_guest_handlers;
 extern "C" int darwin_sigaction(int sig, const DarwinSigaction* act, DarwinSigaction* oact) {
     int lsig = darwin_sig_to_linux(sig);
     const bool fatal = lsig > 0 && lsig < 65 && runtime_keeps_signal(lsig);
-    // MACHLATOR_TRACE_SIGNALS=1: a plain handler(int) for a fatal signal is wrapped below, so the runtime's crash
-    // report is written before the handler runs (the report says so; the handler itself still runs unchanged).
-    const bool trace_guest = fatal && act && is_probe_handler(act) && trace_guest_faults();
+    // A plain handler(int) for a fatal signal is wrapped below (trace_guest_fault), so the runtime's crash report is
+    // written before the handler runs (the report says so; the handler itself still runs unchanged).
+    const bool trace_guest = fatal && act && is_probe_handler(act) && trace_guest_fault(lsig);
     if (fatal) {
         if (trace_guest_faults()) {
             g_watch_guest_handlers.store(true, std::memory_order_relaxed);
@@ -179,7 +189,7 @@ extern "C" int darwin_sigaction(int sig, const DarwinSigaction* act, DarwinSigac
             g_guest_fatal_actions[lsig] = *act;
             if (trace_guest && !g_trace_logged[lsig]) {
                 g_trace_logged[lsig] = true;
-                MLR_LOGI(kTag, "MACHLATOR_TRACE_SIGNALS=1: signal %d (Darwin %d), guest crash handler %p: the "
+                MLR_LOGI(kTag, "Signal %d (Darwin %d), guest crash handler %p: the "
                          "runtime's crash report is written before it runs", lsig, sig, act->handler);
             }
         }
@@ -517,7 +527,7 @@ void call_guest_handler(int lsig, siginfo_t* info, void* uctx) {
 // The kernel's entry for a guest handler: the handler alone (as before).
 void guest_signal_thunk(int lsig, siginfo_t* info, void* uctx) { call_guest_handler(lsig, info, uctx); }
 
-// The kernel's entry with MACHLATOR_TRACE_SIGNALS=1 (darwin_sigaction): the runtime's crash report first, then the
+// The kernel's entry for a traced signal (trace_guest_fault, darwin_sigaction): the runtime's crash report first, then the
 // guest's handler, unchanged. A fault in JIT code the guest turns into an exception is handled as without the trace
 // (Mono's NullReferenceException), not reported. A handler that hangs (No Man's Sky's does) leaves the report.
 void guest_fault_trace_thunk(int lsig, siginfo_t* info, void* uctx) {
@@ -528,8 +538,8 @@ void guest_fault_trace_thunk(int lsig, siginfo_t* info, void* uctx) {
     static std::atomic<bool> s_reported[65];
     if (lsig > 0 && lsig < 65 && !s_reported[lsig].exchange(true, std::memory_order_acq_rel)) {
         machlator::game::report_fault(lsig, info, uctx,
-                                     "  (the guest's own crash handler runs after this report: if it does not return, "
-                                     "nothing else is written)\n");
+                                     "  (the guest's own handler runs after this report: if the game goes on, it "
+                                     "caught this itself; if that handler hangs, nothing else is written)\n");
     }
     call_guest_handler(lsig, info, uctx);
 }

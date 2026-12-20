@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Test of how eON's fixed addresses are moved (runtime/engines/eon/eon_relocate.hpp) on this PC (zig c++).
+"""Tests of how eON's fixed addresses are moved (runtime/engines/eon/eon_relocate.hpp) and of what is taken out of its
+registry (eon_registry.hpp) on this PC (zig c++).
 
     python tests/test_eon/run_eon_test.py
     python tests/test_eon/run_eon_test.py <the game's program> <its eonJitArm64.cache>      (only read)
@@ -47,6 +48,11 @@ def main() -> int:
     if not zig:
         raise SystemExit("zig not found")
     WORK.mkdir(parents=True, exist_ok=True)
+    reg = WORK / ("eon_registry_test.exe" if sys.platform == "win32" else "eon_registry_test")
+    subprocess.run([zig, "c++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-I", str(ROOT / "runtime"),
+                    str(ROOT / "tests" / "test_eon" / "eon_registry_test.cpp"), "-o", str(reg)], check=True)
+    if subprocess.run([str(reg)]).returncode:
+        return 1
     exe = WORK / ("eon_relocate_test.exe" if sys.platform == "win32" else "eon_relocate_test")
     subprocess.run([zig, "c++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-I", str(ROOT / "runtime"),
                     str(ROOT / "tests" / "test_eon" / "eon_relocate_test.cpp"), "-o", str(exe)], check=True)

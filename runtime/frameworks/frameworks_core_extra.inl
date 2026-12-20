@@ -2175,23 +2175,11 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         return strdup(host_path(p).c_str());
     });
     M(fm, "attributesOfFileSystemForPath:error:", +[](void*, SEL, void* p, void** err) -> void* {
-        std::string target = darwin::remap_darwin_path(host_path(p).c_str());
+        const std::string target = darwin::remap_darwin_path(host_path(p).c_str());
         struct statvfs sv{};
-        if (::statvfs(target.c_str(), &sv) != 0) {
+        if (darwin::host_volume_stat(target, &sv) != 0) {
             set_file_error_out(err, errno, false, "statvfs failed for " + target);
             return nullptr;
-        }
-        // On immutable / ostree / bootc / containerised Linux hosts (e.g. SteamOS, Armada, Bazzite), "/" is a small
-        // read-only composefs / overlayfs reporting 0 blocks available while user saves live under $HOME. macOS games
-        // commonly query attributesOfFileSystemForPath:@"/" expecting the single APFS boot volume's free space.
-        if (target == "/" && sv.f_bavail == 0) {
-            if (const char* h = std::getenv("HOME"); h && *h) {
-                struct statvfs hsv{};
-                if (::statvfs(h, &hsv) == 0 && hsv.f_bavail > 0) {
-                    target = h;
-                    sv = hsv;
-                }
-            }
         }
         const uint64_t fr = sv.f_frsize ? static_cast<uint64_t>(sv.f_frsize) : static_cast<uint64_t>(sv.f_bsize);
         const uint64_t total = static_cast<uint64_t>(sv.f_blocks) * fr;
@@ -2891,7 +2879,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         });
         M(c, "waitUntilDate:", +[](void* self, SEL, void* date) -> bool {
             double sec = date ? static_cast<NSDateObj*>(date)->abs_time - reference_date_now() : 0.0;
-
+            objc::vouch_unkept(date);
             sec = std::clamp(sec, 0.0, 3600.0 * 24);
             CondInfo& ci = cond_of(self);
             std::unique_lock<std::mutex> lk(ci.m, std::adopt_lock);
@@ -4290,7 +4278,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         static auto new_date = [](ObjcClass* c, double abs_time) -> void* {
             auto* d = static_cast<NSDateObj*>(objc::alloc_object(c, sizeof(NSDateObj)));
             d->abs_time = abs_time;
-            return objc::autorelease_object(d);
+            return objc::autorelease_owed(d);
         };
         CM(dt, "dateWithTimeIntervalSinceReferenceDate:", +[](ObjcClass* c, SEL, double s) -> void* { return new_date(c, s); });
         CM(dt, "dateWithTimeIntervalSince1970:", +[](ObjcClass* c, SEL, double s) -> void* { return new_date(c, s - kReferenceDateUnix); });

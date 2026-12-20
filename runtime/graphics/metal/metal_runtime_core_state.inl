@@ -638,6 +638,10 @@ SamplerDiag* sampler_diag_locked(uint64_t gpu_id) {
 // set_dispatch_guard: written before the game starts, read by the recording threads.
 uint8_t g_dispatch_guard_hash[6] = {};
 DispatchGuardFn g_dispatch_guard_fn = nullptr;
+// set_split_pass: written before the game starts (width 0 = none); the history is the recording threads' (its mutex).
+SplitPass g_split_pass{};
+std::mutex g_split_mtx;
+SplitPassHistory g_split_history;
 namespace tex_hist {
 void on_live(const MlrMTLTexture* t);  // metal_runtime_diag_texhist.inl (diagnostic, off unless a profile asks)
 }  // namespace tex_hist

@@ -8,6 +8,8 @@
 #include <vector>
 
 #include "../../runtime/graphics/gl/gl_frames.hpp"
+#include "../../runtime/graphics/gl/gl_selftest.hpp"
+#include "../../runtime/graphics/gl/gl_shader_source.hpp"
 
 using namespace machlator::gfx::gl;
 
@@ -111,7 +113,7 @@ void (*ClearColor)(float, float, float, float);
 void (*Clear)(GLbitfield);
 void (*Scissor)(GLint, GLint, GLsizei, GLsizei);
 
-bool make_gl(Egl& e, EGLConfig& cfg) {
+bool make_gl(Egl& e) {
     void* lib = dlopen("libEGL.so.1", RTLD_NOW);
     if (!lib) return false;
     e.GetProcAddress = reinterpret_cast<decltype(e.GetProcAddress)>(dlsym(lib, "eglGetProcAddress"));
@@ -120,10 +122,13 @@ bool make_gl(Egl& e, EGLConfig& cfg) {
     get(e, e.Initialize, "eglInitialize");
     get(e, e.BindAPI, "eglBindAPI");
     get(e, e.ChooseConfig, "eglChooseConfig");
+    get(e, e.GetConfigAttrib, "eglGetConfigAttrib");
     get(e, e.CreateContext, "eglCreateContext");
     get(e, e.DestroyContext, "eglDestroyContext");
     get(e, e.CreatePbufferSurface, "eglCreatePbufferSurface");
     get(e, e.MakeCurrent, "eglMakeCurrent");
+    get(e, e.DestroySurface, "eglDestroySurface");
+    get(e, e.ActiveTexture, "glActiveTexture");
     get(e, e.GetIntegerv, "glGetIntegerv");
     get(e, e.Enable, "glEnable");
     get(e, e.Disable, "glDisable");
@@ -134,6 +139,7 @@ bool make_gl(Egl& e, EGLConfig& cfg) {
     get(e, e.FramebufferTexture2D, "glFramebufferTexture2D");
     get(e, e.CheckFramebufferStatus, "glCheckFramebufferStatus");
     get(e, e.ReadBuffer, "glReadBuffer");
+    get(e, e.DrawBuffer, "glDrawBuffer");
     get(e, e.BlitFramebuffer, "glBlitFramebuffer");
     get(e, e.Finish, "glFinish");
     get(e, e.GetString, "glGetString");
@@ -157,11 +163,20 @@ bool make_gl(Egl& e, EGLConfig& cfg) {
     get(e, Clear, "glClear");
     get(e, Scissor, "glScissor");
     e.dpy = e.GetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, nullptr, nullptr);
-    if (!e.dpy || !e.Initialize(e.dpy, nullptr, nullptr)) return false;
-    const EGLint attrs[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT, EGL_RED_SIZE, 8,
-                            EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE};
-    EGLint n = 0;
-    return e.ChooseConfig(e.dpy, attrs, &cfg, 1, &n) && n > 0;
+    return e.dpy && e.Initialize(e.dpy, nullptr, nullptr);
+}
+
+// A game that asks for 24 bits of color without alpha gets 8 bits a channel, not the 10 that EGL puts first.
+EGLConfig config_of(const Egl& e, bool alpha) {
+    EGLConfig cfg = choose_config(&e, alpha, 0, 0, 0);
+    EGLint bits[4] = {};
+    if (cfg) {
+        const EGLint names[4] = {EGL_RED_SIZE, EGL_GREEN_SIZE, EGL_BLUE_SIZE, EGL_ALPHA_SIZE};
+        for (int i = 0; i < 4; ++i) e.GetConfigAttrib(e.dpy, cfg, names[i], &bits[i]);
+    }
+    std::printf("config %s alpha: %d %d %d %d\n", alpha ? "with" : "without", bits[0], bits[1], bits[2], bits[3]);
+    check(bits[0] == 8 && bits[1] == 8 && bits[2] == 8 && bits[3] == (alpha ? 8 : 0), "8 bits a channel, alpha as asked");
+    return cfg;
 }
 
 // The frame: red, with a green block in the top left corner (GL counts rows from the bottom).
@@ -175,13 +190,13 @@ void draw_frame(const Egl& e, uint32_t w, uint32_t h) {
     Clear(GL_COLOR_BUFFER_BIT);
     e.Disable(GL_SCISSOR_TEST);
 }
-bool frame_is_in(const LinearImage& l, uint32_t w, uint32_t h) {
+bool frame_is_in(const LinearImage& l, uint32_t w, uint32_t h, bool tell = true) {
     for (uint32_t y = 0; y < h; ++y) {
         for (uint32_t x = 0; x < w; ++x) {
             const uint8_t* p = l.pixels + y * l.pitch + x * 4;
             const bool green = x < w / 3 && y < h / 4;
             if (p[0] != (green ? 0 : 255) || p[1] != (green ? 255 : 0) || p[2] != 0 || p[3] != 255) {
-                std::printf("      first wrong pixel: %u,%u = %u %u %u %u\n", x, y, p[0], p[1], p[2], p[3]);
+                if (tell) std::printf("      first wrong pixel: %u,%u = %u %u %u %u\n", x, y, p[0], p[1], p[2], p[3]);
                 return false;
             }
         }
@@ -239,7 +254,10 @@ void run(const Egl& e, EGLConfig cfg, bool core, uint32_t w, uint32_t h) {
         e.BlitFramebuffer(0, 0, gw, gh, 0, gh, gw, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
         e.BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
         e.Finish();
+        arrives_soon([&] { return frame_is_in(shared, w, h, false); });
         check(frame_is_in(shared, w, h), "a frame arrives through the shared memory");
+        const FrameLook l = look_at(shared.pixels, shared.pitch, w, h);
+        check(l.lit == 1000 && l.mean[0] > 200 && l.mean[1] > 10 && l.mean[2] == 0, "the log's look at it sees the colors");
     }
 
     const LinearImage copy = make_image(w, h);
@@ -261,6 +279,75 @@ void run(const Egl& e, EGLConfig cfg, bool core, uint32_t w, uint32_t h) {
     e.MakeCurrent(e.dpy, nullptr, nullptr, nullptr);
     e.DestroyContext(e.dpy, ctx);
 }
+
+// GLSL as games that Apple's compiler has taken have it, and what Mesa says to it before and after our change.
+struct SourceCase {
+    const char* what;
+    GLenum stage;
+    const char* text;
+    bool changed;   // we change it
+    bool compiles;  // after that
+};
+constexpr GLenum kVs = 0x8B31, kFs = 0x8B30;
+constexpr SourceCase kSources[] = {
+    {"outputs with values, an array too", kVs,
+     "#version 150\n#extension GL_ARB_shading_language_420pack : require\nin vec4 pos;\nvec4 p = pos;\n"
+     "out vec4 v[3] = vec4[3](vec4(0.0),vec4(0.0),\n  vec4(1.0)); // three, out\nout float fog = 0.0;\n"
+     "void main()\n{\nv[0].xy = p.xy;\nfog = fog + 1.0;\ngl_Position = p;\n}\n", true, true},
+    {"several in one declaration, qualifiers", kVs,
+     "#version 410\nlayout(location = 2) flat out int a = 3, b, c = (1, 2);\nsmooth out vec2 uv /* = 1 */ = vec2(0.5);\n"
+     "void main(void) { b = a; gl_Position = vec4(uv, float(c), 1.0); }\n", true, true},
+    {"one behind an #if that is off", kVs,
+     "#version 150\n#if 0\nout vec4 x = vec4(1.0);\n#else\nout vec3 x = vec3(2.0);\n#endif\n"
+     "float f(out int n) { n = 1; return 0.0; }\nvoid main() { int n; gl_Position = vec4(x, f(n)); }\n", true, true},
+    {"a fragment's output", kFs, "#version 150\nout vec4 color = vec4(0.25);\nvoid main() { color.r = 1.0; }\n", true, true},
+    {"a block, a macro and an out parameter", kVs,
+     "#version 150\n#define out_one out vec4 q = vec4(1.0);\nout Data { vec4 a; } data[1];\nconst float kOut = 1.0;\n"
+     "void g(out vec4 r);\nvoid g(out vec4 r) { r = vec4(kOut); }\nvoid main() { g(data[0].a); gl_Position = data[0].a; }\n",
+     false, true},
+    {"no main()", kVs, "#version 150\nout vec4 x = vec4(1.0);\nfloat f() { return x.x; }\n", false, false},
+};
+
+void check_sources(const Egl& e, EGLConfig cfg) {
+    std::printf("--- GLSL only Apple's compiler takes\n");
+    const EGLint attrs[] = {EGL_CONTEXT_MAJOR_VERSION, 4, EGL_CONTEXT_MINOR_VERSION, 1, EGL_CONTEXT_OPENGL_PROFILE_MASK,
+                            EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT, EGL_NONE};
+    const EGLint pb[] = {EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE};
+    EGLContext ctx = e.CreateContext(e.dpy, cfg, nullptr, attrs);
+    EGLSurface surface = e.CreatePbufferSurface(e.dpy, cfg, pb);
+    if (!ctx || !e.MakeCurrent(e.dpy, surface, surface, ctx)) return check(false, "a context for them");
+    GLuint (*create)(GLenum);
+    void (*source)(GLuint, GLsizei, const char* const*, const GLint*);
+    void (*compile)(GLuint);
+    void (*iv)(GLuint, GLenum, GLint*);
+    void (*log)(GLuint, GLsizei, GLsizei*, char*);
+    get(e, create, "glCreateShader");
+    get(e, source, "glShaderSource");
+    get(e, compile, "glCompileShader");
+    get(e, iv, "glGetShaderiv");
+    get(e, log, "glGetShaderInfoLog");
+    const auto compiles = [&](GLenum stage, const char* text, char (&said)[400]) {
+        const GLuint s = create(stage);
+        source(s, 1, &text, nullptr);
+        compile(s);
+        GLint ok = 0;
+        iv(s, 0x8B81, &ok);
+        said[0] = 0;
+        log(s, sizeof(said), nullptr, said);
+        return ok != 0;
+    };
+    for (const SourceCase& c : kSources) {
+        char said[400];
+        const std::string ours = outputs_set_in_main(c.text);
+        check(ours.empty() != c.changed, c.what);
+        if (c.changed) check(!compiles(c.stage, c.text, said), "  Mesa refuses it as it is");
+        const bool ok = compiles(c.stage, ours.empty() ? c.text : ours.c_str(), said);
+        check(ok == c.compiles, c.compiles ? "  it compiles" : "  it keeps Mesa's message");
+        if (ok != c.compiles) std::printf("%s\n%s\n", said, ours.c_str());
+    }
+    e.MakeCurrent(e.dpy, nullptr, nullptr, nullptr);
+    e.DestroyContext(e.dpy, ctx);
+}
 }  // namespace
 
 int main() {
@@ -269,13 +356,19 @@ int main() {
         return 2;
     }
     Egl e;
-    EGLConfig cfg = nullptr;
-    if (!make_gl(e, cfg)) {
+    if (!make_gl(e)) {
         std::printf("no EGL display\n");
         return 2;
     }
-    run(e, cfg, false, 1920, 1080);
-    run(e, cfg, true, 1366, 771);  // rows that are no round number of bytes
+    e.BindAPI(EGL_OPENGL_API);
+    const EGLConfig with_alpha = config_of(e, true), opaque = config_of(e, false);
+    run(e, with_alpha, false, 1920, 1080);
+    run(e, with_alpha, true, 1366, 771);  // rows that are no round number of bytes
+    run(e, opaque, true, 1280, 720);
+    check_sources(e, opaque);
+    const SelfTest self = run_self_test(&e);
+    std::printf("--- self-test: %s\n", self.text.c_str());
+    check(self.ok, "the self-test a game's first frame runs");
     std::printf(g_failed ? "%d FAILED\n" : "all passed\n", g_failed);
     return g_failed ? 1 : 0;
 }

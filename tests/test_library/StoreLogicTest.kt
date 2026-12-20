@@ -242,7 +242,7 @@ fun storeListingTests() {
     val oldEon = WrapperCheck.check(eonFiles.filter { "Arm64" !in it })!!
     eq("eON with its own arm64 translator", eon.kind to eon.translatesForArm, "eON" to true)
     eq("eON without it", oldEon.kind to oldEon.translatesForArm, "eON" to false)
-    eq("... may be tried with an arm64 program", state(StoreListing.ARM64, wrapper = "eON", reason = eon.evidence.joinToString("; ")), State.ARM)
+    eq("... may be tried with an arm64 program", state(StoreListing.ARM64, wrapper = "eON", reason = eon.evidence.joinToString("; ")), State.EON)
     eq("... not with an Intel one", state(StoreListing.INTEL_ONLY, wrapper = "eON", reason = eon.evidence.joinToString("; ")), State.WRAPPER)
     eq("... an older port stays marked", state(StoreListing.ARM64, wrapper = "eON", reason = oldEon.evidence.joinToString("; ")), State.WRAPPER)
     eq("... another wrapper too", WrapperCheck.translatesForArm("Wine", "eonJitArm64.cache"), false)
@@ -259,7 +259,8 @@ fun storeListingTests() {
 
     // The short list: everything but what is known not to run. The long one: everything.
     val short = State.entries.filter { StoreListing.shown(it, all = false, declaredArm = false) }
-    eq("the short list", short, listOf(State.ARM, State.DECLARED, State.CONFLICT, State.UNREAD, State.UNCLEAR))
+    eq("the short list", short, listOf(State.ARM, State.EON, State.DECLARED, State.CONFLICT, State.UNREAD, State.UNCLEAR))
+    eq("the order of the long list", State.entries.sortedBy { StoreListing.rank(it) }.take(3), listOf(State.ARM, State.DECLARED, State.EON))
     check("the long list holds every game", State.entries.all { StoreListing.shown(it, all = true, declaredArm = false) })
     check("a game sold as Apple silicon is never left out without a word",
         listOf(State.NOT_OWNED, State.NO_FILES, State.NO_APP, State.CASE_CLASH).all { StoreListing.shown(it, all = false, declaredArm = true) })

@@ -1,0 +1,126 @@
+#pragma once
+
+// The time side of the screen recorder (game_recorder.cpp): which moment a frame coming out of the encoder was shown at,
+// and the game's sound streams mixed into one track on the same clock. No Android here
+// (tests/test_audio/recorder_time_test.cpp).
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <vector>
+
+namespace machlator::media {
+
+// A frame enters the encoder's surface a little after it was shown (the copy has to finish first), by a different amount
+// each time, and the surface stamps it with that moment. Frame by frame the moment it was shown is put back: what the
+// player saw at even distances stays at even distances in the file.
+class ShownTimes {
+public:
+    // The frame shown at `shown` was handed to the surface between `from` and `to` (all ns of one clock).
+    void sent(int64_t from, int64_t to, int64_t shown) {
+        sent_.push_back({from, to, shown});
+        if (sent_.size() > 256) sent_.pop_front();
+    }
+    // `stamp`: the surface's stamp of a frame, read back from the encoder in order. Always later than the one before.
+    int64_t shown(int64_t stamp) {
+        constexpr int64_t kSlack = 1'000'000;  // the encoder's times are whole microseconds
+        while (!sent_.empty() && sent_.front().to + kSlack < stamp) sent_.pop_front();
+        int64_t t = stamp;
+        if (!sent_.empty() && stamp >= sent_.front().from - kSlack) {
+            t = sent_.front().shown;
+            sent_.pop_front();
+        }
+        last_ = std::max(t, last_ + 1000);
+        return last_;
+    }
+
+private:
+    struct Sent {
+        int64_t from, to, shown;
+    };
+    std::deque<Sent> sent_;
+    int64_t last_ = INT64_MIN / 2;
+};
+
+// Every stream the game plays (each with its own rate) on one 48 kHz stereo track. A stream is laid where the clock says it
+// was played and goes on from there without a seam; a small drift of its device's clock is taken up by a pitch change too
+// small to hear, a pause starts it at the clock's place again.
+class SoundTrack {
+public:
+    static constexpr uint32_t kRate = 48000;
+    static constexpr int64_t kSize = 1 << 17;  // 2.7 s
+
+    struct Voice {
+        bool placed = false;
+        double at = 0.0;       // where the next input frame goes, in output frames
+        double off = 0.0;      // how far `at` is from the clock, smoothed
+        bool pulling = false;  // `off` is being taken up
+        float h[4][2]{};       // the last four input frames, newest last
+    };
+
+    explicit SoundTrack(int64_t start_ns) : start_(start_ns), mix_(static_cast<size_t>(kSize) * 2, 0.0f) {}
+
+    // `frames` stereo frames the stream played from `time_ns` on.
+    void add(Voice& v, int64_t time_ns, const float* pcm, uint32_t frames, uint32_t rate) {
+        if (frames == 0 || rate < 4000) return;
+        const double clock = place(time_ns);
+        const double ratio = static_cast<double>(kRate) / rate;
+        if (!v.placed || std::abs(clock - v.at) > kRate / 5) {
+            v = Voice{};
+            v.placed = true;
+            v.at = std::floor(clock);
+        }
+        v.off += (clock - v.at - v.off) * 0.05;
+        if (std::abs(v.off) > kRate * 0.06) v.pulling = true;
+        if (std::abs(v.off) < kRate * 0.005) v.pulling = false;
+        const double step = v.pulling ? ratio * (v.off > 0 ? 1.002 : 0.998) : ratio;
+        for (uint32_t f = 0; f < frames; ++f) {
+            for (int k = 0; k < 3; ++k) {
+                v.h[k][0] = v.h[k + 1][0];
+                v.h[k][1] = v.h[k + 1][1];
+            }
+            v.h[3][0] = pcm[f * 2];
+            v.h[3][1] = pcm[f * 2 + 1];
+            // Output frames after input frame 1 and up to input frame 2 (a delay of one input frame: nothing to hear).
+            const double to = v.at, from = v.at - step;
+            for (int64_t o = static_cast<int64_t>(std::floor(from)) + 1; static_cast<double>(o) <= to; ++o) {
+                if (o < taken_ || o >= taken_ + kSize) continue;
+                const float t = static_cast<float>((static_cast<double>(o) - from) / step);
+                float* const m = &mix_[static_cast<size_t>(o % kSize) * 2];
+                for (int c = 0; c < 2; ++c) m[c] += curve(v.h[0][c], v.h[1][c], v.h[2][c], v.h[3][c], t);
+            }
+            v.at += step;
+        }
+    }
+
+    // The finished track up to `until_ns`, at most `max` frames, silence where nothing played. Returns the frames given.
+    uint32_t take(float* out, uint32_t max, int64_t until_ns) {
+        const int64_t ready = static_cast<int64_t>(std::floor(place(until_ns))) - taken_;
+        const uint32_t n = static_cast<uint32_t>(std::clamp<int64_t>(ready, 0, max));
+        for (uint32_t f = 0; f < n; ++f, ++taken_) {
+            float* const m = &mix_[static_cast<size_t>(taken_ % kSize) * 2];
+            for (int c = 0; c < 2; ++c) {
+                out[f * 2 + static_cast<uint32_t>(c)] = std::clamp(m[c], -1.0f, 1.0f);
+                m[c] = 0.0f;
+            }
+        }
+        return n;
+    }
+
+    int64_t taken() const { return taken_; }
+
+private:
+    double place(int64_t ns) const { return static_cast<double>(ns - start_) * (kRate / 1e9); }
+    // The curve through b and c with a and d beside them (Catmull-Rom); t = 0 is b, t = 1 is c.
+    static float curve(float a, float b, float c, float d, float t) {
+        return b + 0.5f * t * (c - a + t * (2.0f * a - 5.0f * b + 4.0f * c - d + t * (3.0f * (b - c) + d - a)));
+    }
+
+    int64_t start_;
+    int64_t taken_ = 0;
+    std::vector<float> mix_;
+};
+
+}  // namespace machlator::media

@@ -11,7 +11,9 @@
 #include "metal_runtime_particles.hpp"
 #include "metal_runtime_pso_wait.hpp"
 #include "metal_runtime_present_pacing.hpp"
+#include "present_fit.hpp"
 #include "metal_runtime_scene_rule.hpp"
+#include "split_pass.hpp"
 #include "open_cmdbufs.hpp"
 
 #include <algorithm>
@@ -61,6 +63,7 @@
 #include "../../objc/objc_runtime.hpp"
 #include "../../frameworks/frameworks_core.hpp"
 #include "../../frameworks/vsync_pacer.hpp"
+#include "../../media/game_recorder.hpp"
 #include "../framegen/lsfg_host.hpp"
 #include "../fsr4lite/fsr4lite_host.hpp"
 #include "../mvk/late_pipelines.hpp"
@@ -208,6 +211,7 @@ vk::VkContext* g_vk = nullptr;
 #include "metal_runtime_flash_probe.inl"
 
 // presentDrawable:, commit and present pacing: metal_runtime_submit_commit.inl
+#include "metal_runtime_recorder.inl"
 #include "metal_runtime_submit_commit.inl"
 
 // Surface, swapchain and present of a game that calls Vulkan itself: metal_runtime_vk_direct.inl
@@ -271,6 +275,48 @@ void add_present_observer(void (*fn)(uint64_t frame)) {
         if (slot.compare_exchange_strong(expected, fn, std::memory_order_acq_rel)) return;
     }
     MLR_LOGE(kTag, "add_present_observer: every place is taken, the new one is not called");
+}
+
+void set_screen_fill(int fill) {
+    const ScreenFill f = fill == 1 ? ScreenFill::Crop : fill == 2 ? ScreenFill::Stretch : ScreenFill::Fit;
+    if (g_screen_fill.exchange(f, std::memory_order_relaxed) == f) return;
+    MLR_LOGI(kTag, "Picture on the screen: %s", screen_fill_name(f));
+}
+
+bool start_recording(const RecordOptions& options) {
+    if (!g_vk) return false;
+    {
+        std::lock_guard lk(recorder::g_mtx);
+        if (recorder::g_state.phase != RecordingState::kIdle) return false;
+        recorder::g_state.phase = RecordingState::kStarting;
+        recorder::g_state.path = options.path;
+        recorder::g_state.error.clear();
+        recorder::g_state.bytes = 0;
+        recorder::g_state.microphone = false;
+        recorder::g_stop = false;
+    }
+    std::thread(recorder::thread_main, options).detach();
+    return true;
+}
+
+void stop_recording(int wait_ms) {
+    std::unique_lock lk(recorder::g_mtx);
+    if (recorder::g_state.phase == RecordingState::kIdle) return;
+    recorder::g_stop = true;
+    recorder::g_cv.notify_all();
+    if (wait_ms > 0) {
+        recorder::g_cv.wait_for(lk, std::chrono::milliseconds(wait_ms),
+                                [] { return recorder::g_state.phase == RecordingState::kIdle; });
+    }
+}
+
+RecordingState recording_state() {
+    std::lock_guard lk(recorder::g_mtx);
+    RecordingState s = recorder::g_state;
+    if (s.phase == RecordingState::kRecording) s.seconds = (mono_now_ns() - recorder::g_began_ns.load()) / 1'000'000'000;
+    s.frames = recorder::g_frames.load(std::memory_order_relaxed);
+    s.missed = recorder::g_missed.load(std::memory_order_relaxed);
+    return s;
 }
 
 void set_present_upscaler(uint32_t mode, float sharpness) {
@@ -419,6 +465,7 @@ void on_memory_trim(int level) {
 }
 
 void on_app_background() {
+    stop_recording(0);  // a process in the background may be ended at any moment: the file is completed now
     save_pipeline_cache_now(/*force=*/true, /*wait=*/false);
 }
 
@@ -427,6 +474,7 @@ bool request_frame_probe(const std::string& label, const std::string& log_dir) {
 }
 
 void shutdown_flush() {
+    stop_recording(5000);
     {
         // The runner's Vulkan context goes away after this: surface_lost() must not reach it (and one that is
         // releasing the swapchain right now finishes first).

@@ -16,6 +16,32 @@ enum class OverlaySection { GAME, PICTURE, PERFORMANCE, CONTROLS, GAME_GRAPHICS,
 /** The frame generation select's choices (user, 2026-12-10). */
 enum class FrameGenChoice { OFF, LSFG, FSR }
 
+/** The shape of the screen the game gets (LiveSettings.aspectMode): the stored values and what the choices do with them. */
+object ScreenShape {
+    const val RATIO_16_9 = 0
+    const val SCREEN = 1
+    const val RATIO_21_9 = 2
+    const val RATIO_16_10 = 3
+    const val RATIO_4_3 = 4
+
+    /** The launcher's list: the screen's own shape first. */
+    val ORDER = listOf(SCREEN, RATIO_16_9, RATIO_21_9, RATIO_16_10, RATIO_4_3)
+
+    /** What the runtime does with a picture of another shape than the screen (nativeSetScreenFill). */
+    const val FILL_BARS = 0
+    const val FILL_CROP = 1
+    const val FILL_STRETCH = 2
+
+    fun fill(mode: Int, stretch: Boolean): Int = if (mode != SCREEN) FILL_BARS else if (stretch) FILL_STRETCH else FILL_CROP
+
+    /** The game's "full screen" switch: off gives back [launched], the shape the game was started with. */
+    fun forFullScreen(on: Boolean, launched: Int): Int = when {
+        on -> SCREEN
+        launched == SCREEN -> RATIO_16_9
+        else -> launched
+    }
+}
+
 /** When a change of a setting takes effect. */
 enum class OverlayApply {
     /** At once, while the game runs. */
@@ -36,6 +62,8 @@ class OverlayFacts(
     /** Follows the aspect ratio chosen while the game runs (GameActivity.applyAspect). */
     var renderWidth: Int = 0,
     val renderHeight: Int = 0,
+    /** The shape the game was started with (ScreenShape): what "full screen" off goes back to. */
+    val launchedAspect: Int = ScreenShape.RATIO_16_9,
     /** The Vulkan driver's library name, "" = the system driver. */
     val driver: String = "",
     /** Memory the game is told the machine has, MiB; 0 = the phone's own. */
@@ -93,6 +121,8 @@ object OverlayModel {
         // The game: the HUD over it and how this panel behaves.
         OverlayItem("hud_mode", G),
         OverlayItem("hud_place", G),
+        // The video recorder (user, 2026-12-19): the frames as they are shown, generated ones included.
+        OverlayItem("record", G, shown = { !it.warmupRun }),
         OverlayItem("panel", G),
         // The picture. The upscaler: the implementation of the game's MetalFX upscaler once the game has run it, until
         // then the present-time FSR 1 / SGSR 1 (user, 2026-12-10 and 2026-12-14).
@@ -104,8 +134,8 @@ object OverlayModel {
         OverlayItem("fps_limit", P),
         // The refresh rate the game is told: read by the game once, at its start.
         OverlayItem("screen_rate", P, OverlayApply.NEXT_START),
-        // The screen's shape (16:9, the screen's own, 21:9, 16:10, 4:3; the id stays from the widescreen switch).
-        OverlayItem("widescreen", P, OverlayApply.MAYBE_NEXT_START),
+        // Full screen, at once in every game: the runtime fills the screen with the picture of one that does not follow.
+        OverlayItem("widescreen", P),
         // HDR output (off by default, user 2026-12-12): live; the game may need its own HDR menu or a restart to use it.
         OverlayItem("hdr", P),
         // Performance.

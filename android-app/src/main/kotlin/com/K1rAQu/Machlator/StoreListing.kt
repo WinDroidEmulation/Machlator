@@ -30,6 +30,8 @@ object StoreListing {
     enum class State {
         /** An arm64 program was found in its files. */
         ARM,
+        /** A Windows game in an eON wrapper that brings its own translator to arm64: may run, experimental. */
+        EON,
         /** Not looked at yet; the publisher says it is for Apple silicon. */
         DECLARED,
         /** The publisher says Apple silicon, the program in the files is Intel only. */
@@ -63,7 +65,7 @@ object StoreListing {
      */
     fun state(result: Int?, wrapper: String, reason: String, declaredArm: Boolean, failed: Boolean): State = when {
         result == null -> if (declaredArm) State.DECLARED else if (failed) State.UNREAD else State.CHECKING
-        wrapper.isNotEmpty() && !(result == ARM64 && WrapperCheck.translatesForArm(wrapper, reason)) -> State.WRAPPER
+        wrapper.isNotEmpty() -> if (result == ARM64 && WrapperCheck.translatesForArm(wrapper, reason)) State.EON else State.WRAPPER
         result == ARM64 -> State.ARM
         result == INTEL_ONLY -> if (declaredArm) State.CONFLICT else State.INTEL
         result == NO_MAC -> State.NO_FILES
@@ -76,14 +78,17 @@ object StoreListing {
 
     /** Whether the list shows the game: the long one ([all]) every Mac game, the short one all but those known not to run. */
     fun shown(state: State, all: Boolean, declaredArm: Boolean): Boolean = when (state) {
-        State.ARM, State.DECLARED, State.CONFLICT, State.UNREAD, State.UNCLEAR -> true
+        State.ARM, State.EON, State.DECLARED, State.CONFLICT, State.UNREAD, State.UNCLEAR -> true
         // A game sold as one for Apple silicon is not left out without a word (2026-12-11, Cyberpunk 2077).
         State.NOT_OWNED, State.CASE_CLASH, State.NO_FILES, State.NO_APP -> all || declaredArm
         State.INTEL, State.WRAPPER, State.CHECKING -> all
     }
 
-    /** Whether nothing speaks against the game: such games come first in the long list. */
+    /** Whether nothing speaks against the game. */
     fun runs(state: State): Boolean = state == State.ARM || state == State.DECLARED
+
+    /** The order of the long list: the games that run, then the eON ones that may, then the rest. */
+    fun rank(state: State): Int = if (runs(state)) 0 else if (state == State.EON) 1 else 2
 
     /** Known not to run here: shown greyed. */
     fun hopeless(state: State): Boolean = when (state) {

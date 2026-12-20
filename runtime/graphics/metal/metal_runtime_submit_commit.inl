@@ -621,6 +621,9 @@ bool present_image_now(uint32_t image_index, uint64_t swap_gen, VkSemaphore wait
         std::lock_guard qlock(g_vk->queue_mutex());
         if (swap_gen == g_swapchain_gen.load(std::memory_order_relaxed)) {
             waited = !gpu_done && wait_sem != VK_NULL_HANDLE;
+            const int64_t shown = mono_now_ns();
+            recorder::note_shown(shown);
+            if (recorder::g_on.load(std::memory_order_acquire)) recorder::copy_locked(image_index, shown, gpu_done);
             ok = g_vk->present(image_index, gpu_done ? VK_NULL_HANDLE : wait_sem);
         } else {
             static std::atomic<uint32_t> s_stale{0};

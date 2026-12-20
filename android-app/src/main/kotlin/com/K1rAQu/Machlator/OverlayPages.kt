@@ -100,7 +100,63 @@ internal fun OverlayHost.tagOf(item: OverlayItem): String = OverlayModel.applyLa
 
 /** The first page: the HUD over the game and how this panel behaves. */
 internal object GamePage {
-    val builders: Map<String, OverlayBuilder> = mapOf("hud_mode" to ::hudMode, "hud_place" to ::hudPlace, "panel" to ::panel)
+    val builders: Map<String, OverlayBuilder> = mapOf("hud_mode" to ::hudMode, "hud_place" to ::hudPlace,
+        "record" to ::record, "panel" to ::panel)
+
+    /** The video recorder (GameRecorder). A choice made while it runs is for the next recording. */
+    @Suppress("UNUSED_PARAMETER")
+    private fun record(h: OverlayHost, item: OverlayItem) {
+        val live = h.live
+        val idle = tr("Every frame as it was shown, frame generation included. Without the on-screen controls, this panel and the HUD.",
+            "Каждый кадр так, как он был показан, вместе с генерацией кадров. Без кнопок управления, этой панели и HUD.",
+            "Кожен кадр так, як його було показано, разом із генерацією кадрів. Без кнопок керування, цієї панелі та HUD.")
+        lateinit var sw: android.widget.Switch
+        var own = false  // the switch follows the recorder: no new command
+        val (row, control) = h.switchRow(tr("Record video", "Запись видео", "Запис відео"), idle, h.recorder.running) { on ->
+            if (!own) h.recorder.toggle(on)
+        }
+        sw = control
+        fun show() {
+            val on = h.recorder.running
+            if (sw.isChecked != on) {
+                own = true
+                sw.isChecked = on
+                own = false
+            }
+            if (on) row.sub(h.recorder.status(), Ui.TEXT) else row.sub(idle)
+        }
+        show()
+        h.ticks.add(::show)
+        h.selectRow(tr("Video resolution", "Разрешение видео", "Роздільність відео"),
+            tr("Never larger than the picture on the screen.", "Не больше, чем картинка на экране.", "Не більше, ніж картинка на екрані."),
+            listOf(tr("Screen", "Как на экране", "Як на екрані"), "1080p", "720p"),
+            LiveSettings.RECORD_SIZES.indexOf(live.recordSize).coerceAtLeast(0)) { i ->
+            live.recordSize = LiveSettings.RECORD_SIZES[i]
+            h.save()
+        }
+        h.selectRow(tr("Video quality", "Качество видео", "Якість відео"), "",
+            listOf(tr("Small file", "Малый файл", "Малий файл"), tr("Good", "Хорошее", "Добра"), tr("Best", "Лучшее", "Найкраща")),
+            live.recordQuality) { i ->
+            live.recordQuality = i
+            h.save()
+        }
+        h.selectRow(tr("Video format", "Формат видео", "Формат відео"),
+            tr("H.264 plays everywhere. H.265 makes a smaller file, but older programs do not open it.",
+                "H.264 открывается везде. H.265 даёт файл меньше, но старые программы его не откроют.",
+                "H.264 відкривається всюди. H.265 дає менший файл, але старі програми його не відкриють."),
+            listOf("H.264", "H.265"), if (live.recordHevc) 1 else 0) { i ->
+            live.recordHevc = i == 1
+            h.save()
+        }
+        h.switchRow(tr("Record the microphone", "Записывать микрофон", "Записувати мікрофон"),
+            tr("Your voice over the game's sound. With headphones the phone's speaker is not heard in it.",
+                "Ваш голос поверх звука игры. В наушниках в запись не попадёт звук из динамика.",
+                "Ваш голос поверх звуку гри. У навушниках до запису не потрапить звук із динаміка."), live.recordMic) { on ->
+            live.recordMic = on
+            h.save()
+            if (on) h.recorder.askForMicrophone()
+        }
+    }
 
     @Suppress("UNUSED_PARAMETER")
     private fun hudMode(h: OverlayHost, item: OverlayItem) {

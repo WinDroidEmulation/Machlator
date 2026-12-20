@@ -50,6 +50,8 @@ class OverlayHost(
     val rebuild: () -> Unit,
     /** The panel's own settings changed (its side, the pause): the panel and GameActivity follow. */
     val onPanelPrefs: () -> Unit,
+    /** The video recorder. */
+    val recorder: GameRecorder,
 ) {
     /** What the page on screen refreshes twice a second while the panel is open (status lines). */
     val ticks = ArrayList<() -> Unit>()
@@ -96,6 +98,7 @@ controls: () -> ControlProfiles,
      */
     private val onVisibility: (Boolean) -> Unit,
     onFrameProbe: (String) -> Boolean = { false },
+    recorder: GameRecorder,
 ) {
     private companion object {
         const val SLIDE_IN_MS = 190L
@@ -146,7 +149,8 @@ controls: () -> ControlProfiles,
                 arrange()
                 onVisibility(open)
             }
-        })
+        },
+        recorder = recorder)
 
     // No title above the page (user, 2026-12-10): the rail shows which section is open.
     private val page = LinearLayout(activity).apply {

@@ -2097,6 +2097,8 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         note_pass_thread();
         sub->cur_vp = root->cur_vp;
         sub->cur_sc = root->cur_sc;
+        sub->split = root->split;
+        sub->split_sc = root->split_sc;
         // Frame probe: the sub-encoder's draws are listed under the root's pass (PROBEBIND for its first draws, and
         // PIXELS: queries begun and ended inside the secondary, in the root's pool, reset before the pass began). Until
         // 0.4.27 they were left out, and Death Stranding's G-buffer pass, whose draws all go through sub-encoders,
@@ -2428,6 +2430,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             xfer_begin_locked(be->cmd_buf, rb, re, wb, we);
             VkBufferCopy bc{soff, doff, sz};
             vkCmdCopyBuffer(be->cmd_buf->cmd, src->vk_buf.buffer, dst->vk_buf.buffer, 1, &bc);
+            trace_copy(be->cmd_buf, "bufcopy", sz, 1);
             keep_for_cb(be->cmd_buf, src);
             keep_for_cb(be->cmd_buf, dst);
         }));
@@ -2462,6 +2465,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             xfer_begin_locked(be->cmd_buf, 0, 0, wb, we);  // the edge pattern buffer is never written after setup
             if (a_end > a_begin) {
                 vkCmdFillBuffer(cmd, buf->vk_buf.buffer, a_begin, a_end - a_begin, 0x01010101u * val);
+                trace_copy(be->cmd_buf, "fill", a_end - a_begin, 1);
             }
             VkBufferCopy edges[2];
             uint32_t ne = 0;
@@ -2742,6 +2746,8 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             cb->upload_boxes[cb->upload_n++] = box;
             vkCmdCopyBufferToImage(cb->cmd, src->vk_buf.buffer, dst->vk_img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                    1, &bic);
+            trace_copy(cb, "upload", bic.imageExtent.width, bic.imageExtent.height, dst->vk_img.width,
+                       dst->vk_img.height, static_cast<int>(dst->vk_img.format));
             keep_for_cb(cb, game_src);
             if (snap) adopt_cb_transient(cb, snap, /*returned_to_game=*/false);  // freed once the buffer completed
             if (cube_trace::on(dst)) {
@@ -2810,8 +2816,9 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             return;
         }
         // 1x1 readbacks too: UE4 reads each capture's average brightness back from a 1x1 2D target
-        // (ComputeSingleAverageBrightnessFromCubemap), and that number scales the whole capture.
-        if ((cube_trace::on(src) || (ssize.width == 1 && ssize.height == 1)) &&
+        // (ComputeSingleAverageBrightnessFromCubemap), and that number scales the whole capture. Not the last level of a
+        // larger texture: No Man's Sky reads each texture it bakes back level by level (747 lines in 25 s, 0.5.15).
+        if ((cube_trace::on(src) || (src->vk_img.width == 1 && src->vk_img.height == 1)) &&
             cube_trace::take_for(reinterpret_cast<const void*>(src->vk_img.image), cube_trace::kReadback,
                                  cube_trace::kReadbacksPerImage)) {
             be->cmd_buf->cube_traced.store(true, std::memory_order_relaxed);
@@ -2904,6 +2911,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         cmd_transition_image(cmd, src->vk_img.image, bar_aspect, src->vk_img.mip_levels, src->vk_img.array_layers,
                              layout_now(src->vk_img), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         vkCmdCopyImageToBuffer(cmd, src->vk_img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst->vk_buf.buffer, 1, &bic);
+        trace_copy(be->cmd_buf, "readback", bic.imageExtent.width, bic.imageExtent.height);
         rb_trace::snap_record(cmd, src, be->cmd_buf);  // diagnostic: every level of a watched depth pyramid
         keep_for_cb(be->cmd_buf, dst);  // the GPU writes it: its memory must not go to a new buffer meanwhile
         host_read_note_write(be->cmd_buf, dst);  // contents of it before this finishes is counted (0.2.15, log only)
@@ -3189,6 +3197,8 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                     if (!ic.extent.width || !ic.extent.height) continue;
                 }
                 vkCmdCopyImage(cmd, si.image, src_xfer, di.image, dst_xfer, 1, &ic);
+                trace_copy(be->cmd_buf, "texcopy", ic.extent.width, ic.extent.height, di.width, di.height,
+                           static_cast<int>(di.format));
                 g_stat_tex_copy[kTcLevels].fetch_add(1, std::memory_order_relaxed);
             } else if (blit_ok) {
                 VkImageBlit ib{};

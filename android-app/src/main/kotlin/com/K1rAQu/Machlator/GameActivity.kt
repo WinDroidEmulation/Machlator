@@ -147,12 +147,17 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     private var gameHeight = 1080
 
     /** SurfaceView that keeps the given aspect ratio inside the space its parent offers. */
-    private class AspectSurfaceView(ctx: Context, private var aw: Int, private var ah: Int) : SurfaceView(ctx) {
-        /** A new aspect ratio (the game's screen changed its size): the view is measured again. */
-        fun setAspect(w: Int, h: Int) {
-            if (w == aw && h == ah) return
+    private class AspectSurfaceView(ctx: Context, private var aw: Int, private var ah: Int, private var fill: Boolean) :
+        SurfaceView(ctx) {
+        /**
+         * A new aspect ratio (the game's screen changed its size): the view is measured again. [fills]: all the space there
+         * is, whatever the ratio (beside a camera cutout it is not quite the screen's).
+         */
+        fun setAspect(w: Int, h: Int, fills: Boolean) {
+            if (w == aw && h == ah && fills == fill) return
             aw = w
             ah = h
+            fill = fills
             requestLayout()
         }
 
@@ -171,7 +176,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             }
             // The render width is rounded to a multiple of 8, so a picture of the screen's own shape misses it by a few
             // pixels: up to 1 % is filled instead of leaving a thin bar.
-            if (w - vw <= w / 100 && h - vh <= h / 100) {
+            if (fill || (w - vw <= w / 100 && h - vh <= h / 100)) {
                 vw = w
                 vh = h
             }
@@ -844,6 +849,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         override fun run() {
             if (!launched) return
             MachlatorJni.nativeGetPerfStats(perfStats)
+            recorder.tick()
             val fpsX10 = perfStats[0]
             val frames = perfStats[1]
             val fpsStr = "${fpsX10 / 10}.${fpsX10 % 10}"
@@ -1145,7 +1151,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         // the height stays what the launcher chose, the width follows.
         baseGameWidth = gameWidth
         if (!psoWarmupOnly && live.aspectMode != LiveSettings.ASPECT_16_9) setAspectSize(live.aspectMode)
-        surfaceView = AspectSurfaceView(this, gameWidth, gameHeight)
+        surfaceView = AspectSurfaceView(this, gameWidth, gameHeight, fillsScreen(live.aspectMode))
         // The surface has the render size: the phone scales it, the game draws straight into it. With FSR 1 / SGSR 1
         // chosen (a game that runs no MetalFX upscaler) it has the screen's own size and the runtime enlarges the frame.
         applySurfaceSize()
@@ -1244,6 +1250,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             warmupRun = psoWarmupOnly,
             renderWidth = gameWidth,
             renderHeight = gameHeight,
+            launchedAspect = live.aspectMode,
             driver = intent.getStringExtra(EXTRA_VK_DRIVER_LIB) ?: "",
             gameRamMb = intent.getIntExtra(EXTRA_GAME_RAM_MB, 0),
             version = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull() ?: "",
@@ -1255,6 +1262,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             mfxUpscaler = mfxRan,
             mfxFrameGen = metalFx?.frameInterpolation == true,
         )
+        recorder = GameRecorder(this, live) { GameLibrary.current?.name ?: "" }
         settingsPanel = GameSettingsPanel(
             this,
             live,
@@ -1273,6 +1281,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                 keyMouse.update()
             },
             onFrameProbe = { label -> requestFrameProbe(label) },
+            recorder = recorder,
         )
         // A window of controls the game shows before its picture (a launcher's options, an updater's sign-in): drawn over
         // the game and its controls, under this panel (UiForms).
@@ -1283,6 +1292,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             },
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT),
         )
+        root.addView(recorder.mark, recorder.markPlace)
         root.addView(
             settingsPanel.root,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT),
@@ -1308,11 +1318,19 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var surfaceView: AspectSurfaceView
     private lateinit var textInput: GameTextInput
     private lateinit var overlayFacts: OverlayFacts
+    private lateinit var recorder: GameRecorder
     private var lastSurfaceW = 0
     private var lastSurfaceH = 0
 
     /** The launcher's 16:9 width for the chosen render height (gameWidth differs in another aspect mode). */
     private var baseGameWidth = 1920
+
+    /** The picture covers the whole screen. */
+    private fun fillsScreen(mode: Int): Boolean = !psoWarmupOnly && mode == LiveSettings.ASPECT_SCREEN
+
+    /** What becomes of a picture that has another shape than the screen: ScreenShape.FILL_*. */
+    private fun screenFill(mode: Int): Int =
+        if (psoWarmupOnly) ScreenShape.FILL_BARS else ScreenShape.fill(mode, live.fullScreenStretch)
 
     /** Sets gameWidth for an aspect mode (LiveSettings.ASPECT_*): the height stays, the width follows the ratio. */
     private fun setAspectSize(mode: Int) {
@@ -1323,13 +1341,14 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     }
 
     /**
-     * The panel's aspect choice while the game runs: the view and the surface take the new shape and the runtime
+     * The panel's "full screen" while the game runs: the view and the surface take the new shape and the runtime
      * tells the game that its screen changed size (as macOS does on a window resize). A game that does not follow
-     * keeps rendering the old size, fitted into the new surface with bars; the setting then applies at the next start.
+     * keeps rendering the old size: its picture loses its edges or is stretched (the player's choice), or is fitted again when off.
      */
     private fun applyAspect(mode: Int) {
         setAspectSize(mode)
-        surfaceView.setAspect(gameWidth, gameHeight)
+        MachlatorJni.nativeSetScreenFill(screenFill(mode))
+        surfaceView.setAspect(gameWidth, gameHeight, fillsScreen(mode))
         overlayFacts.renderWidth = gameWidth
         applySurfaceSize()
         MachlatorJni.nativeSetDisplaySize(gameWidth, gameHeight)
@@ -1726,6 +1745,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         MachlatorJni.nativeSetMtlfxUpscaler(live.upscalerInUse())
         // The spatial upscaler (a game that runs no MetalFX upscaler): the surface already has the screen's size for it.
         MachlatorJni.nativeSetPresentUpscaler(spatialUpscalerInUse(), live.spatialSharpness)
+        MachlatorJni.nativeSetScreenFill(screenFill(live.aspectMode))
         // FSR 4 Lite's way to the NPU: the set of Qualcomm's files in use, if the player installed any (Components).
         val npu = Components.npuPack(this)
         MachlatorJni.nativeSetNpuFiles(npu?.dir?.path ?: "", npu?.arch ?: "")
@@ -1880,6 +1900,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onPause() {
         super.onPause()
+        // A process in the background may be ended at any moment: the video is completed now.
+        if (launched && !gameReturned) MachlatorJni.nativeStopRecording(0)
         // Fingers lifted while backgrounded never deliver ACTION_UP: release everything in the game.
         if (::controlsView.isInitialized) controlsView.reset()
         // A layout being edited is kept even if the app is closed from the background.
@@ -2220,6 +2242,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         Thread({
             try {
                 if (launched && !gameReturned && !psoWarmupOnly) {
+                    MachlatorJni.nativeStopRecording(5000)  // the video first: the game may end faster than it is written
                     MachlatorJni.nativeRequestQuit()
                     val until = SystemClock.elapsedRealtime() + QUIT_GAME_MS
                     while (!gameReturned && SystemClock.elapsedRealtime() < until && MachlatorJni.nativeQuitState() != 2) Thread.sleep(50)

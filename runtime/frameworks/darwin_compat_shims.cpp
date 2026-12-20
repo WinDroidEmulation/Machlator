@@ -63,6 +63,7 @@
 #include "curl_shims.hpp"
 #include "../objc/objc_runtime.hpp"
 #include "frameworks_core.hpp"
+#include "steam_input.hpp"
 #include "steam_bridge.hpp"
 #include "vsync_pacer.hpp"
 #include "../darwin/thread_placement.hpp"
@@ -76,6 +77,7 @@ extern "C" void darwin_dispatch_async_f(void* queue, void* context, void (*fn)(v
 extern "C" void* darwin_dispatch_get_global_queue(long identifier, unsigned long flags);
 extern "C" void darwin_note_vm_allocate(void* p, size_t len, const void* caller);  // darwin_memory.cpp
 extern "C" void darwin_note_vm_deallocate(void* p, size_t len);
+extern "C" int darwin_mprotect(void* addr, size_t len, int prot);
 extern "C" void darwin_os_unfair_lock_lock_with_flags(uint32_t* lock, uint32_t options);
 extern "C" uint64_t darwin_mach_absolute_time();
 extern "C" uint64_t darwin_dispatch_main_queue_blocks_run();
@@ -292,8 +294,13 @@ void compat_exit_now(int code) {
         void* ret = fp[1];
         if (!ret) break;
         chain += (i ? " <- " : "") + caller_text(ret);
+        // The frame the game's stack starts in holds no record of a caller, only what was there (the end of The Witcher,
+        // 0.5.9: a fault here, inside the exit itself).
         auto* next = static_cast<void**>(fp[0]);
-        if (next <= fp) break;
+        if (next <= fp || (reinterpret_cast<uintptr_t>(next) & 7) != 0 ||
+            reinterpret_cast<uintptr_t>(next) - reinterpret_cast<uintptr_t>(fp) > (1u << 20)) {
+            break;
+        }
         fp = next;
     }
     MLR_LOGW(kTag, "Guest called _Exit(%d); call chain: %s", code, chain.c_str());
@@ -347,7 +354,7 @@ int compat_statfs(const char* path, DarwinStatfs* out) {
     }
     const std::string host = darwin::remap_darwin_path(path);
     struct statvfs sv {};
-    if (::statvfs(host.c_str(), &sv) != 0) return fail_with_host_errno();
+    if (darwin::host_volume_stat(host, &sv) != 0) return fail_with_host_errno();
     std::memset(out, 0, sizeof(*out));
     out->f_bsize = static_cast<uint32_t>(sv.f_frsize ? sv.f_frsize : sv.f_bsize);
     out->f_iosize = static_cast<int32_t>(sv.f_bsize);
@@ -722,6 +729,28 @@ void compat_uuid_generate(uint8_t* out) {
     }
     out[6] = static_cast<uint8_t>((out[6] & 0x0f) | 0x40);
     out[8] = static_cast<uint8_t>((out[8] & 0x3f) | 0x80);
+}
+
+// uuid_unparse / _upper / _lower: 36 characters and the end. macOS writes upper case by default.
+void uuid_text(const uint8_t* u, char* out, const char* digits) {
+    if (!u || !out) return;
+    for (int i = 0; i < 16; ++i) {
+        if (i == 4 || i == 6 || i == 8 || i == 10) *out++ = '-';
+        *out++ = digits[u[i] >> 4];
+        *out++ = digits[u[i] & 15];
+    }
+    *out = '\0';
+}
+void compat_uuid_unparse(const uint8_t* u, char* out) { uuid_text(u, out, "0123456789ABCDEF"); }
+void compat_uuid_unparse_lower(const uint8_t* u, char* out) { uuid_text(u, out, "0123456789abcdef"); }
+
+// vm_protect(task, address, size, set_maximum, protection): the protection bits are mprotect's. KERN_PROTECTION_FAILURE
+// (2) on a refusal. A change of the maximum only (set_maximum) has no counterpart here.
+int32_t compat_vm_protect(uint32_t, uintptr_t addr, size_t size, int32_t set_maximum, int32_t prot) {
+    if (set_maximum || size == 0) return 0;
+    const auto page = static_cast<uintptr_t>(getpagesize());
+    const uintptr_t lo = addr & ~(page - 1), hi = (addr + size + page - 1) & ~(page - 1);
+    return darwin_mprotect(reinterpret_cast<void*>(lo), hi - lo, prot & 7) == 0 ? 0 : 2;
 }
 
 // --- CC_SHA256 (CommonCrypto) -------------------------------------------------------------------------------------------
@@ -1840,6 +1869,7 @@ bool nsrl_run_mode_before_date(objc::ObjcObject* self, objc::SEL, void* mode, vo
     double secs = 0.0;
     if (date) {
         secs = static_cast<NSDateObj*>(date)->abs_time - cf_absolute_now();
+        objc::vouch_unkept(date);
     }
     if (self != current_run_loop()) UE4_ONCE("-[NSRunLoop runMode:beforeDate:]", "run loop of another thread");
     return run_in_mode(mode ? cf_string_utf8(mode) : kDefaultMode, secs, true) != kRunFinished;
@@ -3355,20 +3385,11 @@ bool compat_sec_trust_evaluate(void*, void** error) {
 }
 
 constexpr int32_t kAudioUnspecifiedError = 0x77686174;  // 'what'
-int32_t compat_au_ok1(void*) { return 0; }
-int32_t compat_au_ok2(void*, int32_t) { return 0; }
-int32_t compat_au_ok3(void*, int32_t, uint32_t) { return 0; }
 int32_t compat_au_graph_update(void*, int32_t* out) {
     if (out) *out = 0;
     return 0;
 }
 void* compat_audio_component_register(const void*, void*, uint32_t, void*) { return nullptr; }
-int32_t compat_audio_converter_new(const void*, const void*, void** out) {
-    if (out) *out = nullptr;
-    UE4_ONCE("AudioConverterNew", "not supported ('fmt?')");
-    return 0x666d743f;  // 'fmt?'
-}
-int32_t compat_audio_converter_fill(void*, void*, void*, uint32_t*, void*, void*) { return 0x666d743f; }
 int32_t compat_audio_unit_render(void*, uint32_t*, const void*, uint32_t, uint32_t, void*) { return -10867; }
 int32_t compat_audio_device_create_ioproc(uint32_t, void*, void*, void** out) {
     if (out) *out = nullptr;
@@ -3444,29 +3465,82 @@ bool compat_steam_no_call_result(int32_t, uint64_t, void*, int32_t, int32_t, boo
     return false;
 }
 void compat_steam_void_ptr_u64(void*, uint64_t) {}
-void* compat_steam_null0() { return nullptr; }
 uint64_t compat_steam_zero64() { return 0; }
 void compat_steam_void() {}
 void compat_steam_void2(void*, int) {}
 void compat_steam_void1(void*) {}
 int32_t compat_steam_zero() { return 0; }
 bool compat_steam_false4(uint32_t, uint16_t, uint16_t, int) { return false; }
-void* compat_steam_null2(int32_t, const char*) { return nullptr; }
-void* compat_steam_null1(const char*) { return nullptr; }
 // DRM-free: Steamworks.NET checks GetHSteamPipe/SteamClient after SteamAPI_Init and considers
 // init failed when they return 0/null.  Return non-zero handles and a non-null sentinel so the
 // managed wrapper sets s_bInitialized = true and the game proceeds past the Steam check screen.
-static uint8_t g_steam_drm_sentinel[64] = {};
+//
+// The sentinel must also survive a NATIVE C++ game.  Steamworks.NET only checks the pointer for
+// non-null and then calls the flat C accessors below, but a native game treats the interface as a
+// C++ object and invokes virtual methods on it: No Man's Sky 7.15 calls SteamClient()->GetISteamUtils(),
+// which is vtable slot 9 (offset 0x48), so a bare zeroed buffer's null vtable pointer made that call
+// read address 0x48 and crash on launch (SIGSEGV addr=0x48, thread 'MainThread', right after
+// SteamAPI_Init -> true).  So the sentinel is a real fake object whose first word points to a vtable
+// of stubs that each return the object itself; GetISteam<Iface>() then yields another usable fake
+// object and any further virtual call lands on a stub instead of dereferencing null.  The guest calls
+// these host function pointers through the vtable exactly as steam_bridge.cpp does (same arm64 ABI).
+// The stub ignores its arguments and returns the receiver -- for methods returning void/bool/int the
+// extra pointer left in x0 is simply ignored by the caller.
+struct SteamDrmIface {
+    void* vtable;
+    uint8_t storage[56];
+};
+static void* g_steam_drm_vtable[512];
+static SteamDrmIface g_steam_drm_sentinel;
+void* compat_steam_drm_vtable_stub(void* self) {
+    return self ? self : static_cast<void*>(&g_steam_drm_sentinel);
+}
+// Steam Input: the launcher's pad (steam_input.cpp) for the version it knows. Another version's methods lie elsewhere,
+// so it gets an object without controllers. The object above answers every call with its own address, and
+// GetConnectedControllers() with it is a count in the billions: No Man's Sky's input manager walked that many handles.
+static void* g_steam_input_vtable[128];
+static SteamDrmIface g_steam_input_sentinel;
+uint64_t compat_steam_input_vtable_stub() { return 0; }
+bool steam_input_version(const char* version) {
+    return version && (std::strncmp(version, "SteamInput", 10) == 0 || std::strncmp(version, "SteamController", 15) == 0);
+}
+void steam_drm_init_fake_object() {
+    for (auto& slot : g_steam_drm_vtable) slot = reinterpret_cast<void*>(&compat_steam_drm_vtable_stub);
+    for (auto& slot : g_steam_input_vtable) slot = reinterpret_cast<void*>(&compat_steam_input_vtable_stub);
+    g_steam_drm_sentinel.vtable = g_steam_drm_vtable;
+    g_steam_input_sentinel.vtable = g_steam_input_vtable;
+}
+void* steam_drm_iface_for(const char* version) {
+    if (!g_steam_drm_free) return nullptr;
+    if (!steam_input_version(version)) return &g_steam_drm_sentinel;
+    void* input = steam_input_interface(version);
+    return input ? input : static_cast<void*>(&g_steam_input_sentinel);
+}
+void* compat_steam_input_iface() { return g_steam_drm_free ? (void*)&g_steam_input_sentinel : nullptr; }
+void* compat_steam_input_iface6() { return steam_drm_iface_for("SteamInput006"); }
+void* compat_steam_input_client_iface(void*, int32_t, int32_t, const char* version) {
+    return steam_drm_iface_for(steam_input_version(version) ? version : "SteamInput");
+}
+// SteamAPI_RegisterCallback and its kin: no Steam, so no notices, except Steam Input's own.
+void compat_steam_register_callback(void* object, int id) {
+    if (g_steam_drm_free) steam_input_register_callback(object, id);
+}
+void compat_steam_unregister_callback(void* object) {
+    if (g_steam_drm_free && object) steam_input_unregister_callback(object);
+}
+void compat_steam_run_callbacks() {
+    if (g_steam_drm_free) steam_input_run_callbacks();
+}
 int32_t compat_steam_drm_handle() { return g_steam_drm_free ? 1 : 0; }
-void* compat_steam_drm_iface() { return g_steam_drm_free ? (void*)g_steam_drm_sentinel : nullptr; }
-void* compat_steam_drm_iface1(const char*) { return g_steam_drm_free ? (void*)g_steam_drm_sentinel : nullptr; }
-void* compat_steam_drm_iface2(int32_t, const char*) { return g_steam_drm_free ? (void*)g_steam_drm_sentinel : nullptr; }
+void* compat_steam_drm_iface() { return g_steam_drm_free ? (void*)&g_steam_drm_sentinel : nullptr; }
+void* compat_steam_drm_iface1(const char* version) { return steam_drm_iface_for(version); }
+void* compat_steam_drm_iface2(int32_t, const char* version) { return steam_drm_iface_for(version); }
 // Steamworks.NET's CSteamAPIContext.Init() asks the ISteamClient for every interface through the flat accessor
 // SteamAPI_ISteamClient_GetISteam<Iface>(ISteamClient*, HSteamUser, HSteamPipe, version) (a few take only the pipe --
 // the unread integer is harmless on arm64). Hand each the sentinel so Init() stores non-null interface pointers and
 // returns true; without them the managed P/Invoke threw EntryPointNotFoundException and SteamManager.Awake() failed.
 void* compat_steam_drm_client_iface(void*, int32_t, int32_t, const char*) {
-    return g_steam_drm_free ? (void*)g_steam_drm_sentinel : nullptr;
+    return g_steam_drm_free ? (void*)&g_steam_drm_sentinel : nullptr;
 }
 // GetAuthSessionTicket(self, pTicket, cbMaxTicket, pcbTicket, ...): offline, no ticket -> zero the out length and
 // return k_HAuthTicketInvalid (0), so the caller gets an empty, invalid ticket instead of reading uninitialized memory.
@@ -4667,6 +4741,10 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(sys, "_pthread_getschedparam", &compat_pthread_getschedparam);
     reg(sys, "_backtrace", &compat_backtrace);
     reg(sys, "_uuid_generate", &compat_uuid_generate);
+    reg(sys, "_uuid_unparse", &compat_uuid_unparse);
+    reg(sys, "_uuid_unparse_upper", &compat_uuid_unparse);
+    reg(sys, "_uuid_unparse_lower", &compat_uuid_unparse_lower);
+    reg(sys, "____mb_cur_max", +[]() -> int { return 4; });  // UTF-8
     reg(sys, "_CC_SHA256", &compat_cc_sha256);
     {
         namespace cc = darwin::cc;
@@ -4829,6 +4907,8 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(sys, "_mach_vm_deallocate", &compat_mach_vm_deallocate);
     reg(sys, "_vm_allocate", &compat_vm_allocate);
     reg(sys, "_vm_deallocate", &compat_mach_vm_deallocate);
+    reg(sys, "_vm_protect", &compat_vm_protect);
+    reg(sys, "_mach_vm_protect", &compat_vm_protect);
     reg(sys, "_mach_vm_map", &compat_mach_vm_map);
     reg(sys, "_mach_vm_region", &compat_mach_vm_region);
     reg(sys, "_vm_region_64", &compat_mach_vm_region);
@@ -5073,6 +5153,24 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(cg, "_CGFontCopyTableTags", &compat_cg_null1);
     reg(cg, "_CGFontCopyTableForTag", &compat_cg_null2);
     reg(cg, "_CGSessionCopyCurrentDictionary", &compat_cg_session_dict);
+    // Several changes of the display at once: there is one mode, each change is accepted and nothing moves.
+    reg(cg, "_CGBeginDisplayConfiguration", +[](void** config) -> int32_t {
+        static int s_config = 0;
+        if (config) *config = &s_config;
+        return 0;
+    });
+    reg(cg, "_CGConfigureDisplayWithDisplayMode", +[](void*, uint32_t, void*, void*) -> int32_t { return 0; });
+    reg(cg, "_CGCompleteDisplayConfiguration", +[](void*, uint32_t) -> int32_t { return 0; });
+    reg(cg, "_CGCancelDisplayConfiguration", +[](void*) -> int32_t { return 0; });
+    // CGRectNull is {inf, inf, 0, 0}, CGRectInfinite half the largest number to each side.
+    static double s_rect_null[4] = {HUGE_VAL, HUGE_VAL, 0.0, 0.0};
+    static double s_rect_infinite[4] = {-8.98846567431158e307, -8.98846567431158e307, 1.7976931348623157e308,
+                                              1.7976931348623157e308};
+    static double s_point_zero[2] = {0.0, 0.0};
+    reg(cg, "_CGRectNull", s_rect_null);
+    reg(cg, "_CGRectInfinite", s_rect_infinite);
+    reg(cg, "_CGPointZero", s_point_zero);
+    reg(cg, "_CGRectIsNull", +[](double x, double y, double, double) -> bool { return x == HUGE_VAL || y == HUGE_VAL; });
 
     // --- CoreVideo --------------------------------------------------------------------------------------------------
     const char* cv = "CoreVideo";
@@ -5183,6 +5281,13 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(io, "_IORegistryEntryGetChildIterator", &compat_io_registry_child_iterator);
     reg(io, "_IORegistryEntryGetRegistryEntryID", &compat_io_registry_entry_id);
     reg(io, "_IOServiceOpen", &compat_io_service_open);
+    reg(io, "_IOServiceClose", +[](uint32_t) -> int32_t { return 0; });
+    reg(io, "_IOAllowPowerChange", +[](uint32_t, intptr_t) -> int32_t { return 0; });
+    reg(io, "_IOCancelPowerChange", +[](uint32_t, intptr_t) -> int32_t { return 0; });
+    reg(io, "_IODeregisterForSystemPower", +[](uint32_t* notifier) -> int32_t {
+        if (notifier) *notifier = 0;
+        return 0;
+    });
     reg(io, "_KextManagerCopyLoadedKextInfo", &compat_io_null2);
     reg(io, "_KextManagerCreateURLForBundleIdentifier", &compat_io_null2);
 
@@ -5412,14 +5517,8 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
 
     // --- AudioToolbox / CoreAudio: what the shared audio shim does not cover ---------------------------------------
     const char* at = "AudioToolbox";
-    reg(at, "_AUGraphDisconnectNodeInput", &compat_au_ok3);
-    reg(at, "_AUGraphRemoveNode", &compat_au_ok2);
     reg(at, "_AUGraphUpdate", &compat_au_graph_update);
     reg(at, "_AudioComponentRegister", &compat_audio_component_register);
-    reg(at, "_AudioConverterNew", &compat_audio_converter_new);
-    reg(at, "_AudioConverterDispose", &compat_au_ok1);
-    reg(at, "_AudioConverterReset", &compat_au_ok1);
-    reg(at, "_AudioConverterFillComplexBuffer", &compat_audio_converter_fill);
     reg(at, "_AudioUnitRender", &compat_audio_unit_render);
     const char* ca = "CoreAudio";
     reg(ca, "_AudioDeviceCreateIOProcID", &compat_audio_device_create_ioproc);
@@ -5440,9 +5539,9 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(st, "_SteamAPI_Init", &compat_steam_init);
     reg(st, "_SteamInternal_SteamAPI_Init", &compat_steam_internal_init);
     reg(st, "_SteamAPI_Shutdown", &compat_steam_void);
-    reg(st, "_SteamAPI_RunCallbacks", &compat_steam_void);
-    reg(st, "_SteamAPI_RegisterCallback", &compat_steam_void2);
-    reg(st, "_SteamAPI_UnregisterCallback", &compat_steam_void1);
+    reg(st, "_SteamAPI_RunCallbacks", &compat_steam_run_callbacks);
+    reg(st, "_SteamAPI_RegisterCallback", &compat_steam_register_callback);
+    reg(st, "_SteamAPI_UnregisterCallback", &compat_steam_unregister_callback);
     reg(st, "_SteamAPI_GetHSteamUser", &compat_steam_drm_handle);
     // Steamworks.NET's flat API before / around init (handles 0 = none, as the real library returns without Steam).
     reg(st, "_SteamAPI_IsSteamRunning", &compat_steam_is_running);
@@ -5481,10 +5580,15 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(st, "_SteamRemoteStorage", &compat_steam_drm_iface);
     reg(st, "_SteamScreenshots", &compat_steam_drm_iface);
     reg(st, "_SteamHTTP", &compat_steam_drm_iface);
-    reg(st, "_SteamController", &compat_steam_drm_iface);
+    reg(st, "_SteamController", &compat_steam_input_iface);
     reg(st, "_SteamUGC", &compat_steam_drm_iface);
     reg(st, "_SteamMusic", &compat_steam_drm_iface);
-    reg(st, "_SteamInput", &compat_steam_drm_iface);
+    reg(st, "_SteamInput", &compat_steam_input_iface);
+    reg(st, "_SteamAPI_SteamInput_v006", &compat_steam_input_iface6);
+    for (int i = 0; i < kSteamInputMethods; ++i) {
+        const SteamInputExport e = steam_input_export(i);
+        reg(st, (std::string("_SteamAPI_ISteamInput_") + e.name).c_str(), e.fn);
+    }
     // DRM-free: the flat ISteamClient accessors CSteamAPIContext.Init() resolves, one per interface. Init() stops at
     // the first one it cannot find, so the whole set is registered (the game only uses the ones it actually calls).
     reg(st, "_SteamAPI_ISteamClient_GetISteamUser", &compat_steam_drm_client_iface);
@@ -5498,7 +5602,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(st, "_SteamAPI_ISteamClient_GetISteamRemoteStorage", &compat_steam_drm_client_iface);
     reg(st, "_SteamAPI_ISteamClient_GetISteamScreenshots", &compat_steam_drm_client_iface);
     reg(st, "_SteamAPI_ISteamClient_GetISteamHTTP", &compat_steam_drm_client_iface);
-    reg(st, "_SteamAPI_ISteamClient_GetISteamController", &compat_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamController", &compat_steam_input_client_iface);
     reg(st, "_SteamAPI_ISteamClient_GetISteamUGC", &compat_steam_drm_client_iface);
     reg(st, "_SteamAPI_ISteamClient_GetISteamAppList", &compat_steam_drm_client_iface);
     reg(st, "_SteamAPI_ISteamClient_GetISteamMusic", &compat_steam_drm_client_iface);
@@ -5507,7 +5611,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(st, "_SteamAPI_ISteamClient_GetISteamInventory", &compat_steam_drm_client_iface);
     reg(st, "_SteamAPI_ISteamClient_GetISteamVideo", &compat_steam_drm_client_iface);
     reg(st, "_SteamAPI_ISteamClient_GetISteamParentalSettings", &compat_steam_drm_client_iface);
-    reg(st, "_SteamAPI_ISteamClient_GetISteamInput", &compat_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamInput", &compat_steam_input_client_iface);
     reg(st, "_SteamAPI_ISteamClient_GetISteamParties", &compat_steam_drm_client_iface);
     reg(st, "_SteamAPI_ISteamClient_GetISteamRemotePlay", &compat_steam_drm_client_iface);
     reg(st, "_SteamAPI_ISteamClient_GetISteamGameSearch", &compat_steam_drm_client_iface);
@@ -5644,7 +5748,10 @@ void set_free_display_link(bool on) { g_free_display_link.store(on, std::memory_
 
 void set_steam_drm_free(bool on) {
     g_steam_drm_free = on;
-    if (on) MLR_LOGI(kTag, "Steam DRM-free: the offline Steam API shim will pretend init succeeded");
+    if (on) {
+        steam_drm_init_fake_object();
+        MLR_LOGI(kTag, "Steam DRM-free: the offline Steam API shim will pretend init succeeded");
+    }
 }
 
 bool guest_image_loaded(const char* needle) {

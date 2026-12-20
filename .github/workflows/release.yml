@@ -4,14 +4,15 @@
 # the build you tested), then run this workflow on that commit (Actions → Release → Run workflow). It builds the APKs
 # with --keep-version, signed with the key in the secret MACHLATOR_KEYSTORE (base64 of work/debug.keystore), checks that
 # the key is the one of the latest release, builds the Linux tool, and makes release v<version> with all of them
-# attached: a draft to write the notes into and publish, or published at once with the standard notes.
+# attached: a draft, or published at once. What is new comes from release-notes/<version>.md, when that file is there: its
+# first line ("# ...") is the release's title, the rest goes above the standard part (three APKs, Linux, licence).
 name: Release
 
 on:
   workflow_dispatch:
     inputs:
       publish:
-        description: "Publish at once with the standard notes (otherwise: a draft to finish by hand)"
+        description: "Publish at once (otherwise: a draft to look at and publish by hand)"
         type: boolean
         default: false
 
@@ -40,6 +41,12 @@ jobs:
             || { echo "::error::build.gradle.kts does not have versionName $version"; exit 1; }
           if gh release view "v$version" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "::error::v$version is already released: commit the next version first"; exit 1
+          fi
+          if [ -f "release-notes/$version.md" ]; then
+            head -1 "release-notes/$version.md" | grep -q '^# ' \
+              || { echo "::error::release-notes/$version.md must begin with its title: # Machlator $version: ..."; exit 1; }
+          else
+            echo "::warning::no release-notes/$version.md: the release gets the standard notes only"
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "Releasing $version from $GITHUB_SHA"
@@ -114,6 +121,10 @@ jobs:
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: release-notes
+
       - uses: actions/download-artifact@v4
         with:
           pattern: machlator-*
@@ -126,7 +137,15 @@ jobs:
           PUBLISH: ${{ inputs.publish }}
         run: |
           ls -l dist
-          cat > notes.md <<EOF
+          notes="release-notes/$VERSION.md"
+          title="Machlator $VERSION"
+          : > notes.md
+          if [ -f "$notes" ]; then
+            title=$(head -1 "$notes" | sed 's/^# *//' | tr -d '\r')
+            tail -n +2 "$notes" | sed '/./,$!d' > notes.md
+            echo >> notes.md
+          fi
+          cat >> notes.md <<EOF
           ### Three APKs
           | File | Package name | Name on the phone |
           |---|---|---|
@@ -145,4 +164,4 @@ jobs:
           draft=--draft
           [ "$PUBLISH" = true ] && draft=
           gh release create "v$VERSION" dist/* -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "Machlator $VERSION" --notes-file notes.md $draft
+            --title "$title" --notes-file notes.md $draft

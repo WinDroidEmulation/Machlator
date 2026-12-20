@@ -24,6 +24,18 @@ struct CoreClass {
     uint64_t capacity = 0;  // what one of them gets done (cpu_capacity, 1024 = the fastest), 0 = not known
 };
 
+// ---- Priorities a game sets ----------------------------------------------------------------------------------------
+// Linux's nice value for a thread whose attributes carry a Darwin policy (1 other, 2 round robin, 4 first in first out) and
+// priority (15..47 for a program, 31 the default). An app gets no realtime threads here: the nearest thing is a nice value
+// above the frame threads' (-4), so that a game's sound threads are not left waiting behind its workers. 0 = nothing to do:
+// a lowered priority is not applied, the game's frame may wait for such a thread.
+constexpr int kDarwinPolicyOther = 1, kDarwinPolicyRoundRobin = 2, kDarwinPolicyFifo = 4, kDarwinDefaultPriority = 31;
+constexpr int sched_to_nice(int policy, int priority) {
+    const bool realtime = policy == kDarwinPolicyRoundRobin || policy == kDarwinPolicyFifo;
+    if (realtime) return priority > kDarwinDefaultPriority ? -8 : -4;
+    return priority > kDarwinDefaultPriority ? -4 : 0;
+}
+
 // ---- Which cores -----------------------------------------------------------------------------------------------------
 // 0 = leave the thread on every core the process may use.
 struct Masks {

@@ -73,6 +73,10 @@ int32_t AAudioStream_getSampleRate(AAudioStream* stream);
 int32_t AAudioStream_getChannelCount(AAudioStream* stream);
 int32_t AAudioStream_getFramesPerBurst(AAudioStream* stream);
 int32_t AAudioStream_getFramesPerDataCallback(AAudioStream* stream);
+int32_t AAudioStream_getXRunCount(AAudioStream* stream);
+int32_t AAudioStream_getBufferSizeInFrames(AAudioStream* stream);
+int32_t AAudioStream_getBufferCapacityInFrames(AAudioStream* stream);
+aaudio_result_t AAudioStream_setBufferSizeInFrames(AAudioStream* stream, int32_t numFrames);
 
 #ifdef __cplusplus
 }

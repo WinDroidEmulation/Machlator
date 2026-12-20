@@ -23,7 +23,15 @@ struct ImageOwner {
     // For the memory census (log_memory_census): what the game asked for.
     uint32_t w = 0, h = 0, layers = 0, mips = 0, samples = 0, fmt = 0, usage = 0, type = 0;
     uint64_t created_frame = 0;
+    uint32_t caller = 0;  // g_image_callers index, 0 = not taken
 };
+// Where in the game textures are made, for the census: the innermost three of its return addresses (game_addresses), by
+// number. Taken for images of kImageCallerBytes and more; guarded by g_release_mtx like the owners.
+constexpr uint64_t kImageCallerBytes = 128ULL << 10;
+using ImageCaller = std::array<uintptr_t, 3>;
+std::vector<ImageCaller> g_image_callers{ImageCaller{}};
+std::map<ImageCaller, uint32_t> g_image_caller_ids;
+int game_addresses(uintptr_t* out, int most);
 // "GPU memory: images" split by what the game made them for (the log line's "render targets ... textures ..."):
 // [1] textures with MTLTextureUsageRenderTarget (G-buffer, shadow maps, post-processing targets), [2] the rest -
 // the game's streamed textures, which its texture quality and the launcher's "Memory for the game" (mip floor,
@@ -102,8 +110,21 @@ uint64_t alloc_texture_id() {
 // A new image (refs = 1, owned by `tex`) and the views created with it.
 void image_owner_create(MlrMTLTexture* tex, std::initializer_list<VkImageView> views) {
     if (!tex || tex->vk_img.image == VK_NULL_HANDLE) return;
+    ImageCaller from{};
+    if (tex->vk_img.alloc_bytes >= kImageCallerBytes) game_addresses(from.data(), static_cast<int>(from.size()));
     std::lock_guard lock(g_release_mtx);
     ImageOwner& o = g_image_owners[tex->vk_img.image];
+    o.caller = 0;
+    if (from[0] != 0) {
+        const auto it = g_image_caller_ids.find(from);
+        if (it != g_image_caller_ids.end()) {
+            o.caller = it->second;
+        } else if (g_image_callers.size() < 512) {
+            o.caller = static_cast<uint32_t>(g_image_callers.size());
+            g_image_callers.push_back(from);
+            g_image_caller_ids.emplace(from, o.caller);
+        }
+    }
     o.memory = tex->vk_img.memory;
     o.alloc_bytes = tex->vk_img.alloc_bytes;
     o.suballoc = tex->vk_img.suballoc;
@@ -840,29 +861,36 @@ constexpr uint64_t kGpuZeroMinBytes = 1ULL << 20;
 
 // Buffers at least this large name their callers in the game (label + a "Large buffer" log line).
 constexpr uint64_t kBigBufferCallerBytes = 8ULL << 20;
-// The game's own return addresses on the current stack, innermost first (up to 6), found by walking the frame-pointer
+// The game's own calls on the current stack, innermost first (up to `most`), found by walking the frame-pointer
 // chain (the Apple arm64 ABI keeps frame records; so does the NDK's arm64 code). The game is mapped at its link
 // address (slide 0), so the numbers match the binary and work/cp2077_export_labels.tsv.
-std::string game_callers() {
+int game_addresses(uintptr_t* out, int most) {
     constexpr uintptr_t kGameLo = 0x100000000ULL, kGameHi = 0x100000000ULL + (256ULL << 20);
-    std::string out;
     auto fp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
     int found = 0;
-    for (int depth = 0; depth < 40 && fp != 0 && found < 6; ++depth) {
+    for (int depth = 0; depth < 40 && fp != 0 && found < most; ++depth) {
         if (fp & 0xF) break;
         const auto* rec = reinterpret_cast<const uintptr_t*>(fp);
         const uintptr_t next = rec[0];
         const uintptr_t lr = rec[1] & 0x0000FFFFFFFFFFFFULL;  // no pointer authentication in this build, mask anyway
-        if (lr >= kGameLo && lr < kGameHi) {
-            char one[24];
-            std::snprintf(one, sizeof(one), "%s0x%llx", found ? "<" : "", static_cast<unsigned long long>(lr - 4));
-            out += one;
-            ++found;
-        }
+        if (lr >= kGameLo && lr < kGameHi) out[found++] = lr - 4;
         if (next <= fp || next - fp > (4ULL << 20)) break;  // frames go up the stack, a few MiB at most
         fp = next;
     }
-    return found ? out : "?";
+    return found;
+}
+std::string address_chain(const uintptr_t* a, int n) {
+    std::string out;
+    for (int i = 0; i < n && a[i] != 0; ++i) {
+        char one[24];
+        std::snprintf(one, sizeof(one), "%s0x%llx", i ? "<" : "", static_cast<unsigned long long>(a[i]));
+        out += one;
+    }
+    return out.empty() ? "?" : out;
+}
+std::string game_callers() {
+    uintptr_t a[6] = {};
+    return address_chain(a, game_addresses(a, 6));
 }
 
 // An allocation that failed is tried again once memory the runtime still holds had a chance to come back (released
@@ -1728,6 +1756,7 @@ void* dev_new_texture(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* des
             for (uint32_t m = 0; m < tex->mip_skip; ++m) {
                 bytes += ((tex->width >> m) + bd - 1) / bd * (((tex->height >> m) + bd - 1) / bd) * bb * layers;
             }
+            tex->mip_skip_bytes = bytes;
             g_stat_tex_cap.fetch_add(1, std::memory_order_relaxed);
             g_stat_tex_cap_bytes.fetch_add(bytes, std::memory_order_relaxed);
         }
@@ -2084,12 +2113,16 @@ uint64_t tex_pixel_format(MlrMTLTexture* t, objc::SEL) { return t ? t->mtl_pixel
 // -[MTLResource allocatedSize]: the image's VkMemoryRequirements size (a view reports its image's). Until 0.1.214 it was
 // width * height * depth * 4 whatever the format, mip levels and layers. Texture buffers report the bytes they span
 // in their buffer; an image without an allocation of its own (swapchain) the packed size of its levels.
+// A texture made without its largest levels (texture_mip_skip) answers with them, as it would be on a Mac: a game that
+// streams textures keeps its budget with these sizes. With the size of the small image its budget never filled, so it
+// brought every texture back to its full size again and again; No Man's Sky bakes its procedural textures anew each time
+// (log 0.5.15 214745: 2.9 times the 2048x4096 passes of the run without the limit, frames of 0.5-2 s while loading).
 uint64_t tex_allocated_size(MlrMTLTexture* t, objc::SEL) {
     if (!t) return 0;
     if (t->vk_img.image == VK_NULL_HANDLE) {
         return t->tbuf_bpp ? std::min<uint64_t>(t->tbuf_bytes, t->width * t->tbuf_bpp) : 0;
     }
-    if (t->vk_img.alloc_bytes) return t->vk_img.alloc_bytes;
+    if (t->vk_img.alloc_bytes) return t->vk_img.alloc_bytes + t->mip_skip_bytes;
     uint32_t blk_bytes = 4, blk_dim = 1;
     vk_format_block_info(t->vk_img.format, blk_bytes, blk_dim);
     uint64_t bytes = 0;
@@ -2098,7 +2131,7 @@ uint64_t tex_allocated_size(MlrMTLTexture* t, objc::SEL) {
         const uint64_t d = std::max(1u, t->vk_img.depth >> m);
         bytes += ((w + blk_dim - 1) / blk_dim) * ((h + blk_dim - 1) / blk_dim) * blk_bytes * d;
     }
-    return bytes * std::max(1u, t->vk_img.array_layers);
+    return bytes * std::max(1u, t->vk_img.array_layers) + t->mip_skip_bytes;
 }
 // --- CPU copies of Shared textures (getBytes:, 0.2.14) ---------------------------------------------------------------
 // A Shared / Managed MTLTexture is readable by the CPU (-getBytes:...); its Vulkan twin is an optimal-tiling image that
@@ -2514,8 +2547,10 @@ void log_memory_census() {
     std::vector<Img> imgs;
     uint64_t rt_full = 0, rt_full_n = 0, rt_bytes = 0, tex_big = 0, tex_big_n = 0;
     uint32_t max_w = 0, max_h = 0;
+    std::vector<ImageCaller> callers;
     {
         std::lock_guard lock(g_release_mtx);
+        callers = g_image_callers;
         imgs.reserve(g_image_owners.size());
         for (const auto& [img, o] : g_image_owners) {
             if (o.kind == 0 || o.alloc_bytes == 0) continue;
@@ -2559,6 +2594,58 @@ void log_memory_census() {
              imgs.size(), static_cast<double>(rt_bytes) / (1 << 20), static_cast<unsigned long long>(rt_full_n), max_w,
              max_h, static_cast<double>(rt_full) / (1 << 20), static_cast<unsigned long long>(tex_big_n),
              static_cast<double>(tex_big) / (1 << 20), top.c_str());
+
+    // The same images summed: by what they are, and by where in the game they were made. Thousands of middling textures
+    // are not seen among the largest ones (No Man's Sky, 0.5.14: 5.3 GiB, 1.4 GiB of it in images of 4 MiB and more).
+    struct Sum {
+        uint64_t n = 0, bytes = 0;
+        uint32_t w = 0, h = 0;  // of the largest one, for the list by place
+        uint64_t most = 0;
+    };
+    std::map<std::string, Sum> kinds;
+    std::map<uint32_t, Sum> places;
+    for (const Img& e : imgs) {
+        const ImageOwner& o = e.o;
+        char what[96];
+        std::snprintf(what, sizeof(what), "%s %ux%ux%u fmt%u mip%u%s%s", o.kind == 1 ? "RT" : "tex", o.w, o.h, o.layers, o.fmt,
+                      o.mips, o.samples > 1 ? " MSAA" : "", (o.usage & 0x2) ? " W" : "");
+        Sum& k = kinds[what];
+        ++k.n;
+        k.bytes += e.bytes;
+        Sum& p = places[o.caller];
+        ++p.n;
+        p.bytes += e.bytes;
+        if (e.bytes > p.most) {
+            p.most = e.bytes;
+            p.w = o.w;
+            p.h = o.h;
+        }
+    }
+    const auto largest = [](const auto& m, size_t most) {
+        std::vector<typename std::decay_t<decltype(m)>::const_iterator> v;
+        for (auto it = m.begin(); it != m.end(); ++it) v.push_back(it);
+        std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a->second.bytes > b->second.bytes; });
+        if (v.size() > most) v.resize(most);
+        return v;
+    };
+    std::string by_kind, by_place;
+    for (const auto& it : largest(kinds, 24)) {
+        char one[160];
+        std::snprintf(one, sizeof(one), "%s%.0f = %llu of %s", by_kind.empty() ? "" : "; ", static_cast<double>(it->second.bytes) / (1 << 20),
+                      static_cast<unsigned long long>(it->second.n), it->first.c_str());
+        by_kind += one;
+    }
+    for (const auto& it : largest(places, 12)) {
+        char one[96];
+        std::snprintf(one, sizeof(one), "%s%.0f = %llu (up to %ux%u) ", by_place.empty() ? "" : "; ",
+                      static_cast<double>(it->second.bytes) / (1 << 20), static_cast<unsigned long long>(it->second.n), it->second.w,
+                      it->second.h);
+        by_place += one;
+        by_place += it->first == 0 ? "small or not known" : address_chain(callers[it->first].data(), 3);
+    }
+    MLR_LOGI(kTag, "Memory census, images by kind (%zu kinds; MiB = count of kind): %s", kinds.size(), by_kind.c_str());
+    MLR_LOGI(kTag, "Memory census, images by the place in the game that made them (MiB = count, innermost call first): %s",
+             by_place.c_str());
 
     struct Buf {
         uint64_t size;

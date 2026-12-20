@@ -217,10 +217,24 @@ void test_pack(const std::string& path) {
     }
     ::unlink(path.c_str());
 }
+// What a start waits for (below 2), what can come later (2).
+void test_rank() {
+    using K = KernelKind;
+    for (const bool many : {false, true}) {
+        check(build_rank(K::Sort, false, many) == 0 && build_rank(K::SortKeys, true, many) == 0 &&
+              build_rank(K::IntoScene, false, many) == 0 && build_rank(K::EffectStart, true, many) == 0,
+              "what many effects share comes first");
+        check(build_rank(K::EffectStep, true, many) == 1, "RE Engine's next");
+        check(build_rank(K::Particles, false, many) == 2, "a simulation the game has not made can come later");
+    }
+    check(build_rank(K::Particles, true, false) == 1, "one it has made is waited for");
+    check(build_rank(K::Particles, true, true) == 2, "but not in a game that makes thousands of them (Lies of P)");
+}
 }  // namespace
 
 int main() {
     test_names();
+    test_rank();
     test_group_size();
     test_pack("/tmp/mlr_particles_test_" + std::to_string(::getpid()) + ".pack");
     std::printf(g_failed ? "%d FAILED\n" : "all passed\n", g_failed);

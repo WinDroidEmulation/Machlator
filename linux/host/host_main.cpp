@@ -301,6 +301,10 @@ int main(int argc, char** argv) {
     cfg.height = window.height();
     cfg.min_log_level = opt.debug_log ? machlator::LogLevel::Debug : machlator::LogLevel::Info;
     cfg.display_hz = window.refresh_hz();
+    // Android's launcher calls nativeSetGameScreenRate() with the display's refresh rate; the Linux host has no
+    // launcher, so hand the rate reported by HostWindow::refresh_hz() to the frameworks. Otherwise DisplayConfig's
+    // refresh_hz stays at its 60 Hz default and the game (CVDisplayLink / NSScreen / CGDisplayMode) runs at 60 Hz.
+    machlator::frameworks::set_screen_rate(cfg.display_hz);
     if (machlator::game::GameProfile* p = machlator::game::find_profile(id)) cfg.profile_id = p->id();
     // Steam's HDR switch still decides: with it off, gamescope offers no HDR10 surface.
     cfg.hdr_output = read_display_hdr();
