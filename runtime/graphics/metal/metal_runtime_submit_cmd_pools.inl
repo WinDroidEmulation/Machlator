@@ -6,7 +6,8 @@
 // phase 5: split without changing the compiled code).
 
 uint64_t cb_status(MlrMTLCommandBuffer* cb, objc::SEL) {
-    const uint64_t s = cb ? cb->status.load(std::memory_order_acquire) : 0;
+    uint64_t s = cb ? cb->status.load(std::memory_order_acquire) : 0;
+    if (s < 4 && cb && cb->wait_left_out.load(std::memory_order_acquire)) s = 4;  // MTLCommandBufferStatusCompleted
     gpu_polls::status_reads.fetch_add(1, std::memory_order_relaxed);
     if (s == 2 || s == 3) gpu_polls::status_not_done.fetch_add(1, std::memory_order_relaxed);  // committed / scheduled
     else if (s < 2) gpu_polls::status_uncommitted.fetch_add(1, std::memory_order_relaxed);

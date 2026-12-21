@@ -984,6 +984,7 @@ int darwin_dup2(int from, int to) {
         sync_darwin_errno_from_host();
         return r;
     }
+    kqueue_note_dup(from, r);
     if (r != from) vfs::dup_fd(from, r);
     return r;
 }
@@ -1164,6 +1165,19 @@ const char* g_sys_signame[32] = {
     "Signal 0", "hup", "int", "quit", "ill", "trap", "abrt", "emt", "fpe", "kill", "bus", "segv", "sys", "pipe", "alrm",
     "term", "urg", "stop", "tstp", "cont", "chld", "ttin", "ttou", "io", "xcpu", "xfsz", "vtalrm", "prof", "winch", "info",
     "usr1", "usr2"};
+
+// locale_charset() of libiconv (Apple's libiconv.2.dylib exports it): the code set of the current locale. Mono's
+// eglib g_get_charset() calls it and compares the answer with "UTF-8" without a null check, so an unresolved stub
+// (nullptr) crashed Unity Mono games at start (Floppy Knights 2.0.5: strcmp in libc on the first string
+// conversion). The answer matches nl_langinfo(CODESET).
+extern "C" const char* darwin_locale_charset() { return "UTF-8"; }
+// Darwin's getc_unlocked / putc_unlocked are macros on the FILE itself: _p, _r and _w (offsets 0, 8, 12; _lbfsize 40)
+// and, when the buffer runs out, a call to __srget / __swbuf. A game's FILE* is bionic's, which has the same first
+// fields and whose own getc_unlocked / putc_unlocked work on them the same way, so the two calls hand on to those (the
+// refill or flush resets the counts the macro already lowered). Ren'Py's Python reads its scripts this way, between
+// flockfile and funlockfile (Doki Doki Literature Club Plus: "Non-UTF-8 code starting with '\xc0'" on the stubs).
+extern "C" int darwin___srget(FILE* fp) { return getc_unlocked(fp); }
+extern "C" int darwin___swbuf(int c, FILE* fp) { return putc_unlocked(c, fp); }
 
 // nl_langinfo(item): Darwin's nl_item numbers (langinfo.h) differ from Bionic's, so the answer is Darwin's C locale
 // with a UTF-8 code set (what a Mac answers under LANG=*.UTF-8), item by item.
@@ -2641,6 +2655,9 @@ void register_darwin_symbols(
     reg("_mktemp", &darwin_mktemp);
     // Locale, strings, conversion.
     reg("_nl_langinfo", &darwin_nl_langinfo);
+    reg("_locale_charset", &darwin_locale_charset);  // libiconv; Mono g_get_charset (Floppy Knights)
+    reg("___srget", &darwin___srget);  // Darwin's getc_unlocked macro (Ren'Py's Python)
+    reg("___swbuf", &darwin___swbuf);  // Darwin's putc_unlocked macro
     reg("_sys_signame", &g_sys_signame);  // data: the array itself
     reg("__dispatch_queue_attr_concurrent", &g_dispatch_queue_attr_concurrent);  // data
     reg("_stpcpy", static_cast<char* (*)(char*, const char*)>(&::stpcpy));

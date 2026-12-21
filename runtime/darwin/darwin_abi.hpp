@@ -267,6 +267,9 @@ void sync_darwin_errno_from_host();
 // the game holds (fopen, fileno): read / write / lseek / fstat on it are not refused even if the game once closed an
 // earlier descriptor with this number.
 int guest_fd_adopt(int fd);
+// A kqueue belongs to the open file description, shared by every duplicate descriptor.
+void kqueue_note_dup(int from, int to);
+void kqueue_note_close(int fd);
 // A thread is about to block in recv / accept on the game's socket (+1), or came back (-1).
 void socket_wait_add(int fd, int delta);
 void guest_fd_to_stdio(int fd);
@@ -280,6 +283,9 @@ std::string remap_darwin_path(const char* path);
 // to. Android's and some Linux hosts' "/" is a small read-only image with 0 bytes free; then the answer is the volume
 // of the user's folder. 0, or -1 with errno. Every free space question of a game goes through it.
 int host_volume_stat(const std::string& host_path, struct ::statvfs* out);
+// The standard /System/Library/CoreServices/SystemVersion.plist (macOS 15.5, the version the rest of the runtime
+// reports). The runtime has no /System: remap_darwin_path serves this text as a file under the user data dir.
+const char* system_version_plist();
 // A shim is about to write or make this host path past the darwin_* file calls: the table of the game's folder
 // (darwin_errno_fs.cpp) must not answer for it from before.
 void note_host_path_changed(const std::string& host);

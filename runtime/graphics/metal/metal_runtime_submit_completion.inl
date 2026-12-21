@@ -448,6 +448,7 @@ bool g_cq_thread_started = false;
 // Statistics for the periodic "GPU sync" log line.
 std::atomic<uint64_t> g_stat_handlers{0}, g_stat_sched_handlers{0}, g_stat_listeners{0}, g_stat_signals{0};
 std::atomic<uint64_t> g_stat_wait_completed{0}, g_stat_wait_completed_ns{0};
+std::atomic<uint64_t> g_stat_copy_waits_left_out{0};  // waits for texture copies that returned at once (copy_wait.hpp)
 std::atomic<uint64_t> g_stat_gpu_busy_ns{0}, g_stat_cmdbufs_done{0}, g_stat_max_latency_ns{0};
 
 // Battery saver of the game's frame generation (MetalDebugOptions::mtlfx_fg_eco, the word "eco" in the marker file).
@@ -955,6 +956,7 @@ void completion_thread_main() {
                         if (!s_hang_dumped.exchange(true)) {
                             dump_unfinished_submits(3);
                             dump_breadcrumbs(true);
+                            trail::dump();
                             // A hang does not always end in DEVICE_LOST: the player closes the game, or the
                             // system kills it (Frostpunk 2, 0.1.84: command buffer #6103 hung, no device loss, no
                             // tombstone). Point at the Debug switch here as well, as the DEVICE_LOST path does.
@@ -1116,6 +1118,7 @@ void enqueue_completion(MlrMTLCommandBuffer* cb, VkFence fence, bool failed) MLR
 
 void cb_add_completed_handler(MlrMTLCommandBuffer* cb, objc::SEL, void* block) {
     if (!cb || !block) return;
+    note_other_work(cb);
     void* copy = darwin_Block_copy(block);
     {
         // The completion thread sets the final status first and takes what was added after the commit afterwards, under
@@ -1140,6 +1143,7 @@ void cb_add_completed_handler(MlrMTLCommandBuffer* cb, objc::SEL, void* block) {
 }
 void cb_add_scheduled_handler(MlrMTLCommandBuffer* cb, objc::SEL, void* block) {
     if (!cb || !block) return;
+    note_other_work(cb);
     void* copy = darwin_Block_copy(block);
     {
         // Until the completion thread has its entry the handler goes with it; once enqueue_completion took the entry
@@ -1299,6 +1303,7 @@ void shared_event_dtor(objc::ObjcObject* ev) {
 
 void cb_queue_event_wait(MlrMTLCommandBuffer* cb, void* ev, std::atomic<uint64_t>* value, uint64_t v) {
     if (!cb || !ev || !value) return;
+    note_other_work(cb);
     objc::retain_object(static_cast<objc::ObjcObject*>(ev));
     std::lock_guard lock(g_cbsync_mtx);
     CbSyncInfo& info = g_cbsync[cb];
@@ -1308,6 +1313,7 @@ void cb_queue_event_wait(MlrMTLCommandBuffer* cb, void* ev, std::atomic<uint64_t
 
 void cb_queue_event_signal(MlrMTLCommandBuffer* cb, void* ev, std::atomic<uint64_t>* value, uint64_t v) {
     if (!cb || !ev || !value) return;
+    note_other_work(cb);
     // `value` points into the event object: the command buffer keeps the event alive until the signal was applied
     // (Metal retains it too).
     objc::retain_object(static_cast<objc::ObjcObject*>(ev));
@@ -1334,6 +1340,13 @@ void cb_wait_completed(MlrMTLCommandBuffer* cb, objc::SEL) {
     enqueue_order::release_for(cb);  // a buffer held for an earlier one cannot be waited for: it goes now
     if (!cb || cb->submit_seq == 0) return;
     if (g_handled_seq.load(std::memory_order_acquire) >= cb->submit_seq) return;
+    if (g_skip_copy_waits.load(std::memory_order_relaxed) &&
+        !copy_wait_needed(cb->tex_copies.load(std::memory_order_relaxed), cb->other_work.load(std::memory_order_relaxed),
+                          cb->submit_seq, g_completed_seq.load(std::memory_order_acquire))) {
+        cb->wait_left_out.store(true, std::memory_order_release);
+        g_stat_copy_waits_left_out.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     const int64_t t0 = mono_now_ns();
     {
         scheduled_dispatch::HandlerWaits waits;

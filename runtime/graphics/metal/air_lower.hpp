@@ -70,7 +70,8 @@ constexpr uint32_t kSpvBuiltInInstanceIndex = 43;
 
 constexpr uint64_t kTexGpuIdBase = 0x10000001ULL;
 constexpr uint64_t kSmpGpuIdBase = 0x20000001ULL;
-// Must match kMaxBindlessTextures / kMaxBindlessSamplers in metal_runtime.cpp (powers of two).
+// Must match kMaxBindlessTextures / kMaxBindlessSamplers in metal_runtime.cpp (powers of two). Images only: texture
+// buffers are numbered on their own (kTexBufHandleBit, texture_buffer_slots()).
 constexpr uint64_t kBindlessTextureSlots = 65536;
 constexpr uint64_t kBindlessSamplerSlots = 1024;
 // StageArgs layout shared with metal_runtime.cpp: buffers[32] (u64) @0, textures[64] (u32) @256,
@@ -948,7 +949,7 @@ private:
     void lower_insertvalue(const AirInst& inst);
 
     // --- air_lower_textures.cpp: Textures and samplers.
-    void emit_slot64(uint32_t dst, uint32_t handle, uint64_t base);
+    uint32_t emit_texbuf_slot64(uint32_t handle);
     uint32_t emit_slot32(uint32_t handle, uint64_t base);
     uint32_t emit_handle_slot(uint32_t handle, uint64_t base);
     void nonuniform(uint32_t id, uint32_t slot_a, uint32_t slot_b = 0);

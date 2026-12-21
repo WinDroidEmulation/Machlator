@@ -433,6 +433,7 @@ void register_core_haptics(loader::SymbolResolver& resolver) {
     g_cls_adv_player = objc::register_class("_CHHapticAdvancedPatternPlayer", g_cls_player, sizeof(PlayerObj));
     // The mixer holds a player's state, never the player: one the game lets go of goes with its pool.
     objc::set_pool_managed(g_cls_player, true);
+    objc::set_pool_managed(g_cls_pattern, true);  // a player takes the pattern's data, never the object
     objc::set_pool_managed(g_cls_adv_player, true);
     ObjcClass* cls_dev = objc::register_class("GCDeviceHaptics", nsobj, sizeof(ObjcObject));
     g_device_haptics = objc::alloc_object(cls_dev, sizeof(ObjcObject));
@@ -514,6 +515,8 @@ void register_core_haptics(loader::SymbolResolver& resolver) {
     M(g_cls_engine, "isAutoShutdownEnabled", +[](EngineObj* e, SEL) -> bool { return e && e->auto_shutdown; });
     M(g_cls_engine, "isMutedForHaptics", +[](EngineObj*, SEL) -> bool { return false; });
     M(g_cls_engine, "setIsMutedForHaptics:", +[](EngineObj*, SEL, bool) {});
+    M(g_cls_engine, "isMutedForAudio", +[](EngineObj*, SEL) -> bool { return false; });  // no audio events are played
+    M(g_cls_engine, "setIsMutedForAudio:", +[](EngineObj*, SEL, bool) {});
     M(g_cls_engine, "createPlayerWithPattern:error:", +[](EngineObj* e, SEL, void* pat, void** error) -> void* {
         return new_player(e, pat, error, false);
     });
@@ -605,8 +608,11 @@ void register_core_haptics(loader::SymbolResolver& resolver) {
         std::string why;
         const bool good = parse_pattern_dict(dict, *data, why);
         // The pattern is copied out. Control writes one with some two hundred events for every rumble: 13 dictionaries
-        // and numbers an event stayed for good (log 2026-12-14: 821 thousand of them after 35 minutes).
+        // and numbers an event stayed for good (log 2026-12-14: 821 thousand of them after 35 minutes). Its
+        // makeHapticPatternDict returns the dictionary autoreleased: without the second line that reference stayed up to
+        // 0.5.22, and the dictionary with everything in it.
         drop_literal_refs(dict);
+        objc::vouch_unkept(dict);
         if (!good) {
             objc::release_object(self);
             set_error(error, make_error(kErrInvalidPattern, why.c_str()));

@@ -14,6 +14,7 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "graphics/metal/air_module.hpp"
@@ -263,6 +264,8 @@ int main(int argc, char** argv) {
     if (std::getenv("MLR_CORPUS_SG_ACTIVE_SOURCE")) machlator::gfx::metal::set_subgroup_inactive_source_unsafe(true);
     // MLR_CORPUS_CLIP_EMUL=1: clip distances emulated (driver without shaderClipDistance, Mali).
     if (std::getenv("MLR_CORPUS_CLIP_EMUL")) machlator::gfx::metal::set_clip_distance_emulated(true);
+    // Helper pixels kept through texel reads (Turnip on Adreno 8xx, metal_shaders.hpp set_helper_texel_reads).
+    if (std::getenv("MLR_CORPUS_HELPER_TEX")) machlator::gfx::metal::set_helper_texel_reads(true);
     // MLR_CORPUS_UBO=1: `constant` [[buffer(0..7)]] read as push-descriptor uniform blocks (kUboSet), as the runtime
     // does where VkContext::ubo_cbuffers() is on.
     if (std::getenv("MLR_CORPUS_UBO")) machlator::gfx::metal::set_ubo_cbuffers(true);
@@ -277,6 +280,13 @@ int main(int argc, char** argv) {
     fs::path out_dir = argv[2];
     std::string filter = argc > 3 ? argv[3] : "";
     fs::create_directories(out_dir);
+    // "@file": only the functions whose hash starts with one of the words of that file (the tags of a phone log).
+    std::unordered_set<std::string> wanted;
+    if (!filter.empty() && filter[0] == '@') {
+        std::ifstream f(filter.substr(1));
+        for (std::string w; f >> w;) wanted.insert(w.substr(w.find(':') + 1, 12));
+        filter.clear();
+    }
 
     // A regular file (e.g. the game's staticshadermetal_final.cache) is scanned for embedded MTLB
     // metallibs; every function of every metallib is translated.
@@ -336,6 +346,7 @@ int main(int argc, char** argv) {
                     ++kernel_no;
                 }
                 if (!filter.empty() && std::string(stem).find(filter) == std::string::npos) continue;
+                if (!wanted.empty() && !wanted.contains(hash.substr(0, 12))) continue;
                 if (std::getenv("MLR_CORPUS_DUMP_BC")) {  // raw AIR bitcode next to the .spv (for llvm-dis)
                     std::ofstream b(out_dir / (std::string(stem) + ".air.bc"), std::ios::binary);
                     b.write(reinterpret_cast<const char*>(fn.bitcode.data()), static_cast<std::streamsize>(fn.bitcode.size()));

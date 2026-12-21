@@ -46,6 +46,37 @@ xcb_atom_t intern(xcb_connection_t* c, const char* name) {
     return a;
 }
 
+// gamescope's frame rate limit properties on the first Xwayland root window:
+// - GAMESCOPE_FPS_LIMIT is the legacy X11 target FPS (0 = no limit).
+// - GAMESCOPE_LIMITER_FEEDBACK is gamescope's authoritative limiter state (0 = off, 1 = active). When Steam uses the
+//   dynamic Wayland limiter (STEAM_GAMESCOPE_DYNAMIC_FPSLIMITER=1), Steam can leave a stale remembered value (e.g. 60)
+//   in GAMESCOPE_FPS_LIMIT even while frame limiting is disabled, so gate GAMESCOPE_FPS_LIMIT on the feedback atom
+//   whenever gamescope publishes it.
+constexpr char kFpsLimitAtom[] = "GAMESCOPE_FPS_LIMIT";
+constexpr char kLimiterFeedbackAtom[] = "GAMESCOPE_LIMITER_FEEDBACK";
+
+// Reads a 32-bit CARDINAL from a window property. False when the property is absent or has another type.
+bool read_cardinal(xcb_connection_t* c, xcb_window_t w, xcb_atom_t atom, uint32_t& out) {
+    if (!c || atom == XCB_ATOM_NONE) return false;
+    xcb_get_property_reply_t* r =
+        xcb_get_property_reply(c, xcb_get_property(c, 0, w, atom, XCB_ATOM_CARDINAL, 0, 1), nullptr);
+    const bool ok = r && r->type == XCB_ATOM_CARDINAL && xcb_get_property_value_length(r) >= 4;
+    if (ok) out = *static_cast<const uint32_t*>(xcb_get_property_value(r));
+    std::free(r);
+    return ok;
+}
+
+// Effective gamescope FPS limit: 0 when GAMESCOPE_LIMITER_FEEDBACK is present and 0 (limiter disabled), otherwise
+// GAMESCOPE_FPS_LIMIT (0 when absent).
+uint32_t read_gamescope_fps_limit(xcb_connection_t* c, xcb_window_t root, xcb_atom_t limit_atom,
+                                  xcb_atom_t feedback_atom) {
+    uint32_t feedback = 1;
+    if (read_cardinal(c, root, feedback_atom, feedback) && feedback == 0) return 0;
+    uint32_t limit = 0;
+    read_cardinal(c, root, limit_atom, limit);
+    return limit;
+}
+
 // The X server's current refresh rate for the display Machlator is on, from XRandR.  libX11 and libXrandr are
 // opened at run time (the cross build has no XRandR headers): gamescope's Xwayland reports the compositor's mode
 // (120 Hz on the Odin 3) and an X11 desktop its output's mode.  0 when XRandR is unavailable.
@@ -142,6 +173,67 @@ bool HostWindow::open(const std::string& title, uint32_t width, uint32_t height)
         hz_source = "Xrandr";
     }
     std::fprintf(stderr, "machlator: display refresh rate %.2f Hz (%s)\n", refresh_hz_, hz_source);
+
+    // Frame rate limit: MLR_FPS_LIMIT overrides everything; otherwise gamescope's GAMESCOPE_FPS_LIMIT root property
+    // (Steam's QAM frame limit slider). With --xwayland-count 2 games run on a second Xwayland (:1) while the property
+    // is set on the first (:0), so watch that server when needed.
+    if (const char* l = std::getenv("MLR_FPS_LIMIT"); l && *l) {
+        char* end = nullptr;
+        const unsigned long v = std::strtoul(l, &end, 10);
+        if (end != l && *end == '\0') {
+            uint32_t limit = static_cast<uint32_t>(v > 240 ? 240 : v);
+            if (limit != 0 && limit < 5) limit = 5;
+            fps_limit_.store(limit, std::memory_order_relaxed);
+            fps_limit_locked_ = true;
+        } else {
+            std::fprintf(stderr, "machlator: ignoring MLR_FPS_LIMIT='%s' (expected a number)\n", l);
+        }
+    }
+    if (!fps_limit_locked_) {
+        xcb_connection_t* watch_conn = c;
+        xcb_window_t watch_root = screen->root;
+        bool watch_on_input_conn = true;
+        uint32_t xwl_id = 0;
+        const bool have_xwl_id = read_cardinal(c, screen->root, intern(c, "GAMESCOPE_XWAYLAND_SERVER_ID"), xwl_id);
+        const bool gamescope_env = std::getenv("GAMESCOPE_LIMITER_FILE") != nullptr ||
+                                   std::getenv("GAMESCOPE_WAYLAND_DISPLAY") != nullptr;
+        const bool on_secondary_xwayland = (have_xwl_id && xwl_id != 0) || (!have_xwl_id && gamescope_env);
+        if (on_secondary_xwayland) {
+            // gamescope's first Xwayland server, normally :0.
+            xcb_connection_t* fc = xcb_connect(":0", nullptr);
+            xcb_screen_iterator_t fit{};
+            if (fc && !xcb_connection_has_error(fc)) fit = xcb_setup_roots_iterator(xcb_get_setup(fc));
+            if (fc && fit.rem) {
+                watch_conn = fc;
+                watch_root = fit.data->root;
+                watch_on_input_conn = false;
+            } else {
+                if (fc) xcb_disconnect(fc);
+                watch_conn = nullptr;
+            }
+        }
+        if (watch_conn) {
+            fps_limit_atom_ = intern(watch_conn, kFpsLimitAtom);
+            fps_feedback_atom_ = intern(watch_conn, kLimiterFeedbackAtom);
+            fps_root_ = watch_root;
+            if (fps_limit_atom_ != XCB_ATOM_NONE) {
+                const uint32_t initial =
+                    read_gamescope_fps_limit(watch_conn, fps_root_, fps_limit_atom_, fps_feedback_atom_);
+                fps_limit_.store(initial, std::memory_order_relaxed);
+                const uint32_t root_mask = XCB_EVENT_MASK_PROPERTY_CHANGE;
+                xcb_change_window_attributes(watch_conn, fps_root_, XCB_CW_EVENT_MASK, &root_mask);
+                if (watch_on_input_conn) {
+                    fps_watch_on_input_conn_ = true;
+                } else {
+                    fps_conn_ = watch_conn;
+                    xcb_flush(watch_conn);
+                    std::thread([this] { fps_watch_loop(); }).detach();
+                }
+            } else if (!watch_on_input_conn) {
+                xcb_disconnect(watch_conn);
+            }
+        }
+    }
 
     const xcb_window_t w = xcb_generate_id(c);
     const uint32_t mask = XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK;
@@ -291,7 +383,38 @@ void HostWindow::input_loop() {
                 if (cm->data.data32[0] == delete_atom_) fw::request_app_quit();
                 break;
             }
+            case XCB_PROPERTY_NOTIFY: {
+                auto* p = reinterpret_cast<xcb_property_notify_event_t*>(ev);
+                if (fps_watch_on_input_conn_ && p->window == fps_root_ &&
+                    (p->atom == fps_limit_atom_ || (fps_feedback_atom_ != XCB_ATOM_NONE && p->atom == fps_feedback_atom_))) {
+                    update_fps_limit(read_gamescope_fps_limit(c, fps_root_, fps_limit_atom_, fps_feedback_atom_));
+                }
+                break;
+            }
             default: break;
+        }
+        std::free(ev);
+    }
+}
+
+void HostWindow::update_fps_limit(uint32_t limit) {
+    if (fps_limit_locked_) return;
+    if (fps_limit_.exchange(limit, std::memory_order_relaxed) == limit) return;
+    std::fprintf(stderr, "machlator: GAMESCOPE_FPS_LIMIT = %u\n", limit);
+    if (fps_limit_cb_) fps_limit_cb_(limit);
+}
+
+void HostWindow::fps_watch_loop() {
+    auto* c = static_cast<xcb_connection_t*>(fps_conn_);
+    for (;;) {
+        xcb_generic_event_t* ev = xcb_wait_for_event(c);
+        if (!ev) break;  // the X server connection is gone
+        if ((ev->response_type & 0x7F) == XCB_PROPERTY_NOTIFY) {
+            auto* p = reinterpret_cast<xcb_property_notify_event_t*>(ev);
+            if (p->window == fps_root_ &&
+                (p->atom == fps_limit_atom_ || (fps_feedback_atom_ != XCB_ATOM_NONE && p->atom == fps_feedback_atom_))) {
+                update_fps_limit(read_gamescope_fps_limit(c, fps_root_, fps_limit_atom_, fps_feedback_atom_));
+            }
         }
         std::free(ev);
     }

@@ -113,22 +113,22 @@ private fun testChoices() {
 }
 
 private fun testMtlfxUpscaler() {
-    eq(MtlfxUpscaler.choices(false).map { MtlfxUpscaler.label(it) }, listOf("FSR 3.1", "SGSR 2", "FSR 4 Lite"), "FSR 3.1 first, no upscaler of the port's own")
-    eq(MtlfxUpscaler.choices(true).map { MtlfxUpscaler.label(it) }, listOf("FSR 3.1", "SGSR 2", "FSR 4 Lite", "FSR 4"), "FSR 4 in debug mode")
+    eq(MtlfxUpscaler.choices().map { MtlfxUpscaler.label(it) }, listOf("FSR 3.1", "SGSR 2", "FSR 4 Lite", "Off"), "FSR 3.1 first, Off last, no old FSR 4")
     // The stored ids are the runtime's and stay what they were.
     eq(listOf(MtlfxUpscaler.SGSR2, MtlfxUpscaler.FSR3, MtlfxUpscaler.FSR4), listOf(1, 2, 3), "the runtime's ids")
     eq(MtlfxUpscaler.stored(null), MtlfxUpscaler.FSR3, "nothing stored: FSR 3.1")
     eq(MtlfxUpscaler.stored(0), MtlfxUpscaler.FSR3, "the port's own upscaler, no longer offered: FSR 3.1")
     eq(MtlfxUpscaler.stored(1), MtlfxUpscaler.SGSR2, "a stored SGSR 2 stays")
     eq(MtlfxUpscaler.stored(9), MtlfxUpscaler.FSR3, "an unknown id: FSR 3.1")
-    eq(MtlfxUpscaler.inUse(MtlfxUpscaler.FSR4, false), MtlfxUpscaler.FSR3, "FSR 4 outside debug mode runs as FSR 3.1")
-    eq(MtlfxUpscaler.inUse(MtlfxUpscaler.FSR4, true), MtlfxUpscaler.FSR4, "and as itself in debug mode")
+    eq(MtlfxUpscaler.inUse(MtlfxUpscaler.FSR4), MtlfxUpscaler.FSR3, "an old FSR 4 runs as FSR 3.1")
+    eq(MtlfxUpscaler.stored(3), MtlfxUpscaler.FSR3, "a stored old FSR 4: FSR 3.1")
+    eq(MtlfxUpscaler.OFF, 7, "the runtime's id of Off")
     eq(listOf(MtlfxUpscaler.FSR4_LITE, MtlfxUpscaler.FSR4_LITE_NPU), listOf(5, 6), "the runtime's ids of FSR 4 Lite")
-    eq(listOf(4, 5, 6, 7).map { MtlfxUpscaler.stored(it) }, listOf(2, 5, 6, 2), "FSR 4 Lite stays as stored, the ids around it do not")
-    for (debug in listOf(false, true)) for (saved in -1..8) {
-        val runs = MtlfxUpscaler.inUse(MtlfxUpscaler.stored(saved), debug)
-        val at = MtlfxUpscaler.choices(debug)[MtlfxUpscaler.indexIn(MtlfxUpscaler.choices(debug), runs)]
-        check(at == runs || (runs == 6 && at == 5), "what runs ($saved, $debug) is a choice on screen")
+    eq(listOf(4, 5, 6, 7, 8).map { MtlfxUpscaler.stored(it) }, listOf(2, 5, 6, 7, 2), "FSR 4 Lite and Off stay as stored, the ids around them do not")
+    for (saved in -1..9) {
+        val runs = MtlfxUpscaler.inUse(MtlfxUpscaler.stored(saved))
+        val at = MtlfxUpscaler.choices()[MtlfxUpscaler.indexIn(MtlfxUpscaler.choices(), runs)]
+        check(at == runs || (runs == 6 && at == 5), "what runs ($saved) is a choice on screen")
     }
     eq(MtlfxUpscaler.liteLine(1, 5900, 0, "", false), "GPU 5.9 ms", "the Lite on the GPU")
     eq(MtlfxUpscaler.liteLine(1, 5900, 0, "compiling", true), "GPU 5.9 ms, the NPU is being prepared", "the NPU is not ready yet")

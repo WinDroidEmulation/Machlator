@@ -109,8 +109,12 @@ constexpr uint32_t kImplVela4 = 4;
 // AMD's FSR 4 Lite (namespace fsr4l) on the GPU, and the same with its network on the phone's NPU.
 constexpr uint32_t kImplLite = 5;
 constexpr uint32_t kImplLiteNpu = 6;
-constexpr const char* kImplNames[7] = {"basic passes (TAAU + RCAS)", "SGSR 2", "FSR 3.1", "FSR 4 (FSR 3.1 + network)",
-                                       "Vela FSR 4 (NPU)", "FSR 4 Lite", "FSR 4 Lite (NPU)"};
+// The player's "Off": no temporal upscaler. The game still renders at its lower size and asks for the bigger picture,
+// so each frame is only enlarged: the basic passes without history or motion (a Catmull-Rom resample at the
+// un-jittered position, then RCAS), the least GPU work and no ghosting, a softer picture.
+constexpr uint32_t kImplOff = 7;
+constexpr const char* kImplNames[8] = {"basic passes (TAAU + RCAS)", "SGSR 2", "FSR 3.1", "FSR 4 (FSR 3.1 + network)",
+                                       "Vela FSR 4 (NPU)", "FSR 4 Lite", "FSR 4 Lite (NPU)", "off (frame only enlarged)"};
 constexpr bool is_lite(uint32_t impl) { return impl == kImplLite || impl == kImplLiteNpu; }
 constexpr bool is_fsr3_based(uint32_t impl) { return impl == kImplFsr3 || impl == kImplFsr4; }
 std::atomic<uint32_t> g_impl{kImplFsr3};
@@ -2302,6 +2306,7 @@ void encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb) {
     // The player's choice of implementation (set_mtlfx_upscaler). Each keeps its own history, valid only while it
     // runs without the other in between. A choice that cannot run for this scaler: SGSR 2 (it needs the motion vectors
     // alone, at either resolution), then the basic passes below.
+    bool enlarge_only = false;  // the player's Off (kImplOff): the basic passes without history or motion
     if (s->temporal) {
         uint32_t impl = g_impl.load(std::memory_order_relaxed);  // Vela FSR 4 that cannot run continues as FSR 3.1
         // MLR_VELA_FSR4=1: Vela's FSR 4 in place of FSR 3.1 / FSR 4 (a player's SGSR 2 stays).
@@ -2319,6 +2324,7 @@ void encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb) {
             s->sg_hist_valid = false;
             if (s->fsr3 && !keep_fsr3) s->fsr3->history = false;
         }
+        enlarge_only = impl == kImplOff;
         if (impl == kImplFsr4) {
             static std::atomic<uint64_t> s_nn_asked{0};
             if (s_nn_asked.fetch_add(1, std::memory_order_relaxed) == 0) {
@@ -2334,7 +2340,11 @@ void encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb) {
         // permutation): a motion texture of the output's size (SGSR 2's "full size" case) leaves it to SGSR 2.
         const bool mv_fullres = use_motion && motion->width == out_w && motion->height == out_h &&
                                 motion->width != s->color->width;
-        if (impl == kImplVela4) {
+        if (enlarge_only) {
+            fsr4l::drop_all();
+            s->sg_hist_valid = false;
+            if (s->fsr3) s->fsr3->history = false;
+        } else if (impl == kImplVela4) {
             std::string vwhy = !use_motion ? "the game set no motion texture"
                                : !use_depth ? "the game set no depth texture"
                                             : "";
@@ -2352,7 +2362,9 @@ void encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb) {
             }
             impl = kImplFsr3;
         }
-        if (is_lite(impl)) {
+        if (enlarge_only) {
+            // Straight to the basic passes below.
+        } else if (is_lite(impl)) {
             bool building = false, on_npu = false;
             std::string lwhy = !use_motion  ? "the game set no motion texture"
                                : !use_depth ? "the game set no depth texture"
@@ -2394,25 +2406,27 @@ void encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb) {
             note_temporal(which == kImplFsr4 && !nn_ran ? kImplFsr3 : which, icw, ich, out_w, out_h);
             return nullptr;
         };
-        const char* why = run(impl);
-        if (!why) return;
-        const bool sgsr2_runs = impl != kImplSgsr2 && run(kImplSgsr2) == nullptr;
-        if (impl == kImplFsr4) {
-            ::machlator::gfx::nn::note_fallback(
-                (std::string("FSR 3.1 cannot run: ") + why + (sgsr2_runs ? "; SGSR 2 runs" : "; a basic upscaler runs")).c_str());
+        if (!enlarge_only) {
+            const char* why = run(impl);
+            if (!why) return;
+            const bool sgsr2_runs = impl != kImplSgsr2 && run(kImplSgsr2) == nullptr;
+            if (impl == kImplFsr4) {
+                ::machlator::gfx::nn::note_fallback(
+                    (std::string("FSR 3.1 cannot run: ") + why + (sgsr2_runs ? "; SGSR 2 runs" : "; a basic upscaler runs")).c_str());
+            }
+            static std::atomic<uint32_t> s_fallback{0};
+            if (s_fallback.fetch_add(1, std::memory_order_relaxed) < 8) {
+                MLR_LOGW(kTag, "MTLFX %s chosen but not possible for a scaler of %ux%u -> %ux%u (%s): %s instead",
+                         kImplNames[impl], icw, ich, out_w, out_h, why, kImplNames[sgsr2_runs ? kImplSgsr2 : kImplBasic]);
+            }
+            if (sgsr2_runs) return;
         }
-        static std::atomic<uint32_t> s_fallback{0};
-        if (s_fallback.fetch_add(1, std::memory_order_relaxed) < 8) {
-            MLR_LOGW(kTag, "MTLFX %s chosen but not possible for a scaler of %ux%u -> %ux%u (%s): %s instead", kImplNames[impl],
-                     icw, ich, out_w, out_h, why, kImplNames[sgsr2_runs ? kImplSgsr2 : kImplBasic]);
-        }
-        if (sgsr2_runs) return;
         s->sg_hist_valid = false;
         if (s->fsr3) s->fsr3->history = false;
     }
     sgsr2::sweep();  // retired history images of an earlier output size (ensure_history), as SGSR 2 / FSR 3.1 do
     if (!ensure_history(s, out_w, out_h)) return fail("history unavailable");
-    const bool use_history = s->temporal && s->hist_valid && !s->reset;
+    const bool use_history = s->temporal && s->hist_valid && !s->reset && !enlarge_only;
 
     UpscalePush pc{};
     pc.content[0] = cw;
@@ -2434,7 +2448,7 @@ void encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb) {
     pc.mscale[0] = s->mv_scale_x;
     pc.mscale[1] = s->mv_scale_y;
     pc.history_weight = use_history ? kHistoryWeight : 0.0f;
-    pc.use_motion = use_motion ? 1.0f : 0.0f;
+    pc.use_motion = use_motion && !enlarge_only ? 1.0f : 0.0f;
     pc.depth_mode = use_depth ? (s->depth_reversed ? 1.0f : -1.0f) : 0.0f;
     pc.use_reactive = use_reactive ? 1.0f : 0.0f;
 
@@ -2566,13 +2580,16 @@ void encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb) {
     s->hist_cur = wr;
     s->hist_valid = true;
     s->reset = false;
-    if (s->temporal) note_temporal(kImplBasic, static_cast<uint32_t>(cw), static_cast<uint32_t>(chh), out_w, out_h);
+    if (s->temporal) {
+        note_temporal(enlarge_only ? kImplOff : kImplBasic, static_cast<uint32_t>(cw), static_cast<uint32_t>(chh), out_w,
+                      out_h);
+    }
 }
 
 }  // namespace mtlfx
 
 void set_mtlfx_upscaler(uint32_t impl) {
-    if (impl < mtlfx::kImplSgsr2 || impl > mtlfx::kImplLiteNpu) impl = mtlfx::kImplFsr3;
+    if (impl < mtlfx::kImplSgsr2 || impl > mtlfx::kImplOff) impl = mtlfx::kImplFsr3;
     const uint32_t prev = mtlfx::g_impl.exchange(impl, std::memory_order_relaxed);
     if (prev != impl) {
         MLR_LOGI(kTag, "MetalFX temporal upscaler: %s -> %s (from the next encode)", mtlfx::kImplNames[prev],
@@ -4263,9 +4280,36 @@ void fsr_note_pass_end(MlrMTLTexture* tex, bool was_load, uint32_t draws) {
 void fsr_note_copy_write(MlrMTLTexture* dst) { mtlfx::fsrfg::note_copy_write(dst); }
 }  // namespace
 
+void leave_out_empty_indirect_draws() { g_leave_out_empty_indirect.store(true, std::memory_order_release); }
+
 void set_dispatch_guard(const uint8_t hash[6], DispatchGuardFn fn) {
     std::memcpy(g_dispatch_guard_hash, hash, sizeof(g_dispatch_guard_hash));
     g_dispatch_guard_fn = fn;
+}
+
+void set_working_set_answer(uint64_t bytes) {
+    g_working_set_answer.store(bytes, std::memory_order_relaxed);
+    MLR_LOGI(kTag, "recommendedMaxWorkingSetSize answers %llu MiB (asked for by the game's profile)",
+             static_cast<unsigned long long>(bytes >> 20));
+}
+
+void skip_texture_copy_waits() {
+    const char* v = std::getenv("MACHLATOR_SKIP_COPY_WAIT");
+    const bool off = v && *v == '0';
+    g_skip_copy_waits.store(!off, std::memory_order_relaxed);
+    MLR_LOGI(kTag, "waitUntilCompleted after texture copies: %s",
+             off ? "the game waits for the GPU (MACHLATOR_SKIP_COPY_WAIT=0)"
+                 : "returns at once (asked for by the game's profile)");
+}
+
+void spare_left_out_bakes() {
+    const char* v = std::getenv("MACHLATOR_SPARE_BAKES");
+    const bool off = v && *v == '0';
+    g_spare_bakes.store(!off, std::memory_order_relaxed);
+    MLR_LOGI(kTag, "Textures baked on the GPU: %s",
+             off ? "every level painted and compressed (MACHLATOR_SPARE_BAKES=0)"
+             : texture_max_side() ? "levels above the texture size limit are left out (asked for by the game's profile)"
+                                  : "every level painted and compressed (no texture size limit)");
 }
 
 void set_split_pass(const SplitPass& pass) {

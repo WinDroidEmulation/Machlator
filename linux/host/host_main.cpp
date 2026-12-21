@@ -347,6 +347,18 @@ int main(int argc, char** argv) {
     sigaction(SIGTERM, &sa, nullptr);
     sigaction(SIGINT, &sa, nullptr);
 
+    // Frame rate limit: MLR_FPS_LIMIT or gamescope's GAMESCOPE_FPS_LIMIT root property (Steam's QAM frame limit
+    // slider), also followed while the game runs. The game's frame timer is held to it (gfx::metal::set_fps_limit):
+    // the Linux counterpart of the Android launcher's nativeSetFpsLimit.
+    machlator::gfx::metal::set_fps_limit(window.fps_limit());
+    window.set_fps_limit_callback(&machlator::gfx::metal::set_fps_limit);
+    if (window.fps_limit() != 0) {
+        std::fprintf(stderr, "machlator: FPS limit %u (%s)\n", window.fps_limit(),
+                     window.fps_limit_locked() ? "MLR_FPS_LIMIT" : "GAMESCOPE_FPS_LIMIT");
+    } else {
+        std::fprintf(stderr, "machlator: FPS limit off\n");
+    }
+
     window.start_input_thread();
     start_gamepad_thread();
     machlator::linux_host::init_host_net();

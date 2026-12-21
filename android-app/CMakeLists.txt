@@ -141,6 +141,7 @@ target_sources(machlator PRIVATE
     "${RUNTIME_DIR}/profiles/palworld/palworld_profile.cpp"
     "${RUNTIME_DIR}/profiles/pathofexile/poe_profile.cpp"
     "${RUNTIME_DIR}/profiles/civilization/civ_profile.cpp"
+    "${RUNTIME_DIR}/profiles/tinyglade/tinyglade_profile.cpp"
     "${RUNTIME_DIR}/profiles/witcher/witcher_sound.cpp"
     "${RUNTIME_DIR}/profiles/nomanssky/nms_passes.cpp"
     "${RUNTIME_DIR}/profiles/bg3/bg3_launch.cpp"

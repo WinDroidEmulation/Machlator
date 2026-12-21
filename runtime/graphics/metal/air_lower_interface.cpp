@@ -1635,7 +1635,7 @@ void AirLowering::bind_parameters() {
                 // A table uploaded before the game bound its first high texture ends early: never past the descriptors.
                 const uint32_t lim = spv.alloc_id();
                 spv.emit_op(12 /* OpExtInst */, {t_u32, lim, glsl_ext, 38 /* UMin */, idx32,
-                                                 spv.const_u32(static_cast<uint32_t>(kBindlessTextureSlots - 1))});
+                                                 spv.const_u32(2 * kTexBufHandleBit - 1)});
                 idx32 = lim;
             }
             uint32_t idx64 = spv.alloc_id();

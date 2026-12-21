@@ -20,11 +20,13 @@ namespace machlator::gfx::metal::air {
 // Bindless slot = (handle - base) & (table size - 1). The mask keeps nil (0) or stale handles inside
 // the descriptor arrays (every slot holds at least a fallback descriptor), instead of indexing far
 // out of bounds, which faults the GPU (VK_ERROR_DEVICE_LOST) on Adreno.
-void AirLowering::emit_slot64(uint32_t dst, uint32_t handle, uint64_t base) {
-    uint32_t diff = spv.alloc_id();
-    spv.emit_op(130 /* OpISub */, {t_u64, diff, handle, spv.const_u64(base)});
-    const uint64_t mask = base == kSmpGpuIdBase ? kBindlessSamplerSlots - 1 : kBindlessTextureSlots - 1;
-    spv.emit_op(199 /* OpBitwiseAnd */, {t_u64, dst, diff, spv.const_u64(mask)});
+// This one: the slot of a texture buffer in the texture-buffer tables. The mask also drops kTexBufHandleBit.
+uint32_t AirLowering::emit_texbuf_slot64(uint32_t handle) {
+    static_assert(kMaxTexBufSlots <= kTexBufHandleBit && kTexBufHandleBit >= kBindlessTextureSlots);
+    const uint32_t diff = spv.alloc_id(), dst = spv.alloc_id();
+    spv.emit_op(130 /* OpISub */, {t_u64, diff, handle, spv.const_u64(kTexGpuIdBase)});
+    spv.emit_op(199 /* OpBitwiseAnd */, {t_u64, dst, diff, spv.const_u64(texture_buffer_slots() - 1)});
+    return dst;
 }
 
 // Same slot in 32-bit arithmetic: the table sizes are far below 2^32, so only the low word of the handle
@@ -1705,8 +1707,7 @@ bool AirLowering::call_texture_buffer_width(const AirInst& inst, const std::stri
     if (!(cname.rfind("air.get_width_texture_buffer_1d", 0) == 0 && !inst.args.empty() && inst.val_idx != ~0u)) {
         return false;
     }
-    uint32_t slot = spv.alloc_id();
-    emit_slot64(slot, get_val(inst.args[0]), kTexGpuIdBase);
+    const uint32_t slot = emit_texbuf_slot64(get_val(inst.args[0]));
     if (!uniform_value(inst.args[0], 0)) tb_slot_varies = true;
     uint32_t pcp = spv.alloc_id();
     spv.emit_op(65 /* OpAccessChain */, {spv.type_pointer(kSpvStoragePushConstant, t_u64), pcp, var_pc, spv.const_u32(4)});
@@ -1718,7 +1719,7 @@ bool AirLowering::call_texture_buffer_width(const AirInst& inst, const std::stri
     spv.emit_op(128 /* OpIAdd */, {t_u64, ent, tbl, off});
     uint32_t at = spv.alloc_id();
     spv.emit_op(128 /* OpIAdd */, {t_u64, at, ent, spv.const_u64(8)});
-    // The table always has 65536 entries and the slot is masked to 16 bits: no wild-address guard (as for the reads).
+    // The table has an entry for every slot the mask lets through: no wild-address guard (as for the reads).
     const uint32_t elems = emit_stage_args_load(t_u32, 4, at);
     uint32_t res = elems;
     const uint32_t rt = map_type(mod.values[inst.val_idx].type_id);
@@ -1785,9 +1786,9 @@ bool AirLowering::call_texture_buffer(const AirInst& inst, const std::string& cn
     const bool via_storage =
         is_write || (is_read && is_rw_texbuf_read(inst) && (var_sbuf[tk] != 0 || !tb_written.empty()));
     const bool through_view = !is_atomic && texel_views_complete() && (via_storage ? var_sbuf[tk] : var_tbuf[tk]) != 0;
+    const bool checked = !through_view || !is_read || via_storage || texel_read_check();
     // Table entry.
-    uint32_t slot = spv.alloc_id();
-    emit_slot64(slot, get_val(inst.args[0]), kTexGpuIdBase);
+    const uint32_t slot = emit_texbuf_slot64(get_val(inst.args[0]));
     if (!uniform_value(inst.args[0], 0)) tb_slot_varies = true;
     uint32_t pcp = spv.alloc_id();
     spv.emit_op(65 /* OpAccessChain */, {spv.type_pointer(kSpvStoragePushConstant, t_u64), pcp, var_pc, u32c(4)});
@@ -1795,7 +1796,9 @@ bool AirLowering::call_texture_buffer(const AirInst& inst, const std::string& cn
     spv.emit_op(61 /* OpLoad */, {t_u64, tbl, pcp});
     uint32_t ent = op2(128 /* OpIAdd */, t_u64, tbl, op2(132 /* OpIMul */, t_u64, slot, spv.const_u64(16)));
     uint32_t base = 0, elems = 0, meta = 0;
-    if (through_view) {
+    if (!checked) {
+        // Nothing of the entry: the view has the range too.
+    } else if (through_view) {
         // Only the element count: the view has the address and the format.
         elems = emit_stage_args_load(t_u32, 4, op2(128 /* OpIAdd */, t_u64, ent, spv.const_u64(8)));
     } else if (translator_ab() & kTranslatorAbLegacyTexBufEntry) {
@@ -1803,7 +1806,7 @@ bool AirLowering::call_texture_buffer(const AirInst& inst, const std::string& cn
         elems = emit_phys_load(t_u32, 4, op2(128, t_u64, ent, spv.const_u64(8)));
         meta = emit_phys_load(t_u32, 4, op2(128, t_u64, ent, spv.const_u64(12)));
     } else {
-        // The table always has kMaxBindlessTextures (65536) entries of 16 bytes and the slot is masked to 16 bits, so
+        // The table has texture_buffer_slots() entries of 16 bytes and the slot is masked with that number, so
         // the entry is inside it: one read-only 16-byte load, no wild-address guard. The runtime never passes 0 for
         // the table (it falls back to the null buffer, as for the StageArgs table). Up to 0.2.16 each of the three
         // fields was a guarded load of its own (~30 instructions per texture-buffer read, vs:afc062497681).
@@ -1833,7 +1836,7 @@ bool AirLowering::call_texture_buffer(const AirInst& inst, const std::string& cn
             coord = cv;
         }
     }
-    uint32_t inb = op2(176 /* OpULessThan */, t_bool, coord, elems);
+    uint32_t inb = checked ? op2(176 /* OpULessThan */, t_bool, coord, elems) : spv.const_bool(true);
     if (through_view) {
         uint32_t slot32 = spv.alloc_id();
         spv.emit_op(113 /* OpUConvert */, {t_u32, slot32, slot});
@@ -2003,7 +2006,8 @@ bool AirLowering::call_texture_buffer(const AirInst& inst, const std::string& cn
 
 // uvec4 tb_view_read(u32 slot, u32 coord, bool inb): element `coord` of the texture buffer in `slot` through its view,
 // as bits: the uniform table (OpImageFetch, the texture cache) or the storage one (OpImageRead). Missing components
-// read 0, alpha 1, as in Metal; out of range reads zeros and never fetches past the view.
+// read 0, alpha 1, as in Metal; out of range reads zeros: by the driver's own bounds through the uniform table without
+// texel_read_check(), otherwise by `inb`, and then nothing is fetched past the view.
 void AirLowering::emit_tb_view_read_fn(bool storage, uint32_t k) {
     spv.begin_function(t_v4u32, tb_view_read_fn[storage ? 1 : 0][k], tb_view_read_fn_t);
     const uint32_t slot = spv.alloc_id(), coord = spv.alloc_id(), inb = spv.alloc_id();
@@ -2018,8 +2022,12 @@ void AirLowering::emit_tb_view_read_fn(bool storage, uint32_t k) {
     if (tb_slot_varies) spv.add_decorate(ptr, kSpvDecNonUniform);
     spv.emit_op(61 /* OpLoad */, {t_img, img, ptr});
     if (tb_slot_varies) spv.add_decorate(img, kSpvDecNonUniform);
-    const uint32_t c = spv.alloc_id();
-    spv.emit_op(169 /* OpSelect */, {t_u32, c, inb, coord, spv.const_u32(0)});
+    const bool check = storage || texel_read_check();
+    uint32_t c = coord;
+    if (check) {
+        c = spv.alloc_id();
+        spv.emit_op(169 /* OpSelect */, {t_u32, c, inb, coord, spv.const_u32(0)});
+    }
     const uint32_t texel_t = k == 0 ? t_v4f32 : k == 1 ? t_v4u32 : spv.type_vector(t_i32, 4);
     const uint32_t texel = spv.alloc_id();
     spv.emit_op(storage ? 98 /* OpImageRead */ : 95 /* OpImageFetch */, {texel_t, texel, img, c});
@@ -2028,9 +2036,13 @@ void AirLowering::emit_tb_view_read_fn(bool storage, uint32_t k) {
         bits = spv.alloc_id();
         spv.emit_op(124 /* OpBitcast */, {t_v4u32, bits, texel});
     }
-    const uint32_t inb4 = spv.alloc_id(), out = spv.alloc_id();
-    spv.emit_op(80 /* OpCompositeConstruct */, {spv.type_vector(t_bool, 4), inb4, inb, inb, inb, inb});
-    spv.emit_op(169 /* OpSelect */, {t_v4u32, out, inb4, bits, spv.const_null(t_v4u32)});
+    uint32_t out = bits;
+    if (check) {
+        const uint32_t inb4 = spv.alloc_id();
+        out = spv.alloc_id();
+        spv.emit_op(80 /* OpCompositeConstruct */, {spv.type_vector(t_bool, 4), inb4, inb, inb, inb, inb});
+        spv.emit_op(169 /* OpSelect */, {t_v4u32, out, inb4, bits, spv.const_null(t_v4u32)});
+    }
     spv.emit_op(254 /* OpReturnValue */, {out});
     spv.end_function();
 }

@@ -3,6 +3,8 @@
 #include <dlfcn.h>
 
 #include <atomic>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
 
 #include "../../core/logger.hpp"
@@ -31,7 +33,35 @@ const char* library_of(const void* fn) {
     const char* slash = std::strrchr(info.dli_fname, '/');
     return slash ? slash + 1 : info.dli_fname;
 }
+
+// pipeline_destroys()
+std::atomic<uint64_t> g_pipes_destroyed{0};
+std::atomic<int64_t> g_pipe_destroyed_ns{0};
+bool g_keep_pipelines = false;                        // set before any other thread has the device
+PFN_vkDestroyPipeline g_destroy_pipeline = nullptr;  // the driver's
+
+VKAPI_ATTR void VKAPI_CALL counted_destroy_pipeline(VkDevice device, VkPipeline pipeline, const VkAllocationCallbacks* alloc) {
+    if (pipeline == VK_NULL_HANDLE) return;
+    g_pipes_destroyed.fetch_add(1, std::memory_order_relaxed);
+    g_pipe_destroyed_ns.store(std::chrono::steady_clock::now().time_since_epoch() / std::chrono::nanoseconds(1),
+                              std::memory_order_relaxed);
+    if (!g_keep_pipelines) g_destroy_pipeline(device, pipeline, alloc);
+}
+
+void count_pipeline_destroys() {
+    if (!vkDestroyPipeline || vkDestroyPipeline == &counted_destroy_pipeline) return;
+    const char* v = std::getenv("MACHLATOR_KEEP_PIPELINES");
+    g_keep_pipelines = v && std::strcmp(v, "1") == 0;
+    g_destroy_pipeline = vkDestroyPipeline;
+    vkDestroyPipeline = &counted_destroy_pipeline;
+    if (g_keep_pipelines) MLR_LOGW(kTag, "Pipelines are never destroyed in this run (MACHLATOR_KEEP_PIPELINES=1, a test)");
+}
 }  // namespace
+
+PipelineDestroys pipeline_destroys() {
+    return {g_pipes_destroyed.load(std::memory_order_relaxed), g_pipe_destroyed_ns.load(std::memory_order_relaxed),
+            g_keep_pipelines};
+}
 
 void set_device_dispatch(bool device_table) {
     g_device_dispatch.store(device_table, std::memory_order_relaxed);
@@ -42,6 +72,7 @@ void load_vulkan_device_functions(VkDevice device) {
         MLR_LOGI(kTag, "Vulkan dispatch: loader trampolines (device table off by setting): 0 of %u device-level entry "
                  "points re-resolved; vkCmdDraw in %s", kDeviceFunctionCount,
                  library_of(reinterpret_cast<const void*>(vkCmdDraw)));
+        count_pipeline_destroys();
         return;
     }
     if (device == VK_NULL_HANDLE || !vkGetDeviceProcAddr) {
@@ -69,6 +100,7 @@ void load_vulkan_device_functions(VkDevice device) {
     MLR_LOGI(kTag, "Vulkan dispatch: device table (vkGetDeviceProcAddr): %u of %u device-level entry points "
              "re-resolved (%u at a new address), %u kept on the loader; vkCmdDraw in %s",
              resolved, kDeviceFunctionCount, moved, kept, library_of(reinterpret_cast<const void*>(vkCmdDraw)));
+    count_pipeline_destroys();
 }
 
 void* open_system_vulkan_loader() {

@@ -358,6 +358,9 @@ void execute(MlrMTLRenderCommandEncoder* enc, Icb* icb, MlrMTLBuffer* range_buf,
         }
         if (slots[0].buf == VK_NULL_HANDLE && slots[1].buf == VK_NULL_HANDLE) g_no_slot.fetch_add(1, std::memory_order_relaxed);
     }
+    if (__builtin_expect(trail::g_on, 0)) {
+        trail::mark_locked(enc, "indirect command buffer", max, draws, 0, 0, nullptr, 0, 0, 0);
+    }
     g_draws.fetch_add(draws, std::memory_order_relaxed);
     ++enc->prof_draws;
     ++enc->prof_indirect;

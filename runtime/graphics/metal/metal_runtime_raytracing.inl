@@ -381,6 +381,7 @@ void* dev_new_accel(MlrMTLDevice*, objc::SEL, uint64_t size) {
 void* cb_accel_encoder(MlrMTLCommandBuffer* cb, objc::SEL) {
     auto* e = static_cast<AccelEncoder*>(objc::alloc_object(g_cls_accel_enc, sizeof(AccelEncoder)));
     e->cmd_buf = cb;
+    note_other_work(cb);
     if (cb) {
         RecGuard rg(cb);
         flush_compute_writes_locked(cb);  // the buffers a build reads may have been written by dispatches / copies

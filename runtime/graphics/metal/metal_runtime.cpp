@@ -4,6 +4,7 @@
 #include "spirv_relaxed.hpp"
 #include "metal_tess.hpp"
 #include "constexpr_sampler.hpp"
+#include "draw_trail.hpp"
 #include "indexed_draw_split.hpp"
 #include "msl_to_air.hpp"
 #include "compile_governor.hpp"
@@ -13,7 +14,10 @@
 #include "metal_runtime_present_pacing.hpp"
 #include "present_fit.hpp"
 #include "metal_runtime_scene_rule.hpp"
+#include "bake_skip.hpp"
+#include "copy_wait.hpp"
 #include "split_pass.hpp"
+#include "lost_pipelines.hpp"
 #include "open_cmdbufs.hpp"
 
 #include <algorithm>
@@ -58,6 +62,7 @@
 #include "../../core/logger.hpp"
 #include "../../core/memory_fault_hook.hpp"
 #include "../../core/thread_annotations.hpp"
+#include "../../game/memory_holders.hpp"
 #include "../../darwin/thread_placement.hpp"
 #include "../../darwin/thread_policy.hpp"
 #include "../../objc/objc_runtime.hpp"
@@ -140,6 +145,9 @@ vk::VkContext* g_vk = nullptr;
 
 // Recording guards and shared runtime state: metal_runtime_core_state.inl
 #include "metal_runtime_core_state.inl"
+
+// Draw trail: the draw a lost GPU stopped in: metal_runtime_diag_trail.inl
+#include "metal_runtime_diag_trail.inl"
 
 // Texture write history (diagnostic a game profile turns on): metal_runtime_diag_texhist.inl
 #include "metal_runtime_diag_texhist.inl"
@@ -308,6 +316,10 @@ void stop_recording(int wait_ms) {
         recorder::g_cv.wait_for(lk, std::chrono::milliseconds(wait_ms),
                                 [] { return recorder::g_state.phase == RecordingState::kIdle; });
     }
+}
+
+bool set_recording_hud(const uint8_t* pixels, uint32_t row, int32_t x, int32_t y, uint32_t w, uint32_t h) {
+    return g_vk && recorder::set_hud(pixels, row, x, y, w, h);
 }
 
 RecordingState recording_state() {
@@ -899,6 +911,9 @@ namespace {
 
 // Metal acceleration structures on VK_KHR_acceleration_structure: metal_runtime_raytracing.inl
 #include "metal_runtime_raytracing.inl"
+
+// Pipeline reflection (MTLArgument, MTLStructType, ...) from the functions' AIR: metal_runtime_reflection.inl
+#include "metal_runtime_reflection.inl"
 
 // MTLArgumentEncoder (argument buffers filled by the CPU): metal_runtime_arg_encoder.inl
 #include "metal_runtime_arg_encoder.inl"

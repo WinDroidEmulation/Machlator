@@ -31,6 +31,13 @@ std::atomic<LogLevel> g_min_level{LogLevel::Info};  // read by every log_msg cal
 std::atomic<int> g_log_fd{-1};
 bool g_also_logcat = true;
 
+// Lines logged before the run's first log file is open, with the time they were logged: they go to the top of that file.
+// Until 0.5.29 they reached logcat only, so how the previous game process ended was missing from the log of every game
+// whose start took longer than the launcher needed to find that out (all of Dead Island 2's). Guarded by g_log_mutex.
+constexpr size_t kEarlyBytes = 64 * 1024;
+std::string g_early;
+bool g_file_was_open = false;
+
 // Small ring of recent lines for the on-screen overlay (independent of the file sink).
 constexpr int kRecentLines = 16;
 constexpr size_t kRecentLineLen = 192;
@@ -210,6 +217,11 @@ bool enable_file_logging(const char* file_path, bool also_logcat) {
     int old_fd = g_log_fd.exchange(fd, std::memory_order_acq_rel);
     if (old_fd >= 0) ::close(old_fd);
     g_also_logcat = also_logcat;
+    if (!g_file_was_open) {
+        g_file_was_open = true;
+        write_all_fd(fd, g_early.data(), g_early.size());
+        std::string().swap(g_early);
+    }
     return true;
 }
 
@@ -317,16 +329,18 @@ void log_msg(LogLevel level, const char* tag, const char* fmt, ...) {
     LogSinkFn sink = nullptr;
     int fd = -1;
     bool logcat = true;
+    bool early = false;
     {
         std::lock_guard lock(g_log_mutex);
         sink = g_custom_sink;
         fd = g_log_fd.load(std::memory_order_relaxed);
         logcat = g_also_logcat;
+        early = !g_file_was_open;
     }
 
     char line[2304];
     size_t line_len = 0;
-    if (fd >= 0) {
+    if (fd >= 0 || early) {
         char ts[32];
         format_timestamp(ts, sizeof(ts));
         int n = std::snprintf(line, sizeof(line), "[%s] [%s/%s] %s\n",
@@ -334,6 +348,13 @@ void log_msg(LogLevel level, const char* tag, const char* fmt, ...) {
         if (n > 0) {
             line_len = static_cast<size_t>(n < static_cast<int>(sizeof(line)) ? n : static_cast<int>(sizeof(line)) - 1);
             line[line_len - 1] = '\n';  // a truncated line still ends the line
+        }
+    }
+    if (early && line_len > 0) {
+        std::lock_guard lock(g_log_mutex);
+        if (!g_file_was_open) {  // else the file was opened meanwhile: queued like any other line
+            if (g_early.size() + line_len <= kEarlyBytes) g_early.append(line, line_len);
+            line_len = 0;
         }
     }
 #ifdef __ANDROID__

@@ -29,6 +29,7 @@
 
 #include "../../core/logger.hpp"
 #include "../../game/engine_module.hpp"
+#include "../../graphics/metal/metal_api.hpp"
 #include "../../objc/objc_runtime.hpp"
 
 extern "C" void* darwin_Block_copy(void* blk);
@@ -143,6 +144,9 @@ void on_classes(const loader::LoadedImage& /*img*/) {
     objc::register_method(cls, "FetchReceipt", reinterpret_cast<objc::IMP>(&fetch_receipt));
     MLR_LOGI(kTag, "onlinecoreclient StoreKitHandler (Swift, StoreKit 2) found: its 4 store methods answered by the "
              "runtime (no add-ons, no purchase record, no receipt)");
+    // The Anvil engine's compute shaders write indirect draws of 0 indices x 4294967295 instances (log 20261219_024851:
+    // the GPU hung 3 s on one). Before the first draw: the choice is read there.
+    gfx::metal::leave_out_empty_indirect_draws();
     log_saved_settings();
 }
 

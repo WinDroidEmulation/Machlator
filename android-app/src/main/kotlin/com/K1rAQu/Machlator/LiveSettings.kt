@@ -15,24 +15,12 @@ import java.util.Properties
 class LiveSettings {
     /** What runs the game's own MetalFX upscaler (its "MetalFX" resolution scaling): an id of [MtlfxUpscaler]. */
     var mtlfxUpscaler = MtlfxUpscaler.FSR3
-    /**
-     * FSR 4 (MtlfxUpscaler.FSR4) speed test: the network runs with random weights at strength 0 (the picture stays FSR 3.1's),
-     * so its cost can be seen without an installed package.
-     */
-    var fsr4Benchmark = false
-    /**
-     * Not saved: whether this screen / run is in debug mode (the game's Debug tab switch). FSR 4 and its speed test are
-     * Debug-only (0.2.26): with debug mode off a saved FSR 4 runs as FSR 3.1 and the speed test stays off, while the
-     * saved values are kept for when debug mode is on again.
-     */
+    /** Not saved: whether this screen / run is in debug mode (the game's Debug tab switch): Debug-only choices apply. */
     @Volatile
     var debugMode = false
 
-    /** The upscaler that actually runs: [mtlfxUpscaler], with FSR 4 as FSR 3.1 outside debug mode. */
-    fun upscalerInUse(): Int = MtlfxUpscaler.inUse(mtlfxUpscaler, debugMode)
-
-    /** The FSR 4 speed test as it applies: only in debug mode. */
-    fun fsr4BenchmarkInUse(): Boolean = debugMode && fsr4Benchmark
+    /** The upscaler that actually runs: [mtlfxUpscaler] (an old FSR 4 as FSR 3.1). */
+    fun upscalerInUse(): Int = MtlfxUpscaler.inUse(mtlfxUpscaler)
     /**
      * Adreno GPU Turbo: TURBO_OFF, TURBO_MAX_CLOCK (KGSL power constraint, 0.1.236), TURBO_KEEP_AWAKE (KGSL PWRCTRL, the
      * on / off switch of 0.1.98-0.1.235). Values = gfx::vk::kGpuTurbo* of runtime/graphics/vulkan/gpu_turbo.hpp.
@@ -206,11 +194,12 @@ class LiveSettings {
      */
     var aspectMode = ASPECT_16_9
 
-    /** The video recorder: the video's rows (RECORD_SIZES, 0 = as on the screen), its quality (0..2), H.265, the microphone. */
+    /** The video recorder: the video's rows (RECORD_SIZES, 0 = as on the screen), its quality (0..2), H.265, the microphone, the HUD. */
     var recordSize = 0
     var recordQuality = 1
     var recordHevc = false
     var recordMic = false
+    var recordHud = true
 
     /** Full screen in a game that keeps drawing another shape: stretched over the screen; false = its edges are cut off. */
     var fullScreenStretch = false
@@ -299,7 +288,6 @@ class LiveSettings {
     private fun toProperties(): Properties {
         val p = Properties()
         p.setProperty(K_MTLFX_UPSCALER, mtlfxUpscaler.toString())
-        p.setProperty(K_FSR4_BENCHMARK, fsr4Benchmark.toString())
         p.setProperty(K_GPU_TURBO, gpuTurbo.toString())
         p.setProperty(K_ADPF, adpf.toString())
         p.setProperty(K_LOW_LATENCY, lowLatency.toString())
@@ -361,6 +349,7 @@ class LiveSettings {
         p.setProperty(K_REC_QUALITY, recordQuality.toString())
         p.setProperty(K_REC_HEVC, recordHevc.toString())
         p.setProperty(K_REC_MIC, recordMic.toString())
+        p.setProperty(K_REC_HUD, recordHud.toString())
         for ((id, label) in gfxLevels) p.setProperty(K_GFX_PREFIX + id, label)
         p.setProperty(K_POPULATION, population.toString())
         overlay.write { key, value -> p.setProperty(key, value) }
@@ -499,10 +488,6 @@ class LiveSettings {
         const val ADPF_ON = 1
         const val ADPF_EFFICIENT = 2
         val ADPF_LABELS get() = listOf(tr("Off", "Выкл", "Вимк"), tr("On", "Вкл", "Увімк"), tr("Eco", "Эконом", "Економ"))
-        /** The hint of an FSR 4 that cannot be chosen (no package, speed test off). */
-        val FSR4_NEEDS_PACKAGE get() = tr("Install the FSR 4 package (Debug tab, FSR 4) or turn on its speed test",
-            "Установите пакет FSR 4 (вкладка «Отладка», FSR 4) или включите его тест скорости",
-            "Встановіть пакет FSR 4 (вкладка «Налагодження», FSR 4) або увімкніть його тест швидкості")
         const val TURBO_OFF = 0
         const val TURBO_MAX_CLOCK = 1
         const val TURBO_KEEP_AWAKE = 2
@@ -529,7 +514,6 @@ class LiveSettings {
         fun gameFgIndex(engine: Int): Int = GAME_FG_CHOICES.indexOf(engine).coerceAtLeast(0)
 
         private const val K_MTLFX_UPSCALER = "mtlfx_upscaler"
-        private const val K_FSR4_BENCHMARK = "fsr4_benchmark"
         private const val K_GPU_TURBO = "gpu_turbo"
         private const val K_ADPF = "adpf"
         private const val K_LOW_LATENCY = "low_latency"
@@ -598,6 +582,7 @@ class LiveSettings {
         private const val K_REC_QUALITY = "record_quality"
         private const val K_REC_HEVC = "record_hevc"
         private const val K_REC_MIC = "record_microphone"
+        private const val K_REC_HUD = "record_hud"
 
         val RECORD_SIZES = listOf(0, 1080, 720)
         private const val K_THERMAL_GUARD = "thermal_guard"
@@ -713,7 +698,6 @@ class LiveSettings {
             fun bool(key: String, fallback: Boolean): Boolean =
                 p.getProperty(key)?.trim()?.let { it == "true" } ?: fallback
             s.mtlfxUpscaler = MtlfxUpscaler.stored(int(K_MTLFX_UPSCALER, 0))
-            s.fsr4Benchmark = bool(K_FSR4_BENCHMARK, false)
             // Up to 0.1.235 the value was "true" / "false" (on = what is KEEP AWAKE now).
             s.gpuTurbo = when (val v = p.getProperty(K_GPU_TURBO)?.trim()) {
                 null -> if (old.getBoolean(LogStorage.KEY_GPU_TURBO, false)) TURBO_KEEP_AWAKE else TURBO_OFF
@@ -797,6 +781,7 @@ class LiveSettings {
             s.recordQuality = (p.getProperty(K_REC_QUALITY)?.trim()?.toIntOrNull() ?: 1).coerceIn(0, 2)
             s.recordHevc = bool(K_REC_HEVC, s.recordHevc)
             s.recordMic = bool(K_REC_MIC, s.recordMic)
+            s.recordHud = bool(K_REC_HUD, s.recordHud)
             for (g in GameGraphics.groups) {
                 p.getProperty(K_GFX_PREFIX + g.id)?.trim()?.let { saved ->
                     g.levels.firstOrNull { it.matches(saved) }?.let { s.gfxLevels[g.id] = it.key }

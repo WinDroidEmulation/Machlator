@@ -67,9 +67,22 @@ void render_encoder_dtor(objc::ObjcObject* o) {
     enc->vis_slots = nullptr;
 }
 
+// MACHLATOR_OCCLUSION_QUERIES=0 (launcher's runtime switches, for comparing): no pass gets a query pool, so no query is
+// reset, begun, ended or waited for on the GPU, and every slot is written "visible". For games whose GPU hangs.
+bool occlusion_queries_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("MACHLATOR_OCCLUSION_QUERIES");
+        const bool off = v && std::strcmp(v, "0") == 0;
+        if (off) MLR_LOGW(kTag, "Occlusion queries: off (MACHLATOR_OCCLUSION_QUERIES=0), every result says \"visible\"");
+        return !off;
+    }();
+    return on;
+}
+
 // Before the pass of `enc` begins (outside it, under cb's recording lock; enc->att_hash set): reserve and reset the
 // queries the pass is expected to begin, from cb's query pool.
 void vis_pool_begin_locked(MlrMTLRenderCommandEncoder* enc, MlrMTLCommandBuffer* cb) {
+    if (!occlusion_queries_on()) return;
     if (!enc->vis_buf || enc->vis_buf->vk_buf.buffer == VK_NULL_HANDLE || cb->cmd == VK_NULL_HANDLE) return;
     VisQueryPool* p = cb->vis_pool;
     uint32_t reserve = 0;
@@ -396,6 +409,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
     enc->active_sig = RtSignature{};
     enc->vs_args_dirty = true;
     enc->fs_args_dirty = true;
+    note_other_work(cb);
     if (!cb || cb->cmd == VK_NULL_HANDLE || !rpd || !g_vk) return enc;
     enc->vis_buf = static_cast<MlrMTLBuffer*>(rpd->visibility_buffer);
     {
@@ -522,7 +536,8 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
         if (!usable(tex, a->depth_plane)) continue;
         VkExtent2D e{};
         uint32_t got_layers = 1;
-        VkImageView v = render_target_view(tex, a->level, a->slice, e, want_layers, a->depth_plane, &got_layers);
+        const RtShrink small = rt_shrink(a->level, tex->mip_skip);
+        VkImageView v = render_target_view(tex, small.level, a->slice, e, want_layers, a->depth_plane, &got_layers);
         if (v == VK_NULL_HANDLE) continue;
         fb_layers = std::min(fb_layers, got_layers);
         if (tex->rt_slices_3d) {
@@ -540,6 +555,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
         sig.color[i] = tex->vk_img.format != VK_FORMAT_UNDEFINED ? tex->vk_img.format : g_vk->swapchain_format();
         cviews[i] = v;
         catts[i] = a;
+        enc->rt_shift = std::max(enc->rt_shift, small.shift);
         add_extent(e);
         if (tex->is_swapchain_image && !swap_tex) swap_tex = tex;
         // Frame generation: which frame the drawable holds (also when written through a view of its image).
@@ -600,8 +616,10 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
     // one 2048x2048 atlas next to widgets it redraws every frame, and clears only their 1024x1024 part that way: with
     // the whole texture cleared the billboards were black (issue #11).
     VkExtent2D area = ext;
-    if (rpd->rt_width && rpd->rt_width < area.width) area.width = static_cast<uint32_t>(rpd->rt_width);
-    if (rpd->rt_height && rpd->rt_height < area.height) area.height = static_cast<uint32_t>(rpd->rt_height);
+    const uint64_t asked_w = rpd->rt_width ? std::max<uint64_t>(1, rpd->rt_width >> enc->rt_shift) : 0;
+    const uint64_t asked_h = rpd->rt_height ? std::max<uint64_t>(1, rpd->rt_height >> enc->rt_shift) : 0;
+    if (asked_w && asked_w < area.width) area.width = static_cast<uint32_t>(asked_w);
+    if (asked_h && asked_h < area.height) area.height = static_cast<uint32_t>(asked_h);
     const bool partial_area = area.width != ext.width || area.height != ext.height;
     if (partial_area) {
         static std::atomic<uint32_t> s_part{0};
@@ -612,6 +630,16 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
     }
     const uint32_t n_color = sig.color_count();
     VkRect2D drawn{{0, 0}, area};  // what the pass draws of its attachments
+    if (enc->rt_shift) g_stat_bake_canvas_passes.fetch_add(1, std::memory_order_relaxed);
+    if (g_spare_bakes.load(std::memory_order_relaxed) && texture_max_side() && n_color == 1 && catts[0] && !ds_tex &&
+        !parallel && !swap_tex && !catts[0]->resolve_texture &&
+        (sig.color[0] == VK_FORMAT_R32G32B32A32_UINT || sig.color[0] == VK_FORMAT_R32G32_UINT)) {
+        const MlrMTLTexture* t = catts[0]->texture;
+        enc->bake_image = reinterpret_cast<uint64_t>(t->vk_img.image);
+        enc->bake_level = t->view_base_mip + static_cast<uint32_t>(catts[0]->level) +
+                          ((t->view_base_layer + static_cast<uint32_t>(catts[0]->slice)) << 8);
+        cb->scratch_draws.pass_begins(enc->bake_image, enc->bake_level);
+    }
     enc->split = false;
     if (g_split_pass.width != 0 && ext.width == g_split_pass.width && ext.height == g_split_pass.height && !partial_area &&
         !parallel && !swap_tex && n_color == 1 && catts[0] && da && dsv != VK_NULL_HANDLE) {
@@ -1159,6 +1187,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
     sync_test::full_barrier(cb->cmd, sync_test::kRpBegin);
     vkCmdBeginRenderPass(cb->cmd, &rpbi, parallel ? VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS : VK_SUBPASS_CONTENTS_INLINE);
     enc->in_render_pass = true;
+    trail::on_pass(enc, cb);
     if (enc->probe_pass || bc_wanted(cb)) {
         // Attachment summary for the GPU breadcrumb of this pass (PSO tags are appended by setRenderPipelineState).
         // Read only by the breadcrumb / frame probe at endEncoding, so unprofiled passes skip it.
@@ -1286,6 +1315,13 @@ void enc_set_viewport(MlrMTLRenderCommandEncoder* enc, objc::SEL, MTLViewport vp
         fg_snap_note_velocity_viewport(static_cast<uint32_t>(std::lround(vp.width)),
                                        static_cast<uint32_t>(std::lround(vp.height)));
     }
+    if (enc->rt_shift) {
+        const double k = 1.0 / static_cast<double>(1u << enc->rt_shift);
+        vp.originX *= k;
+        vp.originY *= k;
+        vp.width *= k;
+        vp.height *= k;
+    }
     float h = static_cast<float>(vp.height);
     VkViewport v{
         static_cast<float>(vp.originX),
@@ -1312,6 +1348,14 @@ void enc_set_viewport(MlrMTLRenderCommandEncoder* enc, objc::SEL, MTLViewport vp
 }
 void enc_set_scissor(MlrMTLRenderCommandEncoder* enc, objc::SEL, MTLScissorRect sr) {
     if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE) return;
+    if (enc->rt_shift) {  // whole texels: what the rectangle touches
+        const uint64_t up = (1ull << enc->rt_shift) - 1;
+        const uint64_t x1 = (sr.x + sr.width + up) >> enc->rt_shift, y1 = (sr.y + sr.height + up) >> enc->rt_shift;
+        sr.x >>= enc->rt_shift;
+        sr.y >>= enc->rt_shift;
+        sr.width = x1 - sr.x;
+        sr.height = y1 - sr.y;
+    }
     VkRect2D r{{static_cast<int32_t>(sr.x), static_cast<int32_t>(sr.y)},
                {static_cast<uint32_t>(sr.width), static_cast<uint32_t>(sr.height)}};
     if (enc->split) {
@@ -1392,6 +1436,7 @@ void enc_set_vertex_stride(MlrMTLRenderCommandEncoder* enc, uint64_t stride, uin
 void apply_raster_state_locked(MlrMTLRenderCommandEncoder* enc) MLR_REQUIRES_SHARED(g_vk_cmd_mtx) {
     EncoderRasterState& r = enc->raster;
     VkCommandBuffer cmd = enc->rec->cmd;
+    if (__builtin_expect(trail::g_on, 0)) trail::before_draw_locked(enc);  // every draw comes by here
     const bool owner_changed = (enc->rec->raster_owner != enc);
     uint32_t calls = 0;  // dynamic-state commands (kHotDynCalls)
     if (owner_changed) {

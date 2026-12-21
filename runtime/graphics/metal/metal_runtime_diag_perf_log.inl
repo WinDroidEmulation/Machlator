@@ -702,6 +702,14 @@ void log_cpu_threads_window(double secs, uint64_t frames) {
                  static_cast<unsigned long long>(g_stat_tex_cap_uploads.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_stat_tex_cap_copies.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_stat_tex_cap_holes.load(std::memory_order_relaxed)));
+        if (g_spare_bakes.load(std::memory_order_relaxed)) {
+            MLR_LOGI(kTag, "Baked textures (run): %llu canvases made smaller, %llu passes into them | %llu compression draws, "
+                     "%llu of them left out (the texture goes without the level)",
+                     static_cast<unsigned long long>(g_stat_bake_canvases.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(g_stat_bake_canvas_passes.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(g_stat_bake_draws.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(g_stat_bake_spared.load(std::memory_order_relaxed)));
+        }
     }
 
     // CPU read-backs of GPU copies (0.2.15, host_read_*): getBytes: of texture CPU copies, how many found the last copy
@@ -1040,7 +1048,7 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
     auto ms = [](uint64_t ns) { return static_cast<double>(ns) * 1e-6; };
     MLR_LOGI(kTag,
              "Frame pacing %.1fs: frames=%llu (%.2f fps, %.0f ms/frame) draws/frame=%.1f | GPU busy %.0f%% (%.1f ms/frame, "
-             "%llu cmdbufs, max submit->done %.1f ms) | CPU stalls: waitUntilCompleted %llu x %.1f ms, pipeline compile "
+             "%llu cmdbufs, max submit->done %.1f ms) | CPU stalls: waitUntilCompleted %llu x %.1f ms (and %llu left out, texture copies), pipeline compile "
              "%.0f ms (%llu new), AIR->SPIR-V %.0f ms | handlers: completed=%llu scheduled=%llu presented=%llu "
              "listeners=%llu event signals=%llu",
              secs, static_cast<unsigned long long>(cur.frames - prev.frames), static_cast<double>(cur.frames - prev.frames) / secs,
@@ -1049,6 +1057,7 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
              static_cast<unsigned long long>(cur.cbs - prev.cbs), ms(g_stat_max_latency_ns.exchange(0, std::memory_order_relaxed)),
              static_cast<unsigned long long>(cur.wc - prev.wc),
              (cur.wc > prev.wc) ? ms(cur.wc_ns - prev.wc_ns) / static_cast<double>(cur.wc - prev.wc) : 0.0,
+             static_cast<unsigned long long>(g_stat_copy_waits_left_out.exchange(0, std::memory_order_relaxed)),
              ms(cur.pipe_ns - prev.pipe_ns), static_cast<unsigned long long>(cur.pipes - prev.pipes), ms(cur.tr_ns - prev.tr_ns),
              static_cast<unsigned long long>(cur.h - prev.h), static_cast<unsigned long long>(cur.sh - prev.sh),
              static_cast<unsigned long long>(cur.ph - prev.ph), static_cast<unsigned long long>(cur.l - prev.l),
@@ -1157,11 +1166,14 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
     log_gpu_timing_window(secs, df);
     // Memory / object churn since the last line (live = created - freed over the whole run).
     {
-        size_t pending = 0, free_ids = 0, images_live = 0;
+        size_t pending = 0, free_ids = 0, images_live = 0, tbuf_live = 0;
+        uint64_t next_id = 0;
         {
             std::lock_guard lock(g_release_mtx);
             pending = g_releases.size();
-            free_ids = g_free_tex_ids.size();
+            free_ids = g_image_ids.free.size();
+            next_id = g_image_ids.base + g_image_ids.next;
+            tbuf_live = g_tbuf_ids.next - 1 - g_tbuf_ids.free.size();
             images_live = g_image_owners.size();
         }
         const uint64_t nb = g_stat_new_buffers.load(std::memory_order_relaxed);
@@ -1170,15 +1182,16 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
         const uint64_t fbb = g_stat_freed_buffer_bytes.load(std::memory_order_relaxed);
         MLR_LOGI(kTag,
                  "Resources: MTLBuffers live=%llu (%.1f MiB; created %llu, freed %llu) | images live=%llu (freed %llu) | "
-                 "texture ids next=0x%llx free=%zu recycled=%llu | releases pending=%zu | init batches=%llu (%llu ops) | "
+                 "texture ids next=0x%llx free=%zu recycled=%llu, texture buffers %zu of %u | releases pending=%zu | init batches=%llu (%llu ops) | "
                  "staging new=%llu reused=%llu | render passes created=%llu, framebuffers created=%llu, cache hits=%llu | "
                  "samplers unique=%llu reused=%llu",
                  static_cast<unsigned long long>(nb - fb), static_cast<double>(nbb - fbb) / (1024.0 * 1024.0),
                  static_cast<unsigned long long>(nb), static_cast<unsigned long long>(fb),
                  static_cast<unsigned long long>(images_live),
                  static_cast<unsigned long long>(g_stat_freed_images.load(std::memory_order_relaxed)),
-                 static_cast<unsigned long long>(g_next_tex_id.load(std::memory_order_relaxed)), free_ids,
-                 static_cast<unsigned long long>(g_stat_recycled_slots.load(std::memory_order_relaxed)), pending,
+                 static_cast<unsigned long long>(next_id), free_ids,
+                 static_cast<unsigned long long>(g_stat_recycled_slots.load(std::memory_order_relaxed)), tbuf_live,
+                 g_tbuf_slots, pending,
                  static_cast<unsigned long long>(g_stat_init_batches.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_stat_init_ops.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_stat_staging_new.load(std::memory_order_relaxed)),

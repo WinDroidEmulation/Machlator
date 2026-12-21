@@ -1,0 +1,85 @@
+// Lines logged before the log file is open (logger.cpp), and where an Unreal game's saved configuration is looked for
+// (unreal_config_dirs.hpp). argv[1]: an empty folder.
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "core/logger.hpp"
+#include "engines/unreal/unreal_config_dirs.hpp"
+
+using namespace machlator;
+static int checks = 0, failed = 0;
+static void check(bool ok, const char* what) {
+    ++checks;
+    if (!ok) ++failed;
+    std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
+}
+static std::string read(const std::string& p) {
+    std::ifstream in(p);
+    std::stringstream s;
+    s << in.rdbuf();
+    return s.str();
+}
+static size_t count(const std::string& t, const std::string& w) {
+    size_t n = 0;
+    for (size_t p = t.find(w); p != std::string::npos; p = t.find(w, p + 1)) ++n;
+    return n;
+}
+
+int main(int argc, char** argv) {
+    if (argc < 2) return 2;
+    const std::string dir = argv[1];
+    MLR_LOGI("T", "early one");
+    MLR_LOGW("T", "early two");
+    check(!enable_file_logging((dir + "/no/such/log").c_str(), false), "a file that cannot be opened is refused");
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) threads.emplace_back([t] {
+        for (int i = 0; i < 200; ++i) MLR_LOGI("T", "thread %d line %d end", t, i);
+    });
+    check(enable_file_logging((dir + "/a.log").c_str(), false), "the file opens");
+    for (auto& t : threads) t.join();
+    MLR_LOGI("T", "late one");
+    flush_log();
+    std::string a = read(dir + "/a.log");
+    check(a.find("early one") < a.find("early two") && a.find("early two") < a.find("late one") &&
+          a.find("late one") != std::string::npos, "early lines stand first, in their order");
+    check(count(a, "early one") == 1 && count(a, "[I/T] early one\n") == 1, "an early line is whole and there once");
+    bool all = true;
+    for (int t = 0; t < 4; ++t) for (int i = 0; i < 200; ++i)
+        all = all && count(a, "thread " + std::to_string(t) + " line " + std::to_string(i) + " end\n") == 1;
+    check(all, "no line of other threads is lost or doubled while the file opens");
+    check(enable_file_logging((dir + "/b.log").c_str(), false), "a second file opens");
+    MLR_LOGI("T", "second file");
+    flush_log();
+    const std::string b = read(dir + "/b.log");
+    check(count(b, "early") == 0 && count(b, "second file") == 1, "the second file gets no early lines");
+
+    namespace fs = std::filesystem;
+    const std::string home = dir + "/home";
+    check(engines::saved_config_dirs(home).empty(), "no Library folder: nothing found");
+    const std::string sup = home + "/Library/Application Support/", prefs = home + "/Library/Preferences/";
+    fs::create_directories(sup + "Epic/Pal/Saved/Config/Mac");
+    fs::create_directories(sup + "11bitstudios/Frostpunk2/MacSteam/Saved/Config/Mac");
+    fs::create_directories(sup + "Unreal Engine/X/Saved/Config/Mac");
+    fs::create_directories(prefs + "DeadIsland/MacNoEditor");
+    fs::create_directories(prefs + "Unreal Engine");
+    std::ofstream(prefs + "com.some.game.plist") << "x";
+    auto found = engines::saved_config_dirs(home);
+    std::vector<std::string> names;
+    for (const auto& d : found) names.push_back(d.name);
+    std::sort(names.begin(), names.end());
+    check(names == std::vector<std::string>{"11bitstudios/Frostpunk2/MacSteam", "Epic/Pal", "Preferences/DeadIsland"},
+          "Unreal 5's, a company's own and Unreal 4's folder are found, nothing else");
+    bool paths = true;
+    for (const auto& d : found) paths = paths && fs::is_directory(d.path);
+    check(paths, "the paths are the folders themselves");
+    std::printf("%d checks, %d failed\n", checks, failed);
+    std::fflush(stdout);
+    std::_Exit(failed ? 1 : 0);  // the log's writer thread never ends: no static destructors under it
+}

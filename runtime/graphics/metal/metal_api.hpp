@@ -104,7 +104,7 @@ void set_screen_fill(int fill);
 
 // The screen recorder (metal_runtime_recorder.inl): every picture as it is shown, frames of frame generation included, with
 // the moment it was shown, and the game's own sound, encoded by the phone into an MP4. What Android draws over the game is
-// not in it.
+// not in it, but for the HUD the launcher hands over (set_recording_hud).
 struct RecordOptions {
     std::string path;
     uint32_t short_side = 0;  // the picture is made smaller to this many rows; 0 = as it is on the screen
@@ -130,6 +130,9 @@ struct RecordingState {
 bool start_recording(const RecordOptions& options);  // false: one is under way, or there is no GPU device yet
 void stop_recording(int wait_ms);                    // waits up to wait_ms for the file to be complete
 RecordingState recording_state();
+// The HUD as it is to stand in the video from the next picture on: premultiplied RGBA8, `row` bytes per line, w x h at
+// (x, y) of the upright video (RecordingState width x height). Null = none. False: not taken.
+bool set_recording_hud(const uint8_t* pixels, uint32_t row, int32_t x, int32_t y, uint32_t w, uint32_t h);
 // What the last present really did: the game's frame, the size it has on the screen and what enlarged it (0 bilinear or
 // nothing, 1 FSR 1, 2 SGSR 1). All 0 before the first one. `scene_*`: the size the game draws its 3D scene at, where that can
 // be told (a game that calls Vulkan itself), else 0.
@@ -405,6 +408,11 @@ void set_low_latency(bool on);
 // The other draws are put off to the end of their pass, which waits there for all the pipelines it lacks at once. Compute
 // dispatches wait. Any thread, before or while the game runs.
 void set_render_pipelines_no_wait(bool on);
+
+// For an engine whose shaders write indirect draws of 0 vertices with a huge instance count (Turnip hangs on them): the
+// GPU leaves out indirect draws without vertices. An engine module calls it before the first indirect draw
+// (skip_empty_indirect, metal_runtime_rec_draw_dispatch.inl; MACHLATOR_INDIRECT_PLAIN=1 overrules it).
+void leave_out_empty_indirect_draws();
 bool render_pipelines_no_wait();  // also asked by mvk/mvk_direct.cpp, for a game that calls Vulkan itself
 
 // The game's own frame generation (its "MetalFX" Frame Generation setting; docs/metalfx_frame_interpolation.md,
@@ -443,6 +451,19 @@ struct SplitPass {
     uint32_t mips = 0;
 };
 void set_split_pass(const SplitPass& pass);
+
+// For a game's profile, before the game runs: what -[MTLDevice recommendedMaxWorkingSetSize] answers, instead of the 3/8 of
+// the memory the game sees (3 GiB at most) every other game gets. For a game that only picks a budget from it, and whose
+// smallest budget is for less than any Mac has.
+void set_working_set_answer(uint64_t bytes);
+
+// For a game's profile, before the game runs: -waitUntilCompleted of a command buffer that only copied textures into
+// textures returns at once (copy_wait.hpp). MACHLATOR_SKIP_COPY_WAIT=0 turns it off.
+void skip_texture_copy_waits();
+
+// For the profile of a game that bakes its textures on the GPU, before the game runs: under the texture size limit the
+// levels the textures go without are neither painted nor compressed (bake_skip.hpp). MACHLATOR_SPARE_BAKES=0 turns it off.
+void spare_left_out_bakes();
 
 // Frame generation at present (for games without a frame generation of their own): which engine makes the frames
 // while framegen::set_live's multiplier is 2 or 3. Launcher / in-game panel, any thread, before or while the game runs.

@@ -137,7 +137,11 @@ std::string textures_of(const StageArgs& a) {
         if (a.textures[i] == 0) continue;
         const SlotDiag* d = slot_diag_locked(0x10000001ULL + a.textures[i]);
         if (!d || d->state != 1 || !d->obj) {
-            std::snprintf(b, sizeof(b), " t%u=slot%u(not live)", i, a.textures[i]);
+            if (a.textures[i] & kTexBufHandleBit) {
+                std::snprintf(b, sizeof(b), " t%u=buffer%u", i, a.textures[i] & (kTexBufHandleBit - 1));
+            } else {
+                std::snprintf(b, sizeof(b), " t%u=slot%u(not live)", i, a.textures[i]);
+            }
         } else {
             const MlrMTLTexture* t = d->obj;
             std::snprintf(b, sizeof(b), " t%u=0x%llx img..%06llx %ux%u m%u v@%u+%u f%d", i,

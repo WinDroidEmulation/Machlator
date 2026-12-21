@@ -229,6 +229,29 @@ int main() {
     objc::drop_factory_ref(nullptr);
     check(g_dtors == 0 && objc::retain_count(games) == 2, "an object that was not marked keeps all its references");
 
+    // 13. Both together (Control's rumble, 0.5.23): a literal dictionary that its maker returns autoreleased, read by
+    // CoreHaptics and let go by the caller. It goes with the pool, and once only if it is read twice.
+    objc::set_owed_on_autorelease(text, true);
+    for (const int reads : {1, 2}) {
+        g_dtors = 0;
+        pool = objc::autorelease_pool_push();
+        objc::ObjcObject* dict = make(text, false);
+        objc::mark_factory_ref(dict);
+        objc::retain_object(dict);      // the maker keeps what the literal returned ...
+        objc::autorelease_object(dict); // ... and returns it
+        objc::retain_object(dict);      // the caller
+        for (int i = 0; i < reads; ++i) {
+            objc::drop_factory_ref(dict);
+            objc::vouch_unkept(dict);
+        }
+        check(g_dtors == 0 && objc::retain_count(dict) == 2, "while it is read the caller and the pool hold it");
+        objc::release_object(dict);
+        check(g_dtors == 0, "the pool still holds it");
+        objc::autorelease_pool_pop(pool);
+        check(g_dtors == 1, "a pattern dictionary goes with its pool");
+    }
+    objc::set_owed_on_autorelease(text, false);
+
     std::printf("owed objects: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

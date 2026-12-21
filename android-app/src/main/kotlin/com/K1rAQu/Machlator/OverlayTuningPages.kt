@@ -77,34 +77,17 @@ internal object PicturePage {
     @Suppress("UNUSED_PARAMETER")
     private fun metalFx(h: OverlayHost, item: OverlayItem) {
         val live = h.live
-        val st = IntArray(9)  // nativeGetMtlfxState: [0] active, [1] implementation, [2..5] sizes, [6..8] FSR 4
+        val st = IntArray(9)  // nativeGetMtlfxState: [0] active, [1] implementation, [2..5] sizes
         val lite = IntArray(3)  // nativeGetFsr4Lite
-        // FSR 4 and its speed test are Debug-only (0.2.26).
-        val debug = live.debugMode
-        val choices = MtlfxUpscaler.choices(debug)
+        val choices = MtlfxUpscaler.choices()
         fun chosen() = MtlfxUpscaler.indexIn(choices, live.upscalerInUse())
         lateinit var row: OverlayRow
         val npuInstalled = Components.npuPack(h.activity) != null
         var npuRow: OverlayRow? = null
         var npuSwitch: android.widget.Switch? = null
-        // FSR 3.1's own options (FSR 4 works on its picture): shown while it is the one that runs the upscaler.
+        // FSR 3.1's own options: shown while it is the one that runs the upscaler.
         val fsrRows = ArrayList<OverlayRow>()
         fun fsrOptions() = MachlatorJni.nativeSetFsr3Options(live.fsrSharpness, live.fsrDeviceFilter, live.fsrHalfFlow)
-        fun fsr4Note(active: Boolean): String {
-            if (!active || live.upscalerInUse() != MtlfxUpscaler.FSR4) return ""
-            val us = st[7]
-            val path = when (st[8] and 15) {
-                1 -> "dot"
-                2 -> "plain"
-                else -> tr("calibrating", "калибровка", "калібрування")
-            }
-            return when (st[6]) {
-                1 -> "\n" + tr("Network: $path", "Сеть: $path", "Мережа: $path") + (if (us > 0) ", $us " + tr("µs", "мкс", "мкс") else "") +
-                    (if (st[8] and 16 != 0) tr(" (speed test)", " (тест скорости)", " (тест швидкості)") else "")
-                2 -> "\n" + MachlatorJni.nativeGetFsr4Reason()
-                else -> ""
-            }
-        }
         fun refresh() {
             MachlatorJni.nativeGetMtlfxState(st)
             val active = st[0] != 0
@@ -118,26 +101,27 @@ internal object PicturePage {
                 !active -> tr("Works when MetalFX is the upscaler chosen in the game's graphics menu; not in use now.",
                     "Работает, когда в графике игры выбран апскейлер MetalFX; сейчас не используется.",
                     "Працює, коли в графіці гри вибрано апскейлер MetalFX; зараз не використовується.")
+                inUse == MtlfxUpscaler.OFF -> tr("Now: no upscaler, the frame is only enlarged, $sizes",
+                    "Сейчас: без апскейлера, кадр просто увеличивается, $sizes",
+                    "Зараз: без апскейлера, кадр просто збільшується, $sizes")
                 MtlfxUpscaler.isLite(inUse) -> tr("Now: $implName, $sizes", "Сейчас: $implName, $sizes", "Зараз: $implName, $sizes") +
                     "\nFSR 4 Lite: " + MtlfxUpscaler.liteLine(lite[0], lite[1], lite[2], liteText, inUse == MtlfxUpscaler.FSR4_LITE_NPU)
-                impl != inUse -> tr("Now: $implName ($wanted is not possible here, see the log), $sizes",
+                impl != inUse && inUse != MtlfxUpscaler.OFF -> tr("Now: $implName ($wanted is not possible here, see the log), $sizes",
                     "Сейчас: $implName ($wanted здесь невозможен, см. лог), $sizes",
                     "Зараз: $implName ($wanted тут неможливий, див. лог), $sizes")
                 else -> tr("Now: $implName, $sizes", "Сейчас: $implName, $sizes", "Зараз: $implName, $sizes")
-            } + fsr4Note(active)
+            }
             row.sub(text, when {
                 !active -> Ui.MUTED
                 MtlfxUpscaler.isLite(inUse) -> if (lite[0] == MtlfxUpscaler.LITE_FAILED) Ui.WARN else Ui.MUTED
-                impl != inUse -> Ui.WARN
+                impl != inUse && inUse != MtlfxUpscaler.OFF -> Ui.WARN
                 else -> Ui.MUTED
             })
-            val fsr = inUse == MtlfxUpscaler.FSR3 || inUse == MtlfxUpscaler.FSR4
+            val fsr = inUse == MtlfxUpscaler.FSR3
             fsrRows.forEach { it.shown = fsr }
             npuRow?.shown = MtlfxUpscaler.isLite(inUse) && npuInstalled
         }
-        val select = h.selectRow(tr("Upscaler", "Апскейлер", "Апскейлер"), "", choices.map { MtlfxUpscaler.label(it) }, chosen(),
-            enabled = { i -> choices[i] != MtlfxUpscaler.FSR4 || Components.fsr4Available(h.activity, live) },
-            onDisabled = { h.toast(LiveSettings.FSR4_NEEDS_PACKAGE, long = true) }) { i ->
+        val select = h.selectRow(tr("Upscaler", "Апскейлер", "Апскейлер"), "", choices.map { MtlfxUpscaler.label(it) }, chosen()) { i ->
             // The Lite starts where its switch below says, also after another upscaler was tried in between.
             live.mtlfxUpscaler = if (choices[i] == MtlfxUpscaler.FSR4_LITE && npuSwitch?.isChecked == true) MtlfxUpscaler.FSR4_LITE_NPU
                 else choices[i]
@@ -148,9 +132,9 @@ internal object PicturePage {
         row = select.row
         // Offered once its files are installed (Components in the launcher), so a phone without them has no dead switch.
         val npu = h.switchRow(tr("FSR 4 Lite on the NPU", "FSR 4 Lite на NPU", "FSR 4 Lite на NPU"),
-            tr("Frees the GPU of part of the work; the picture comes one frame later.",
-                "Снимает с видеоядра часть работы; картинка выходит на кадр позже.",
-                "Знімає з відеоядра частину роботи; картинка виходить на кадр пізніше."),
+            tr("More FPS, slower controls: the picture comes one frame later. Off: FSR 4 Lite on the GPU, without that delay.",
+                "Больше FPS, но отклик медленнее: картинка выходит на кадр позже. Выключено — FSR 4 Lite на видеоядре, без этой задержки.",
+                "Більше FPS, але відгук повільніший: картинка виходить на кадр пізніше. Вимкнено — FSR 4 Lite на відеоядрі, без цієї затримки."),
             live.mtlfxUpscaler == MtlfxUpscaler.FSR4_LITE_NPU) { on ->
             if (MtlfxUpscaler.isLite(live.mtlfxUpscaler)) {
                 live.mtlfxUpscaler = if (on) MtlfxUpscaler.FSR4_LITE_NPU else MtlfxUpscaler.FSR4_LITE
@@ -175,18 +159,6 @@ internal object PicturePage {
             fsrOptions()
             h.save()
         }.first
-        if (debug) {
-            h.switchRow(tr("FSR 4 speed test", "Тест скорости FSR 4", "Тест швидкості FSR 4"),
-                tr("The network runs with random weights; the picture stays FSR 3.1's.", "Сеть работает со случайными весами; картинка остаётся от FSR 3.1.",
-                    "Мережа працює з випадковими вагами; картинка залишається від FSR 3.1."),
-                live.fsr4Benchmark) { on ->
-                live.fsr4Benchmark = on
-                h.save()
-                MachlatorJni.nativeSetFsr4(Components.fsr4Package(h.activity).takeIf { it.isFile }?.absolutePath ?: "", on)
-                // FSR 4 may have become possible (or not): the options are drawn again.
-                select.set(chosen())
-            }
-        }
         h.ticks += { refresh() }
     }
 

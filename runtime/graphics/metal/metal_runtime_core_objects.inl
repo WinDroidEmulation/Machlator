@@ -128,6 +128,14 @@ struct MlrMTLTexture : objc::ObjcObject {
     // The MTLBuffer whose memory the texture buffer uses (Metal's texture.buffer, a strong reference): the one
     // -[MTLBuffer newTextureWithDescriptor:offset:bytesPerRow:] was called on, or the one newTexture created for it.
     MlrMTLBuffer* tbuf_backing = nullptr;
+    // -[MTLTexture bufferOffset] / -[MTLTexture bufferBytesPerRow]: what -[MTLBuffer newTextureWithDescriptor:offset:
+    // bytesPerRow:] was given, for texture buffers and 2D textures over a buffer alike. Unreal binds the buffer behind a
+    // 2D texture at this offset for the atomics of its shaders. Up to 0.5.26 a 2D texture answered 0 for both: an atomic
+    // counter that was not at the start of its (shared) buffer was counted in somebody else's memory. Dead Island 2's
+    // sits at the start after launch and elsewhere once the graphics settings change: its average albedo, and with it
+    // the exposure, went wrong, the world was white.
+    uint64_t buf_off = 0;
+    uint64_t buf_bpr = 0;
     // -[MTLTexture heapOffset]: the offset given to -[MTLHeap newTextureWithDescriptor:offset:] (0 otherwise). The
     // texture may have memory of its own (heapmem::place_fixed_locked), the game still gets the offset it chose.
     uint64_t heap_offset = 0;
@@ -183,6 +191,9 @@ struct MlrMTLFunction : objc::ObjcObject, ShaderFacts {
     // life, as Metal keeps them. Up to 0.3.88 every call made a new array of new attribute objects that nobody released;
     // Unity asks while it sets up pipeline states (Haste, Unity 6: two arrays a frame, SortelOne's pull request 17).
     std::atomic<void*> vertex_attributes{nullptr}, stage_input_attributes{nullptr};
+    // Its MTLArguments for pipeline reflection (metal_runtime_reflection.inl), kept the same way.
+    std::atomic<void*> reflection_arguments{nullptr};
+    std::atomic<bool> no_reflection{false};  // its AIR was asked for and is not there: not read from the disk again
     // What -name and -label answer: one NSString made on the first call and kept (+1) for the function's life. Up to
     // 0.4.2 each call made a new string that nobody released (issue 28).
     std::atomic<void*> name_string{nullptr};
@@ -195,7 +206,7 @@ struct MlrMTLFunction : objc::ObjcObject, ShaderFacts {
     }
     ~MlrMTLFunction() {
         forget_fn_trace_tag(this);
-        for (auto* slot : {&vertex_attributes, &stage_input_attributes, &name_string}) {
+        for (auto* slot : {&vertex_attributes, &stage_input_attributes, &reflection_arguments, &name_string}) {
             if (void* list = slot->load(std::memory_order_acquire)) objc::release_object(static_cast<objc::ObjcObject*>(list));
         }
         // Pipelines built from the module keep working without it; nothing compiles from a function that has no
@@ -540,6 +551,10 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     VkFence fence = VK_NULL_HANDLE;
     MlrCAMetalDrawable* pending_present = nullptr;
     bool swapchain_transitioned = false;
+    // Set on the present worker's command buffer for -[CAMetalDrawable present] (drawable_present_worker): the
+    // commit does not wait for the frame before on the GPU (in_flight). That wait paces the game's render thread;
+    // on the single present worker it would hold back this present and every drawable queued behind it.
+    bool skip_in_flight_wait = false;
     // Set by commit (or when a sub-encoder's recording ended) while other threads may still be encoding into the buffer
     // (args_take_block, adopt_cb_transient read it): atomic since 2026-12-09.
     std::atomic<bool> committed{false};
@@ -601,6 +616,7 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     // GPU completion tracking (see "GPU completion tracking"): submission sequence number (0 = never
     // submitted), MTLCommandBufferStatus and CLOCK_MONOTONIC submit / completion times.
     uint64_t submit_seq = 0;
+    uint32_t trail_id = 0;  // draw trail: its number there (0 = it has no render pass, or the trail is off)
     std::atomic<bool> cube_traced{false};  // cube_trace logged work of this command buffer: its commit is logged too
     // staging_check (diagnostic, metal_runtime_mem_resources.inl): buffer -> texture uploads of this command buffer
     // whose source bytes are hashed again at commit and once the GPU has finished. Appended while recording (under
@@ -623,6 +639,15 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     // each kept alive until completion). Stamped with the submission number at commit (host_read_on_commit).
     std::vector<MlrMTLBuffer*> host_read_writes;
     std::atomic<uint32_t> status{0};
+    // What it holds, for copy_wait_needed: texture -> texture copies, and whether there is anything else. Anything else that
+    // goes into it, and everybody who is to be told when it is done, calls note_other_work.
+    std::atomic<uint32_t> tex_copies{0};
+    std::atomic<bool> other_work{false};
+    std::atomic<bool> wait_left_out{false};  // a -waitUntilCompleted returned early: the game is told it is completed
+    ScratchDraws scratch_draws;  // compression draws that are spared if the texture goes without the level (bake_skip.hpp)
+    friend void note_other_work(MlrMTLCommandBuffer* cb) {
+        if (cb) cb->other_work.store(true, std::memory_order_relaxed);
+    }
     OpenCmdBufs::Entry open{};    // open_cmdbufs.hpp: released objects wait for it until it is committed
     uint64_t enqueue_serial = 0;  // its place in the queue's order: set by -enqueue, else by -commit (enqueue_order)
     const void* queue = nullptr;  // the MTLCommandQueue that made it (an address only: for the order above)

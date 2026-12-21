@@ -3504,14 +3504,39 @@ uint64_t compat_steam_input_vtable_stub() { return 0; }
 bool steam_input_version(const char* version) {
     return version && (std::strncmp(version, "SteamInput", 10) == 0 || std::strncmp(version, "SteamController", 15) == 0);
 }
+// ISteamUser and ISteamClient have objects of their own: GetSteamID() through the stub above was the object's address, so
+// the player was somebody else at every start. No Man's Sky names its save folder by that id (st_<id>): the saves of one
+// run were never found by the next. It is the id the flat SteamAPI_ISteamUser_GetSteamID has always given.
+static void* g_steam_user_vtable[512];
+static void* g_steam_client_vtable[512];
+static SteamDrmIface g_steam_user_sentinel;
+static SteamDrmIface g_steam_client_sentinel;
+int32_t compat_steam_drm_handle();
+uint64_t compat_steam_drm_steamid(void*);
+void* compat_steam_drm_user_iface() { return g_steam_drm_free ? (void*)&g_steam_user_sentinel : nullptr; }
+void* compat_steam_drm_client() { return g_steam_drm_free ? (void*)&g_steam_client_sentinel : nullptr; }
+// "SteamUser023" and not "SteamUserStats..."
+bool steam_version_of(const char* version, const char* name) {
+    const size_t n = std::strlen(name);
+    return version && std::strncmp(version, name, n) == 0 && version[n] >= '0' && version[n] <= '9';
+}
 void steam_drm_init_fake_object() {
     for (auto& slot : g_steam_drm_vtable) slot = reinterpret_cast<void*>(&compat_steam_drm_vtable_stub);
+    for (auto& slot : g_steam_user_vtable) slot = reinterpret_cast<void*>(&compat_steam_drm_vtable_stub);
+    for (auto& slot : g_steam_client_vtable) slot = reinterpret_cast<void*>(&compat_steam_drm_vtable_stub);
+    g_steam_user_vtable[0] = reinterpret_cast<void*>(&compat_steam_drm_handle);       // GetHSteamUser
+    g_steam_user_vtable[2] = reinterpret_cast<void*>(&compat_steam_drm_steamid);      // GetSteamID
+    g_steam_client_vtable[5] = reinterpret_cast<void*>(&compat_steam_drm_user_iface);  // GetISteamUser
+    g_steam_user_sentinel.vtable = g_steam_user_vtable;
+    g_steam_client_sentinel.vtable = g_steam_client_vtable;
     for (auto& slot : g_steam_input_vtable) slot = reinterpret_cast<void*>(&compat_steam_input_vtable_stub);
     g_steam_drm_sentinel.vtable = g_steam_drm_vtable;
     g_steam_input_sentinel.vtable = g_steam_input_vtable;
 }
 void* steam_drm_iface_for(const char* version) {
     if (!g_steam_drm_free) return nullptr;
+    if (steam_version_of(version, "SteamUser")) return &g_steam_user_sentinel;
+    if (steam_version_of(version, "SteamClient")) return &g_steam_client_sentinel;
     if (!steam_input_version(version)) return &g_steam_drm_sentinel;
     void* input = steam_input_interface(version);
     return input ? input : static_cast<void*>(&g_steam_input_sentinel);
@@ -4556,7 +4581,22 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     }
     reg("CoreVideo", "_CVPixelBufferGetTypeID", +[]() -> uint64_t { return av::kTypeIdPixelBuffer; });
     reg_str("CoreVideo", "_kCVPixelBufferIOSurfacePropertiesKey", "IOSurfaceProperties");
-    reg("CoreVideo", "_CVImageBufferGetEncodedSize", +[](void*) -> CGSizeD { return CGSizeD{}; });
+    // The picture's size. Until 0.5.28 the answer was always 0 x 0: Unreal's start-up movie player (UE 4.2x,
+    // FAVPlayerMovieStreamer) makes the texture of every picture with it, got none, and drew a white screen for as long
+    // as the movie ran (found in Dead Island 2's BootLogo.mp4: 11 s). The pictures here have no border and no pixel
+    // aspect, so the three sizes are one.
+    static auto image_size = +[](const void* ib) -> CGSizeD {
+        av::PixelBufferView v;
+        if (!av::pixel_buffer_view(ib, &v)) return CGSizeD{};
+        return CGSizeD{static_cast<double>(v.width), static_cast<double>(v.height)};
+    };
+    reg("CoreVideo", "_CVImageBufferGetEncodedSize", +[](const void* ib) -> CGSizeD { return image_size(ib); });
+    reg("CoreVideo", "_CVImageBufferGetDisplaySize", +[](const void* ib) -> CGSizeD { return image_size(ib); });
+    struct ImageRect { double x, y, w, h; };  // CGRect
+    reg("CoreVideo", "_CVImageBufferGetCleanRect", +[](const void* ib) -> ImageRect {
+        const CGSizeD s = image_size(ib);
+        return ImageRect{0.0, 0.0, s.w, s.h};
+    });
     for (const char* s : {"_NSURLErrorFailingURLPeerTrustErrorKey", "_NSURLErrorFailingURLStringErrorKey", "_NSURLErrorDomain",
                           "_NSUbiquityIdentityDidChangeNotification",
                           "_NSUbiquitousKeyValueStoreDidChangeExternallyNotification",
@@ -5558,7 +5598,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(st, "_SteamAPI_ManualDispatch_GetNextCallback", &compat_steam_no_callback);
     reg(st, "_SteamAPI_ManualDispatch_FreeLastCallback", &compat_steam_void_pipe);
     reg(st, "_SteamAPI_ManualDispatch_GetAPICallResult", &compat_steam_no_call_result);
-    reg(st, "_SteamClient", &compat_steam_drm_iface);
+    reg(st, "_SteamClient", &compat_steam_drm_client);
     reg(st, "_SteamInternal_CreateInterface", &compat_steam_drm_iface1);
     reg(st, "_SteamGameServer_BSecure", &compat_steam_false);
     reg(st, "_SteamGameServer_GetSteamID", &compat_steam_zero64);
@@ -5570,7 +5610,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(st, "_SteamInternal_FindOrCreateGameServerInterface", &compat_steam_drm_iface2);
     reg(st, "_SteamInternal_GameServer_Init", &compat_steam_false4);
     // DRM-free: global interface accessors (Steamworks.NET checks these after init).
-    reg(st, "_SteamUser", &compat_steam_drm_iface);
+    reg(st, "_SteamUser", &compat_steam_drm_user_iface);
     reg(st, "_SteamFriends", &compat_steam_drm_iface);
     reg(st, "_SteamUtils", &compat_steam_drm_iface);
     reg(st, "_SteamMatchmaking", &compat_steam_drm_iface);
@@ -5591,7 +5631,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     }
     // DRM-free: the flat ISteamClient accessors CSteamAPIContext.Init() resolves, one per interface. Init() stops at
     // the first one it cannot find, so the whole set is registered (the game only uses the ones it actually calls).
-    reg(st, "_SteamAPI_ISteamClient_GetISteamUser", &compat_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamUser", &compat_steam_drm_user_iface);
     reg(st, "_SteamAPI_ISteamClient_GetISteamFriends", &compat_steam_drm_client_iface);
     reg(st, "_SteamAPI_ISteamClient_GetISteamUtils", &compat_steam_drm_client_iface);
     reg(st, "_SteamAPI_ISteamClient_GetISteamMatchmaking", &compat_steam_drm_client_iface);

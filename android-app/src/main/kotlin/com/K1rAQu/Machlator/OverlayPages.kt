@@ -107,9 +107,9 @@ internal object GamePage {
     @Suppress("UNUSED_PARAMETER")
     private fun record(h: OverlayHost, item: OverlayItem) {
         val live = h.live
-        val idle = tr("Every frame as it was shown, frame generation included. Without the on-screen controls, this panel and the HUD.",
-            "Каждый кадр так, как он был показан, вместе с генерацией кадров. Без кнопок управления, этой панели и HUD.",
-            "Кожен кадр так, як його було показано, разом із генерацією кадрів. Без кнопок керування, цієї панелі та HUD.")
+        val idle = tr("Every frame as it was shown, frame generation included. Without the on-screen controls and this panel.",
+            "Каждый кадр так, как он был показан, вместе с генерацией кадров. Без кнопок управления и этой панели.",
+            "Кожен кадр так, як його було показано, разом із генерацією кадрів. Без кнопок керування та цієї панелі.")
         lateinit var sw: android.widget.Switch
         var own = false  // the switch follows the recorder: no new command
         val (row, control) = h.switchRow(tr("Record video", "Запись видео", "Запис відео"), idle, h.recorder.running) { on ->
@@ -146,6 +146,14 @@ internal object GamePage {
                 "H.264 відкривається всюди. H.265 дає менший файл, але старі програми його не відкриють."),
             listOf("H.264", "H.265"), if (live.recordHevc) 1 else 0) { i ->
             live.recordHevc = i == 1
+            h.save()
+        }
+        // This one also works while a recording runs (GameRecorder.showHud reads it every time).
+        h.switchRow(tr("HUD in the video", "HUD в видео", "HUD у відео"),
+            tr("The frame rate card as it stands on the screen. The recording's own mark at the top is never in the video.",
+                "Карточка с кадрами в секунду там же, где на экране. Отметка самой записи сверху в видео не попадает.",
+                "Картка з кадрами за секунду там само, де на екрані. Позначка самого запису вгорі у відео не потрапляє."), live.recordHud) { on ->
+            live.recordHud = on
             h.save()
         }
         h.switchRow(tr("Record the microphone", "Записывать микрофон", "Записувати мікрофон"),

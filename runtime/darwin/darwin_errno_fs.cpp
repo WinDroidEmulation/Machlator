@@ -55,6 +55,7 @@ thread_local int g_darwin_errno = 0;
 struct PathRoots {
     std::string bundle_dir;
     std::string user_dir;
+    std::string home_dir;              // user_dir + "/home": the home folder the game is told of
     std::vector<std::string> aliases;  // macOS install paths of the game ("/Applications/<name>/") -> bundle_dir
 };
 std::mutex g_path_mutex;  // writers of g_roots and g_file_overrides
@@ -719,6 +720,7 @@ void set_path_mappings(const std::string& app_bundle_dir, const std::string& use
     update_roots_locked([&](PathRoots& r) {
         r.bundle_dir = app_bundle_dir;
         r.user_dir = user_data_dir;
+        r.home_dir = user_data_dir.empty() ? std::string() : user_data_dir + "/home";
     });
 }
 
@@ -795,18 +797,22 @@ void log_case_resolved_once(const std::string& dir, const std::string& asked, co
 // A path that does not exist as written is resolved one component at a time. A component that exists as written is kept
 // without listing its folder; only a missing one is looked up, case-insensitively, among its folder's entries. Until
 // 0.1.256 every folder from "/" down was listed, and an app may not list /storage/emulated, so the walk gave up there,
-// long before the game folder, and returned the path unchanged.
-std::string resolve_ci_path(const std::string& path) {
+// long before the game folder, and returned the path unchanged. `known`: that many characters at the start are a folder
+// that is there, with its case right.
+std::string resolve_ci_path(const std::string& path, size_t known = 0) {
     if (path.empty() || ::access(path.c_str(), F_OK) == 0) {
         return path;
     }
     std::string out;
     out.reserve(path.size());
-    bool is_abs = (!path.empty() && path[0] == '/');
-    if (is_abs) out = "/";
+    if (known != 0) {
+        out.assign(path, 0, known);
+    } else if (path[0] == '/') {
+        out = "/";
+    }
     bool still_exists = true;
 
-    size_t i = 0;
+    size_t i = known;
     while (i < path.size()) {
         while (i < path.size() && path[i] == '/') ++i;
         if (i >= path.size()) break;
@@ -847,6 +853,56 @@ std::string resolve_ci_path(const std::string& path) {
     return out.empty() ? path : out;
 }
 
+// Where the home folder begins in a path the game has rebuilt, npos when it is not in it (or the path needs nothing).
+// No Man's Sky puts its paths in upper case and takes the first '/' off every path that does not begin with "/USER" (on a
+// Mac each home folder is below /Users), so ours turned into a path relative to its data folder: the settings were written
+// to GAMEDATA/DATA/USER/0/.../HOME/LIBRARY/... and read from the home folder, and were the defaults at every start.
+size_t rebuilt_home_at(const PathRoots& roots, const std::string& p) {
+    const std::string& home = roots.home_dir;
+    if (home.size() < 2 || p.size() + 1 < home.size()) return std::string::npos;
+    if (p.compare(0, home.size(), home) == 0) return std::string::npos;
+    auto same_at = [&](size_t at, size_t from) {  // home[from..] at p[at..], whatever the letter case, and a name's end
+        const size_t n = home.size() - from;
+        return p.size() >= at + n && ::strncasecmp(p.c_str() + at, home.c_str() + from, n) == 0 &&
+               (p.size() == at + n || p[at + n] == '/');
+    };
+    if (p[0] != '/') return same_at(0, 1) ? 0 : std::string::npos;
+    if (same_at(0, 0)) return 0;
+    if (!in_bundle(p)) return std::string::npos;
+    for (size_t at = p.find('/', roots.bundle_dir.size()); at != std::string::npos && p.size() - at >= home.size();
+         at = p.find('/', at + 1)) {
+        if (same_at(at, 0)) return at;
+    }
+    return std::string::npos;
+}
+
+// A file that went to the rebuilt path up to 0.5.22 (the player's last settings) is taken over, once: it is copied to
+// where it belongs and its old copy is renamed, so that it does not come back when the game removes its file.
+void adopt_rebuilt_home_file(const std::string& old_path, const std::string& target) {
+    if (vfs::active()) return;
+    static std::mutex s_mutex;
+    static auto* s_seen = new std::unordered_set<std::string>();
+    std::lock_guard lock(s_mutex);
+    if (!s_seen->insert(target).second) return;
+    struct stat st {};
+    if (::stat(target.c_str(), &st) == 0) return;
+    const std::string old_file = resolve_ci_path(old_path);
+    if (::stat(old_file.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return;
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(target).parent_path(), ec);
+    const std::string part = target + ".part";
+    if (!std::filesystem::copy_file(old_file, part, std::filesystem::copy_options::overwrite_existing, ec) ||
+        ::rename(part.c_str(), target.c_str()) != 0) {
+        MLR_LOGW(kTag, "Home folder: '%s' could not be taken over from '%s'", target.c_str(), old_file.c_str());
+        ::unlink(part.c_str());
+        return;
+    }
+    const bool renamed = ::rename(old_file.c_str(), (old_file + ".moved").c_str()) == 0;
+    bundle_changed(old_file, true);
+    MLR_LOGI(kTag, "Home folder: '%s' taken over from '%s'%s", target.c_str(), old_file.c_str(),
+             renamed ? "" : " (which stays there)");
+}
+
 bool is_nonempty_path(const char* p) {
     return p != nullptr && p[0] != '\0';
 }
@@ -862,7 +918,40 @@ void ensure_user_parent_dirs(const std::string& mapped) {
     }
 }
 
+// /System/Library/CoreServices/SystemVersion.plist as a file: Python's platform.mac_ver() reads it with plistlib, and
+// Ren'Py decides it runs on a Mac from that (else "Linux", and Doki Doki Literature Club Plus took its Windows save
+// folder: "module 'ctypes' has no attribute 'windll'"). Written once under the user data dir; "" if it cannot be.
+std::string standard_system_version_file(const std::string& user_dir) {
+    static std::once_flag once;
+    static std::string host;
+    std::call_once(once, [&] {
+        const std::string path = user_dir + "/system/SystemVersion.plist";
+        std::error_code ec;
+        std::filesystem::create_directories(user_dir + "/system", ec);
+        if (FILE* f = std::fopen(path.c_str(), "wb")) {
+            const char* text = system_version_plist();
+            const bool ok = std::fwrite(text, 1, std::strlen(text), f) == std::strlen(text);
+            if (std::fclose(f) == 0 && ok) host = path;
+        }
+        MLR_LOGI(kTag, "/System/Library/CoreServices/SystemVersion.plist: %s", host.empty() ? "could not be written"
+                                                                                           : host.c_str());
+    });
+    return host;
+}
+
 }  // namespace
+
+const char* system_version_plist() {
+    return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+           "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+           "<plist version=\"1.0\">\n<dict>\n"
+           "  <key>ProductBuildVersion</key><string>24F74</string>\n"
+           "  <key>ProductCopyright</key><string>1983-2025 Apple Inc.</string>\n"
+           "  <key>ProductName</key><string>macOS</string>\n"
+           "  <key>ProductUserVisibleVersion</key><string>15.5</string>\n"
+           "  <key>ProductVersion</key><string>15.5</string>\n"
+           "</dict>\n</plist>\n";
+}
 
 std::string remap_darwin_path(const char* path) {
     if (!path) return "";
@@ -884,7 +973,19 @@ std::string remap_darwin_path(const char* path) {
             p = user_dir + p;
         } else if (p.rfind("/var/tmp/", 0) == 0) {
             p = user_dir + p.substr(4);
+        } else if (p == "/System/Library/CoreServices/SystemVersion.plist") {
+            if (std::string host = standard_system_version_file(user_dir); !host.empty()) return host;
         }
+    }
+    // The home folder inside a path the game has rebuilt from it (rebuilt_home_at).
+    if (const size_t at = rebuilt_home_at(roots, p); at != std::string::npos) {
+        const size_t len = roots.home_dir.size() - (p[0] == '/' ? 0 : 1);
+        const std::string target = resolve_ci_path(roots.home_dir + p.substr(at + len), roots.home_dir.size());
+        if (log_first_time("rebuilt-home")) {
+            MLR_LOGI(kTag, "Home folder found inside a path of the game's: '%s' -> '%s'", p.c_str(), target.c_str());
+        }
+        adopt_rebuilt_home_file(p, target);
+        return vfs::map_path(target);
     }
     // The game's own macOS install path (a profile names it, add_game_path_alias): up to 0.2.59 Cyberpunk 2077's was
     // written here in the core.
@@ -916,7 +1017,9 @@ std::string remap_darwin_path(const char* path) {
     // The game's bundle: answered from its table, without the file system (a missing file too).
     if (std::string real; bundle_lookup(p, &real) != InBundle::Unknown) return real;
     // A network game (runtime/vfs): its overlay's copy of a file wins over the mirror of the PC's folder.
-    return vfs::map_path(resolve_ci_path(p));
+    const bool at_home = !roots.home_dir.empty() && p.size() > roots.home_dir.size() &&
+                         p.compare(0, roots.home_dir.size(), roots.home_dir) == 0 && p[roots.home_dir.size()] == '/';
+    return vfs::map_path(resolve_ci_path(p, at_home ? roots.home_dir.size() : 0));
 }
 
 void note_host_path_changed(const std::string& host) {
@@ -1619,6 +1722,21 @@ constexpr int kDarwinFGetPath = 50;
 constexpr int kDarwinFFullFsync = 51;
 constexpr int kDarwinFDupFdCloexec = 67;
 constexpr int kDarwinFBarrierFsync = 85;
+// Record locks. The OFD ones belong to the open file instead of the process.
+constexpr int kDarwinFGetLk = 7;
+constexpr int kDarwinFSetLk = 8;
+constexpr int kDarwinFSetLkW = 9;
+constexpr int kDarwinFOfdSetLk = 90;
+constexpr int kDarwinFOfdSetLkW = 91;
+constexpr int kDarwinFOfdGetLk = 92;
+struct DarwinFlock {  // <sys/fcntl.h>: other order of the fields and other type numbers than Linux
+    int64_t l_start;
+    int64_t l_len;
+    int32_t l_pid;
+    int16_t l_type;  // 1 F_RDLCK, 2 F_UNLCK, 3 F_WRLCK
+    int16_t l_whence;
+};
+static_assert(sizeof(DarwinFlock) == 24);
 constexpr size_t kDarwinMaxPathLen = 1024;  // MAXPATHLEN: F_GETPATH's buffer size
 
 struct DarwinRadvisory {  // struct radvisory (F_RDADVISE)
@@ -1963,6 +2081,7 @@ extern "C" int darwin_close(int fd) {
         g_fd_closed_by[fd].store(objc::game_vm_address(caller), std::memory_order_relaxed);
         // Another thread blocked in recv / accept on it returns now, as on macOS (darwin_libsystem_ext.cpp).
         if (g_socket_waits[fd].load(std::memory_order_acquire) > 0) ::shutdown(fd, SHUT_RDWR);
+        kqueue_note_close(fd);
         darwin_note_fd_closed(fd);  // a log of the game's: its last line copied, the number forgotten
         // I/O of another thread in flight on it: the last one releases the number (guest_fd_io_end). New I/O on it is
         // refused from here on (the state is kFdClosed).
@@ -1988,10 +2107,74 @@ extern "C" int darwin_close(int fd) {
         if (r < 0) sync_darwin_errno_from_host();
         return r;
     }
+    kqueue_note_close(fd);
     if (vfs::active()) vfs::forget_fd(fd);  // before the number can be reused
     int r = ::close(fd);
     if (r < 0) sync_darwin_errno_from_host();
     return r;
+}
+
+// Record locks of a file. Until 0.5.21 they were answered "done" without being made, and F_GETLK left the caller's
+// structure as it was: "could this write lock be had?" came back as "a write lock is there". SQLite asks that before it
+// opens the shared memory of a database in WAL mode and tried again every second for good (Dead Island 2's telemetry
+// library, on the game thread: no frame after the second start, log 20261220_074955).
+static int record_lock(int fd, int cmd, DarwinFlock* dl) {
+    if (!dl) {
+        g_darwin_errno = kDarwinEFAULT;
+        return -1;
+    }
+    const bool query = cmd == kDarwinFGetLk || cmd == kDarwinFOfdGetLk;
+    const bool ofd = cmd >= kDarwinFOfdSetLk;
+    if (dl->l_type < 1 || dl->l_type > 3) {
+        errno = EINVAL;
+        sync_darwin_errno_from_host();
+        return -1;
+    }
+    struct flock hl{};
+    hl.l_type = static_cast<short>(dl->l_type == 1 ? F_RDLCK : dl->l_type == 3 ? F_WRLCK : F_UNLCK);
+    hl.l_whence = dl->l_whence;
+    hl.l_start = static_cast<off_t>(dl->l_start);
+    hl.l_len = static_cast<off_t>(dl->l_len);
+    hl.l_pid = 0;  // the OFD commands refuse anything else
+    const int hcmd = query ? (ofd ? F_OFD_GETLK : F_GETLK)
+                     : cmd == kDarwinFSetLk || cmd == kDarwinFOfdSetLk ? (ofd ? F_OFD_SETLK : F_SETLK)
+                                                                       : (ofd ? F_OFD_SETLKW : F_SETLKW);
+    int r;
+    do {
+        r = ::fcntl(fd, hcmd, &hl);
+    } while (r < 0 && errno == EINTR);  // a signal of the runtime's own
+    const int err = r < 0 ? errno : 0;
+    if (first_fcntl_use(cmd)) {
+        MLR_LOGI(kTag, "fcntl record lock (cmd %d) first use: fd=%d '%s' type %d -> %s", cmd, fd, fd_host_path(fd).c_str(),
+                 dl->l_type, err ? std::strerror(err) : "done");
+    }
+    if (err == ENOLCK || err == ENOSYS || err == EOPNOTSUPP || (err == EINVAL && hl.l_start >= 0 && hl.l_len >= 0)) {
+        // A file system without locks: nobody else can hold one there, so the file is free and the lock is given.
+        static std::atomic<bool> s_told{false};
+        if (!s_told.exchange(true)) {
+            MLR_LOGW(kTag, "fcntl record lock on '%s': the file system has none (%s); answered as free", fd_host_path(fd).c_str(),
+                     std::strerror(err));
+        }
+        if (query) dl->l_type = 2;
+        return 0;
+    }
+    if (err) {
+        errno = err;
+        sync_darwin_errno_from_host();
+        return -1;
+    }
+    if (query) {
+        if (hl.l_type == F_UNLCK) {
+            dl->l_type = 2;  // the rest of the structure stays, as on Darwin
+        } else {
+            dl->l_type = hl.l_type == F_RDLCK ? 1 : 3;
+            dl->l_whence = hl.l_whence;
+            dl->l_start = hl.l_start;
+            dl->l_len = hl.l_len;
+            dl->l_pid = hl.l_pid;
+        }
+    }
+    return 0;
 }
 
 // Reached from mlr_darwin_fcntl (darwin_crt.cpp) by a tail branch, so the return address is the game's call site.
@@ -2000,7 +2183,10 @@ extern "C" int darwin_fcntl_arg(int fd, int cmd, intptr_t arg) {
         case 0: /* F_DUPFD */ {
             int r = guest_fd_adopt(::fcntl(fd, F_DUPFD, static_cast<int>(arg)));
             if (r < 0) sync_darwin_errno_from_host();
-            if (r >= 0 && vfs::active()) vfs::dup_fd(fd, r);
+            if (r >= 0) {
+                kqueue_note_dup(fd, r);
+                if (vfs::active()) vfs::dup_fd(fd, r);
+            }
             return r;
         }
         case 1: /* F_GETFD */ {
@@ -2099,10 +2285,20 @@ extern "C" int darwin_fcntl_arg(int fd, int cmd, intptr_t arg) {
             if (r < 0) sync_darwin_errno_from_host();
             return r;
         }
+        case kDarwinFGetLk:
+        case kDarwinFSetLk:
+        case kDarwinFSetLkW:
+        case kDarwinFOfdSetLk:
+        case kDarwinFOfdSetLkW:
+        case kDarwinFOfdGetLk:
+            return record_lock(fd, cmd, reinterpret_cast<DarwinFlock*>(arg));
         case kDarwinFDupFdCloexec: {
             int r = guest_fd_adopt(::fcntl(fd, F_DUPFD_CLOEXEC, static_cast<int>(arg)));
             if (r < 0) sync_darwin_errno_from_host();
-            if (r >= 0 && vfs::active()) vfs::dup_fd(fd, r);
+            if (r >= 0) {
+                kqueue_note_dup(fd, r);
+                if (vfs::active()) vfs::dup_fd(fd, r);
+            }
             return r;
         }
         default:

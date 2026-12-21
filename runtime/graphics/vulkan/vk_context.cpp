@@ -432,6 +432,14 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
 
     uint32_t gpu_count = 0;
     vkEnumeratePhysicalDevices(instance_, &gpu_count, nullptr);
+#ifdef __ANDROID__
+    // The chip id switch (vk_driver_hook.cpp) acts when the driver asks for the device: its line comes after the
+    // hook status line above, so it is repeated here. The hook exists on Android only.
+    const char* chip_switch = getenv("MACHLATOR_TURNIP_CHIP_ID");
+    if (chip_switch && *chip_switch) {
+        MLR_LOGI(kTag, "MACHLATOR_TURNIP_CHIP_ID=%s, hook status now: %s", chip_switch, custom_driver_status().c_str());
+    }
+#endif
     if (gpu_count == 0) {
         MLR_LOGE(kTag, "No Vulkan physical devices");
         return false;
@@ -597,6 +605,10 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     // VK_EXT_device_fault: GPU fault address / vendor report after DEVICE_LOST.
     const bool fault_ext = avail_set.count(VK_EXT_DEVICE_FAULT_EXTENSION_NAME) != 0;
     VkPhysicalDeviceFaultFeaturesEXT fault_feat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
+    // Vulkan games such as Tiny Glade request the EXT names even on Vulkan 1.3.
+    const bool game_eds_ext = game_vulkan_ && avail_set.count(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
+    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT game_eds{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};
     const bool eds3_ext = avail_set.count(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME) != 0;
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3_feat{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
@@ -621,6 +633,10 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     if (fault_ext) {
         *query_tail = &fault_feat;
         query_tail = &fault_feat.pNext;
+    }
+    if (game_eds_ext) {
+        *query_tail = &game_eds;
+        query_tail = &game_eds.pNext;
     }
     if (eds3_ext) {
         *query_tail = &eds3_feat;
@@ -1031,6 +1047,15 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     address_report_ = address_report_requested_ && has_bda_;
     if (address_report_requested_) {
         MLR_LOGW(kTag, "Addresses of images for a GPU fault report: %s", address_report_ ? "on" : "not available (no bufferDeviceAddress)");
+    }
+    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT en_game_eds{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};
+    if (game_eds_ext && game_eds.extendedDynamicState) {
+        en_game_eds.extendedDynamicState = VK_TRUE;
+        *enable_tail = &en_game_eds;
+        enable_tail = &en_game_eds.pNext;
+        dev_exts.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
+        MLR_LOGI(kTag, "Vulkan direct: enabled VK_EXT_extended_dynamic_state");
     }
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT en_eds3{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
@@ -1565,6 +1590,14 @@ bool VkContext::create_swapchain(ANativeWindow* /*window*/, uint32_t width, uint
     // extra_swapchain_images_: frame generation presents two or three images per game frame, and each of them is
     // held from its acquire until the display took it.
     uint32_t img_cnt = std::max(caps.minImageCount, 2u) + extra_swapchain_images_;
+    // The pacer thread holds an acquired image until the GPU finished its frame (fg_pacer presents it without a
+    // semaphore once the work is done) and the compositor holds the one being scanned out. Surfaces whose minimum is
+    // 3 images (X11/XCB under gamescope) then leave no spare image: a game that acquires its next drawable on the
+    // display link (Unity's CVDisplayLink) waits for the compositor to release one and skips ticks. Ask for one more
+    // image when the surface allows it (4 instead of 3; frame generation keeps its own extra images).
+    if (extra_swapchain_images_ == 0 && img_cnt < 4 && (caps.maxImageCount == 0 || caps.maxImageCount >= 4)) {
+        img_cnt = 4;
+    }
     if (caps.maxImageCount > 0) img_cnt = std::min(img_cnt, caps.maxImageCount);
 
     VkSwapchainCreateInfoKHR swci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
@@ -1667,9 +1700,10 @@ bool VkContext::create_swapchain(ANativeWindow* /*window*/, uint32_t width, uint
     }
 #endif
     hdr_active_.store(hdr_out, std::memory_order_release);
-    MLR_LOGI(kTag, "Swapchain: %ux%u VkFormat %d, color space %d (%s), %u images requested, compositeAlpha %s "
-             "(supported 0x%x), readable %d%s", extent.width, extent.height, static_cast<int>(chosen.format),
-             static_cast<int>(chosen.colorSpace), hdr_out ? "HDR10 PQ BT.2020: HDR output" : "SDR", img_cnt,
+    MLR_LOGI(kTag, "Swapchain: %ux%u VkFormat %d, color space %d (%s), %u images requested (surface allows %u..%u), "
+             "compositeAlpha %s (supported 0x%x), readable %d%s", extent.width, extent.height,
+             static_cast<int>(chosen.format), static_cast<int>(chosen.colorSpace),
+             hdr_out ? "HDR10 PQ BT.2020: HDR output" : "SDR", img_cnt, caps.minImageCount, caps.maxImageCount,
              swci.compositeAlpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR ? "OPAQUE" : "INHERIT",
              static_cast<unsigned>(caps.supportedCompositeAlpha), swapchain_readable_ ? 1 : 0,
              replacing ? ", replaces the previous swapchain (oldSwapchain)" : "");

@@ -7,8 +7,10 @@
 // -[CAMetalDrawable present]: UE4's FMetalViewport::Present (Mac) blits its back buffer into the drawable and calls
 // [drawable present] from that command buffer's completed handler (thread mlr-mtl-done), never presentDrawable:.
 // Here a present is a command buffer that waits for the drawable's swapchain image and presents it, so the drawable
-// is handed to a worker thread that makes and commits one (commit may wait for frames in flight, which the completion
-// thread must not). The GPU work that wrote the drawable is complete by then, so no ordering is lost.
+// is handed to a worker thread that makes and commits one (the commit normally waits for the frame before on the
+// GPU, which the completion thread must not; this worker skips that wait - skip_in_flight_wait - so one drawable
+// waiting does not hold back the next ones). The GPU work that wrote the drawable is complete by then, so no
+// ordering is lost.
 namespace drawable_present_worker {
 std::mutex g_mtx;
 std::condition_variable g_cv;
@@ -18,6 +20,7 @@ std::atomic<uint64_t> g_presented{0};
 
 void run() {
     pthread_setname_np(pthread_self(), "mlr-drw-present");
+    machlator::darwin::apply_runtime_thread_policy("present");  // docs/runtime-audit.md D4
     MlrMTLCommandQueue* queue = static_cast<MlrMTLCommandQueue*>(dev_new_command_queue(nullptr, nullptr));
     for (;;) {
         MlrCAMetalDrawable* d = nullptr;
@@ -31,6 +34,7 @@ void run() {
             objc::AutoreleasePoolScope pool;
             auto* cb = static_cast<MlrMTLCommandBuffer*>(queue_command_buffer(queue, nullptr));
             if (cb) {
+                cb->skip_in_flight_wait = true;
                 cb_present_drawable(cb, nullptr, d);
                 cb_commit(cb, nullptr);
             }
@@ -847,7 +851,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             return true;
         }
         static void* dev_new_compute_pso_desc(
-            MlrMTLDevice* dev, objc::SEL, ComputePipelineDesc* cpd, uint64_t /*opts*/, void** /*refl*/, void** err) {
+            MlrMTLDevice* dev, objc::SEL, ComputePipelineDesc* cpd, uint64_t opts, void** refl, void** err) {
             MlrMTLFunction* fn = cpd ? cpd->compute_fn : nullptr;
             // A kernel that traces rays is translated together with the functions its descriptor links.
             uint32_t stage_in[kStageInSpecWords] = {};
@@ -857,6 +861,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             if (!pso) {
                 pso = objc::alloc_object(g_cls_compute_pso, sizeof(MlrMTLComputePipelineState));
             }
+            reflect::set_reflection(refl, opts, true, fn, nullptr);
             return pso;
         }
         static void* dev_new_compute_pso_desc_simple(
@@ -1068,15 +1073,24 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     objc::register_method(ExtraMetalTypes::cls_shared_event(), "label", reinterpret_cast<objc::IMP>(+[](ExtraMetalTypes::SharedEvent*, objc::SEL) -> void* { return nullptr; }));
 
     objc::register_method(g_cls_device, "newRenderPipelineStateWithDescriptor:error:", reinterpret_cast<objc::IMP>(&dev_new_render_pso));
-    // UE4 (mtlpp) asks for reflection with its pipelines; none is made here (*reflection = nil, as for options 0).
+    // The reflection the options ask for, from the functions' AIR (metal_runtime_reflection.inl).
     objc::register_method(g_cls_device, "newRenderPipelineStateWithDescriptor:options:reflection:error:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLDevice* dev, objc::SEL s, MlrMTLRenderPipelineDescriptor* desc, uint64_t,
-                                        void** reflection, void** err) -> void* {
-            if (reflection) *reflection = nullptr;
-            return dev_new_render_pso(dev, s, desc, err);
+        reinterpret_cast<objc::IMP>(+[](MlrMTLDevice* dev, objc::SEL s, MlrMTLRenderPipelineDescriptor* desc,
+                                        uint64_t options, void** reflection, void** err) -> void* {
+            void* pso = dev_new_render_pso(dev, s, desc, err);
+            reflect::set_reflection(reflection, pso ? options : 0, false, desc ? desc->vertex_fn : nullptr,
+                                    desc ? desc->fragment_fn : nullptr);
+            return pso;
         }));
 
     objc::register_method(g_cls_device, "newComputePipelineStateWithFunction:error:", reinterpret_cast<objc::IMP>(&dev_new_compute_pso));
+    objc::register_method(g_cls_device, "newComputePipelineStateWithFunction:options:reflection:error:",
+        reinterpret_cast<objc::IMP>(+[](MlrMTLDevice* dev, objc::SEL s, MlrMTLFunction* fn, uint64_t options,
+                                        void** reflection, void** err) -> void* {
+            void* pso = dev_new_compute_pso(dev, s, fn, err);
+            reflect::set_reflection(reflection, pso ? options : 0, true, fn, nullptr);
+            return pso;
+        }));
     objc::register_method(g_cls_device, "newComputePipelineStateWithDescriptor:options:reflection:error:", reinterpret_cast<objc::IMP>(&ExtraMetalTypes::dev_new_compute_pso_desc));
     objc::register_method(g_cls_device, "newComputePipelineStateWithDescriptor:error:", reinterpret_cast<objc::IMP>(&ExtraMetalTypes::dev_new_compute_pso_desc_simple));
     objc::register_method(g_cls_device, "newDepthStencilStateWithDescriptor:", reinterpret_cast<objc::IMP>(&ExtraMetalTypes::dev_new_depth_stencil));
@@ -1658,21 +1672,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         uint32_t air_attr_mask = 0;
         if (!f->is_passthrough) {
             MetallibFunction tmp;
-            const MetallibFunction* src = &f->meta;
-            if (f->meta.bitcode.empty()) {
-                std::string dir;
-                {
-                    std::lock_guard dl(g_dump_mtx);
-                    dir = g_debug_opts.pso_library_dir;
-                }
-                if (f->lib_key && psolib_load_fn(dir, f->lib_key, tmp)) {
-                    tmp.name = f->meta.name;
-                    tmp.stage = f->meta.stage;
-                    src = &tmp;
-                } else {
-                    src = nullptr;
-                }
-            }
+            const MetallibFunction* src = reflect::air_of(f, tmp);
             std::vector<air::AirVertexAttrInfo> decoded;
             if (src && !src->bitcode.empty() && air::air_vertex_attributes(*src, decoded)) {
                 for (auto& info : decoded) {
@@ -2099,6 +2099,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         sub->cur_sc = root->cur_sc;
         sub->split = root->split;
         sub->split_sc = root->split_sc;
+        sub->rt_shift = root->rt_shift;
         // Frame probe: the sub-encoder's draws are listed under the root's pass (PROBEBIND for its first draws, and
         // PIXELS: queries begun and ended inside the secondary, in the root's pool, reset before the pass began). Until
         // 0.4.27 they were left out, and Death Stranding's G-buffer pass, whose draws all go through sub-encoders,
@@ -2403,6 +2404,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     };
     objc::register_method(ExtraMetalTypes::cls_blit_enc(), "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:",
         reinterpret_cast<objc::IMP>(+[](ExtraMetalTypes::BlitEncoder* be, objc::SEL, MlrMTLBuffer* src, uint64_t soff, MlrMTLBuffer* dst, uint64_t doff, uint64_t sz) {
+            if (be) note_other_work(be->cmd_buf);
             if (!src || !dst || sz == 0 || soff + sz > src->vk_buf.size || doff + sz > dst->vk_buf.size) {
                 static std::atomic<uint32_t> s_warn{0};
                 if (sz && s_warn.fetch_add(1, std::memory_order_relaxed) < 5) {
@@ -2436,6 +2438,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         }));
     objc::register_method(ExtraMetalTypes::cls_blit_enc(), "fillBuffer:range:value:",
         reinterpret_cast<objc::IMP>(+[](ExtraMetalTypes::BlitEncoder* be, objc::SEL, MlrMTLBuffer* buf, NSRange range, uint8_t val) {
+            if (be) note_other_work(be->cmd_buf);
             if (!buf || range.length == 0 || range.location + range.length > buf->vk_buf.size) return;
             if (!be || !be->cmd_buf || be->cmd_buf->cmd == VK_NULL_HANDLE || buf->vk_buf.buffer == VK_NULL_HANDLE) {
                 if (buf->vk_buf.mapped) std::memset(static_cast<uint8_t*>(buf->vk_buf.mapped) + range.location, val, range.length);
@@ -2479,6 +2482,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     // of `elems` elements over the backing buffer memory (Metal: origin.x / size.width in elements).
     static auto tbuf_copy = +[](ExtraMetalTypes::BlitEncoder* be, const char* what, VkBuffer src, uint64_t soff,
                                 uint64_t src_limit, VkBuffer dst, uint64_t doff, uint64_t dst_limit, uint64_t bytes) {
+        if (be) note_other_work(be->cmd_buf);
         if (!be || !be->cmd_buf || be->cmd_buf->cmd == VK_NULL_HANDLE || src == VK_NULL_HANDLE ||
             dst == VK_NULL_HANDLE || bytes == 0 || soff + bytes > src_limit || doff + bytes > dst_limit) {
             static std::atomic<uint32_t> s_warn{0};
@@ -2507,6 +2511,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         ExtraMetalTypes::BlitEncoder* be, MlrMTLBuffer* src, uint64_t soff, uint64_t sbpr, uint64_t sbpi,
         MTLSize ssize, MlrMTLTexture* dst, uint64_t dslice, uint64_t dlevel, MTLOrigin dorig,
         uint64_t options) {
+        if (be) note_other_work(be->cmd_buf);
         if (dst && dst->tbuf_vk != VK_NULL_HANDLE && src) {
             const uint64_t bpp = dst->tbuf_bpp ? dst->tbuf_bpp : 1;
             tbuf_copy(be, "copyFromBuffer->TexBuf", src->vk_buf.buffer, soff, src->vk_buf.size, dst->tbuf_vk,
@@ -2521,8 +2526,12 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         }
         if (!tex_level_there(dst, dlevel)) {  // a level the image goes without (texture_mip_skip)
             g_stat_tex_cap_uploads.fetch_add(1, std::memory_order_relaxed);
+            if (const uint32_t n = be->cmd_buf->scratch_draws.left_out(reinterpret_cast<uint64_t>(src->vk_buf.buffer), soff)) {
+                g_stat_bake_spared.fetch_add(n, std::memory_order_relaxed);
+            }
             return;
         }
+        be->cmd_buf->scratch_draws.used(reinterpret_cast<uint64_t>(src->vk_buf.buffer), soff);
         // A region past the destination level is invalid in Metal and undefined in Vulkan (the copy may write past
         // the image into whatever shares its memory). 0.1.78 met it in UE4's buffer route of RHICopyTexture (virtual
         // texture tiles of Lies of P and Stray: 544x544 at 5576,5576 of a 5712x5712 pool). Only the part inside the
@@ -2792,6 +2801,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     static auto blit_tex_to_buf = +[](
         ExtraMetalTypes::BlitEncoder* be, MlrMTLTexture* src, uint64_t sslice, uint64_t slevel, MTLOrigin sorig,
         MTLSize ssize, MlrMTLBuffer* dst, uint64_t doff, uint64_t dbpr, uint64_t dbpi, uint64_t options) {
+        if (be) note_other_work(be->cmd_buf);
         if (src && src->tbuf_vk != VK_NULL_HANDLE && dst) {
             const uint64_t bpp = src->tbuf_bpp ? src->tbuf_bpp : 1;
             tbuf_copy(be, "copyFromTexBuf->Buffer", src->tbuf_vk, src->tbuf_vk_off + sorig.x * bpp,
@@ -2911,6 +2921,8 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         cmd_transition_image(cmd, src->vk_img.image, bar_aspect, src->vk_img.mip_levels, src->vk_img.array_layers,
                              layout_now(src->vk_img), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         vkCmdCopyImageToBuffer(cmd, src->vk_img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst->vk_buf.buffer, 1, &bic);
+        be->cmd_buf->scratch_draws.copied_out(reinterpret_cast<uint64_t>(src->vk_img.image), mip + (layer << 8),
+                                              reinterpret_cast<uint64_t>(dst->vk_buf.buffer), doff);
         trace_copy(be->cmd_buf, "readback", bic.imageExtent.width, bic.imageExtent.height);
         rb_trace::snap_record(cmd, src, be->cmd_buf);  // diagnostic: every level of a watched depth pyramid
         keep_for_cb(be->cmd_buf, dst);  // the GPU writes it: its memory must not go to a new buffer meanwhile
@@ -2979,6 +2991,11 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                          dst && dst->vk_img.image != VK_NULL_HANDLE ? 1 : 0, dst && dst->tbuf_vk ? 1 : 0);
             }
             return;
+        }
+        if (dst->is_swapchain_image || dst->fg_drawable || tex_cpu_shadow_wanted(dst)) {
+            note_other_work(be->cmd_buf);
+        } else {
+            be->cmd_buf->tex_copies.fetch_add(1, std::memory_order_relaxed);
         }
         if (src->mip_skip || dst->mip_skip) {
             // Levels one of the two images goes without (texture_mip_skip). With the same limit for both, a level is in
@@ -3117,10 +3134,27 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         vk_format_block_info(di.format, dbb, dbd);
         const bool s_depth = vk_format_is_depth(si.format), d_depth = vk_format_is_depth(di.format);
         // vkCmdCopyImage reinterprets size-compatible formats (Metal copies need the same format anyway).
-        const bool copy_ok = si.format == di.format || (sbb == dbb && sbd == dbd && !s_depth && !d_depth);
         const bool blit_ok = !s_depth && !d_depth &&
                              (vk_format_features(si.format) & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
                              (vk_format_features(di.format) & VK_FORMAT_FEATURE_BLIT_DST_BIT);
+        // A swapchain image has the screen's format (RGBA8), whatever format the game's layer has: BGR10A2 or BGRA8 bits
+        // copied as they are gave wrong colours (Control at the screen's own size: the frozen picture behind its menus;
+        // BGRA8: red and blue swapped). Such a copy converts. An sRGB format would be decoded by that: those bits are
+        // copied as before, and drawables have textures of their own format from the next one on.
+        const bool screen_differs = src->is_swapchain_image != dst->is_swapchain_image && si.format != di.format;
+        const bool screen_srgb = srgb_to_unorm(si.format) != si.format || srgb_to_unorm(di.format) != di.format;
+        const bool screen_convert = screen_differs && !screen_srgb && blit_ok;
+        if (screen_differs) {
+            if (!screen_convert) g_drawable_own_format.store(true, std::memory_order_relaxed);
+            static std::atomic<uint32_t> s_screen{0};
+            if (s_screen.fetch_add(1, std::memory_order_relaxed) < 4) {
+                MLR_LOGI(kTag, "Copy %s the screen's image: VkFormat %d -> %d, %s", dst->is_swapchain_image ? "into" : "out of",
+                         static_cast<int>(si.format), static_cast<int>(di.format),
+                         screen_convert ? "converted" : "as it is; drawables get textures of their own format from now on");
+            }
+        }
+        const bool copy_ok = !screen_convert &&
+                             (si.format == di.format || (sbb == dbb && sbd == dbd && !s_depth && !d_depth));
         const VkImageAspectFlags saspect = vk_attachment_aspect(si.format);
         const VkImageAspectFlags daspect = vk_attachment_aspect(di.format);
 
@@ -3217,7 +3251,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                 vkCmdBlitImage(cmd, si.image, src_xfer, di.image, dst_xfer, 1, &ib, VK_FILTER_LINEAR);
                 g_stat_tex_copy[kTcBlit].fetch_add(1, std::memory_order_relaxed);
                 g_stat_tex_copy[kTcLevels].fetch_add(1, std::memory_order_relaxed);
-                if (!dst->is_swapchain_image) problem("formats differ, converted by a blit");
+                if (!dst->is_swapchain_image && !screen_convert) problem("formats differ, converted by a blit");
             } else {
                 g_stat_tex_copy[kTcSkipped].fetch_add(1, std::memory_order_relaxed);
                 problem("formats can be neither copied nor blitted, level skipped");
@@ -3335,6 +3369,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     // Mip chain by successive linear blits (each level from the previous one), like Metal's box filter.
     objc::register_method(ExtraMetalTypes::cls_blit_enc(), "generateMipmapsForTexture:",
         reinterpret_cast<objc::IMP>(+[](ExtraMetalTypes::BlitEncoder* be, objc::SEL, MlrMTLTexture* t) {
+            if (be) note_other_work(be->cmd_buf);
             if (!be || !be->cmd_buf || be->cmd_buf->cmd == VK_NULL_HANDLE || !t || t->vk_img.image == VK_NULL_HANDLE) return;
             const auto& img = t->vk_img;
             if (cube_trace::on(t) && cube_trace::take_for(reinterpret_cast<const void*>(img.image), cube_trace::kWrite,
@@ -3545,6 +3580,11 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             e->raster.dirty = true;
         }
     }));
+    // The forms without stages (macOS 10.13 on) are still called; residency needs nothing here in any form.
+    objc::register_method(g_cls_render_enc, "useHeap:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder*, objc::SEL, void*) {}));
+    objc::register_method(g_cls_render_enc, "useHeaps:count:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder*, objc::SEL, const void*, uint64_t) {}));
+    objc::register_method(g_cls_render_enc, "useResource:usage:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder*, objc::SEL, void*, uint64_t) {}));
+    objc::register_method(g_cls_render_enc, "useResources:count:usage:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder*, objc::SEL, const void*, uint64_t, uint64_t) {}));
     objc::register_method(g_cls_render_enc, "useHeaps:count:stages:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder*, objc::SEL, const void*, uint64_t, uint64_t) {}));
     objc::register_method(g_cls_render_enc, "useResource:usage:stages:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder*, objc::SEL, void*, uint64_t, uint64_t) {}));
     objc::register_method(g_cls_render_enc, "useResources:count:usage:stages:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder*, objc::SEL, const void*, uint64_t, uint64_t, uint64_t) {}));
@@ -4043,10 +4083,16 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     rt::register_classes(nsobj, ExtraMetalTypes::cls_heap());
     // MTLArgumentEncoder: -[MTLFunction newArgumentEncoderWithBufferIndex:] (Resident Evil Village, 0.2.57).
     argenc::register_classes(nsobj);
+    reflect::register_classes(nsobj);
 
+    // CALayer, the class CAMetalLayer inherits from. ANGLE's Metal back end (Astro Duel 2, SDL 3 GLES) takes a window
+    // only when [window isKindOfClass:[CALayer class]]: without the class the loader made a placeholder NSObject
+    // subclass, the test failed and eglCreateWindowSurface gave EGL_NO_SURFACE ("Could not create GLES window surface").
+    objc::ObjcClass* ca_layer = objc::lookup_class("CALayer");
+    if (!ca_layer) ca_layer = objc::register_class("CALayer", nsobj);
     g_cls_layer = objc::lookup_class("CAMetalLayer");
     if (!g_cls_layer) {
-        g_cls_layer = objc::register_class("CAMetalLayer", nsobj, sizeof(MlrCAMetalLayer));
+        g_cls_layer = objc::register_class("CAMetalLayer", ca_layer, sizeof(MlrCAMetalLayer));
     } else {
         g_cls_layer->instance_size = std::max(g_cls_layer->instance_size, sizeof(MlrCAMetalLayer));
     }

@@ -115,6 +115,10 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     VkRect2D cur_sc{};
     bool split = false;     // this pass draws one half of its target (set_split_pass): every scissor is cut to split_sc
     VkRect2D split_sc{};
+    uint32_t rt_shift = 0;  // a pass into a smaller canvas (bake_skip.hpp): the game's coordinates >> rt_shift
+    // A pass into a compression target (bake_skip.hpp): its image (0 = none) and level (| layer << 8).
+    uint64_t bake_image = 0;
+    uint32_t bake_level = 0;
     StageArgs vs_args{};
     StageArgs fs_args{};
     uint64_t vs_args_bda = 0;
@@ -269,6 +273,8 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     PostponedDraws* postponed = nullptr;         // null: none, and every draw is recorded at once
     const PushConstantsData* draw_pc = nullptr;  // arguments of the put-off draw that is being recorded
     uint32_t pass_w = 0, pass_h = 0;  // the pass's size, for the log (note_draw_wait)
+    uint32_t trail_pass = 0;   // draw trail: the number of this pass (0 = the trail is off)
+    bool trail_begun = false;  // ... and whether this encoder has drawn
 };
 
 struct MlrMTLComputeCommandEncoder : objc::ObjcObject {

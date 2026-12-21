@@ -1018,6 +1018,19 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeStopRecording(JNIEnv* /*env*/, jcla
     machlator::gfx::metal::stop_recording(wait_ms);
 }
 
+// The HUD for the video (gfx::metal::set_recording_hud): a direct buffer of premultiplied RGBA8 lines, null = none.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetRecordingHud(JNIEnv* env, jclass /*clazz*/, jobject pixels, jint row, jint x,
+                                                             jint y, jint w, jint h) {
+    const uint8_t* data = nullptr;
+    if (pixels) {
+        data = static_cast<const uint8_t*>(env->GetDirectBufferAddress(pixels));
+        if (!data || w <= 0 || h <= 0 || row <= 0 || env->GetDirectBufferCapacity(pixels) < static_cast<jlong>(row) * h) return JNI_FALSE;
+    }
+    return machlator::gfx::metal::set_recording_hud(data, static_cast<uint32_t>(row), x, y, static_cast<uint32_t>(w),
+                                                    static_cast<uint32_t>(h)) ? JNI_TRUE : JNI_FALSE;
+}
+
 // Numbers into `out` (layout in MachlatorJni.nativeRecordingState); returns why the last recording ended by itself.
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_K1rAQu_Machlator_MachlatorJni_nativeRecordingState(JNIEnv* env, jclass /*clazz*/, jlongArray out) {

@@ -112,14 +112,24 @@ object TuDebugFlags {
     /**
      * IR3_SHADER_DEBUG values (shader_debug_options in src/freedreno/ir3/ir3_compiler.c) worth an A/B test. Unknown
      * names are ignored by Mesa. A non-empty value makes the runtime use its own pipeline cache file (cold compile on
-     * the first launch), so binaries built without the flag are not reused.
+     * the first launch), so binaries built without the flag are not reused. 0.5.26 also had "spillall": one frame took
+     * 1.2 s with it (RE Village did not get to its menu), so it tested nothing; a saved one is dropped at the load.
      */
     val IR3_DEBUG_OPTIONS: List<Flag> = listOf(
         Flag("", "Not set (normal compilation)", "Не задано (обычная компиляция)"),
         Flag("nopreamble", "No preamble: uniform loads stay in the shader body (tests the cost of a draw)",
             "Без preamble: uniform-загрузки остаются в теле шейдера (тест стоимости draw)"),
         Flag("noearlypreamble", "Late preamble only, no early one", "Preamble только поздний, без раннего"),
+        // BioSensor MK-V (a Turnip on which RE Village's new game is said not to crash) carries an
+        // alias_tex_no_gpr_reuse quirk that no other Turnip build has; this is Mesa's own way to keep alias.tex out.
+        // PS_Forward (RE Village's suspect): 472 alias.tex -> 0, 8679 -> 8505 instructions, no spills (PC check).
+        Flag("noaliastex", "No alias.tex: texture coordinates set up without register aliases (tests a GPU lost in big pixel shaders on Adreno 8xx)",
+            "Без alias.tex: координаты текстур без псевдонимов регистров (тест потери GPU в больших пиксельных шейдерах на Adreno 8xx)"),
         Flag("nodescprefetch", "No descriptor prefetch in the preamble", "Без предвыборки дескрипторов в preamble"),
+        Flag("fullsync", "Wait after every memory and texture read (slower; tests a GPU that is lost at random)",
+            "Ждать после каждого чтения памяти и текстур (медленнее; тест при случайной потере GPU)"),
+        Flag("fullnop", "Pauses before every instruction (much slower; the same test, for the order of instructions)",
+            "Паузы перед каждой инструкцией (намного медленнее; тот же тест, порядок инструкций)"),
     )
 
     fun ir3DebugLabel(value: String): String =

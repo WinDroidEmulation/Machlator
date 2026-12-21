@@ -5,6 +5,7 @@ object RuntimeVars {
     const val TEXTURE_MAX = "MACHLATOR_TEXTURE_MAX"
     const val DRIVER_HEAP = "MACHLATOR_DRIVER_HEAP"
     const val SPARSE_HEAPS = "MACHLATOR_SPARSE_HEAPS"
+    const val TURNIP_NOLRZ = "MACHLATOR_TURNIP_NOLRZ"
 
     /** The texture quality setting: the longest side of a texture, 0 = as the game made it. */
     val TEXTURE_SIDES = listOf(0, 1024, 512, 256)

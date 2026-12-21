@@ -8,6 +8,7 @@
 import com.K1rAQu.Machlator.AppRelease
 import com.K1rAQu.Machlator.GameProfiles
 import com.K1rAQu.Machlator.RecordNames
+import com.K1rAQu.Machlator.RecordedHudPlace
 import com.K1rAQu.Machlator.LaunchScript
 import com.K1rAQu.Machlator.LibraryIds
 import com.K1rAQu.Machlator.NpuFiles
@@ -55,6 +56,9 @@ fun runtimeVarsTests() {
         listOf(true, false).map { RuntimeVars.valueFor(it, "1", false) }, listOf("1", null))
     eq("switch: the line of a tick and of no tick, on by default",
         listOf(true, false).map { RuntimeVars.valueFor(it, "0", true) }, listOf(null, "0"))
+    eq("switch: an emptied field (no line) is every default",
+        listOf("1" to false, "0" to true, "off" to true).map { (v, on) ->
+            RuntimeVars.ticked(null, v, on) }, listOf(false, true, true))
     fun moved(text: String, profile: Boolean = false) = RuntimeVars.moveOut(text, profile).let { it.text to it.textureSide }
     eq("vars: the old switches leave the field",
         moved("MACHLATOR_TEXTURE_MAX=256\nMACHLATOR_SPARSE_HEAPS=1\nMACHLATOR_DRIVER_HEAP=1"), "MACHLATOR_SPARSE_HEAPS=1" to 256)
@@ -80,10 +84,20 @@ fun runtimeVarsTests() {
     eq("video name: plain", RecordNames.file("No Man's Sky", at), "No Man's Sky 2026-12-19_23-05-09.mp4")
     eq("video name: signs a file name cannot hold", RecordNames.file("RoboCop: Rogue/City?", at), "RoboCop Rogue City 2026-12-19_23-05-09.mp4")
     eq("video name: no name", RecordNames.file(" ..", at), "Machlator 2026-12-19_23-05-09.mp4")
+    eq("video HUD: the picture fills the screen", RecordedHudPlace.of(40f, 20f, 400, 100, 2760, 1260, 1380, 630),
+        RecordedHudPlace(20, 10, 200, 50, 0.5f))
+    eq("video HUD: the card stands beside a 16:9 picture", RecordedHudPlace.of(-200f, 20f, 400, 100, 1920, 1080, 1280, 720)
+        ?.let { it.x to it.y }, 0 to 13)
+    eq("video HUD: at the far corner it stays inside", RecordedHudPlace.of(1700f, 1000f, 401, 99, 1920, 1080, 1280, 720)
+        ?.let { it.x + it.w to it.y + it.h }, 1280 to 720)
+    eq("video HUD: a card wider than the picture is made smaller", RecordedHudPlace.of(0f, 0f, 2000, 100, 1000, 500, 1000, 500)?.w, 1000)
+    eq("video HUD: not laid out yet", RecordedHudPlace.of(0f, 0f, 0, 0, 1000, 500, 1000, 500), null)
     eq("Java options: none for another game", GameProfiles.javaOptionsByItself("com.aspyr.civ6.steam", 7400), "")
     eq("Java options: Project Zomboid with 12 GB keeps the game's own heap",
         GameProfiles.javaOptionsByItself("Project Zomboid", 11170).let { it.contains("-Xmx") to it.contains("MaxGCPauseMillis=120") }, false to true)
     eq("Java options: 2 GB of heap with 8 GB", GameProfiles.javaOptionsByItself("Project Zomboid", 7400).contains("-Xmx2048m"), true)
+    eq("LRZ on Turnip: off for Dead Island 2 only",
+        listOf("com.plaion.DeadIsland2", "jp.co.capcom.VillageUS", "").map { GameProfiles.hangsWithLrz(it) }, listOf(true, false, false))
     eq("memory profile: no other game", GameProfiles.savesMemoryByItself("com.aspyr.civ6.steam", 7400), false)
 }
 

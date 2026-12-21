@@ -81,6 +81,7 @@ struct ObjcClass {
     bool custom_alloc = false;
     bool custom_alloc_with_zone = false;
     bool from_game = false;  // registered from a game image (register_macho_objc_metadata)
+    bool game_memory = false;  // its instances lie in memory of the game's own allocator (add_game_memory_root)
 };
 
 // Method cache statistics of objc_msgSend (slow-path lookups = cache misses, entries = cached (isa, SEL) pairs).
@@ -210,6 +211,21 @@ private:
 // semaphore its constructor makes: Paralives crashed on a null one). What they make is not destroyed with the switch off.
 void set_object_lifecycle(bool on);
 bool object_lifecycle();
+
+// --- Objects in memory of the game's own allocator (0.5.28) ---------------------------------------------------------
+// An engine may place the instances of its classes itself: Unreal's FApplePlatformObject takes memory from the engine's
+// allocator in +allocWithZone:, makes the object there with objc_constructInstance, and gives the memory back in its
+// -dealloc after objc_destructInstance. Until 0.5.27 +alloc made these objects in the runtime's memory and their
+// -dealloc was never sent (the life cycle switch above is off). Unreal counts the memory of its textures down in such a
+// -dealloc (FMetalDeferredStats, made by every texture's destructor), so its texture streamer saw the budget fill up
+// with textures that were long gone and dropped the ones in use to their smallest levels (Dead Island 2, logs of
+// 2026-12-20).
+// The classes of the game derived from the named root that have an +alloc / +allocWithZone: of their own get what objc4
+// gives them, whatever the switch says: that +alloc is sent, retain / release / autorelease count, the last release sends
+// -dealloc, objc_destructInstance runs the destructors. Call before the game's images are registered.
+void add_game_memory_root(const char* class_name);
+// For the registration and the tests: instances of `cls` are such objects. Before any instance exists.
+void mark_game_memory_class(ObjcClass* cls);
 
 // --- Frame autorelease pool (0.1.74; switched on by an engine module) ----------------------------------------------
 // A thread that presents frames gets a pool of the runtime's own, nested in the game's pools and renewed after each

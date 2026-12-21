@@ -274,7 +274,7 @@ object GameLibrary {
     /**
      * Games the player confirmed playable on the phone (2026-12-07: Cyberpunk 2077, Lies of P, Control; 2026-12-10:
      * Civilization VI; 2026-12-14: the others; 2026-12-15: Path of Exile, Fallout: New Vegas; 2026-12-16: Resident
-     * Evil Village; 2026-12-17: Death Stranding; 2026-12-20: No Man's Sky, Valheim, RoboCop: Rogue City), by bundle id;
+     * Evil Village; 2026-12-17: Death Stranding; 2026-12-20: No Man's Sky, Valheim, RoboCop: Rogue City, Dead Island 2), by bundle id;
      * Cyberpunk 2077 in its GOG copy.
      * The README's table names the same games. Others are shown as experimental.
      */
@@ -297,6 +297,7 @@ object GameLibrary {
         "uk.co.hellogames.nms",         // No Man's Sky
         "com.coffeestain.valheim-steam", // Valheim
         "com.nacon.robocoproguecitysteam", // RoboCop: Rogue City
+        "com.plaion.DeadIsland2",       // Dead Island 2
     )
 
     fun isConfirmed(e: GameEntry): Boolean = e.bundleId in CONFIRMED

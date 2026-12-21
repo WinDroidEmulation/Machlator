@@ -281,8 +281,8 @@ void register_classes(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) 
     // Textures: where a view starts in its parent, where a buffer's texture starts in the buffer.
     objc::register_method(g_cls_texture, "parentRelativeLevel", reinterpret_cast<IMP>(+[](MlrMTLTexture* t, SEL) -> uint64_t { return t ? t->view_base_mip : 0; }));
     objc::register_method(g_cls_texture, "parentRelativeSlice", reinterpret_cast<IMP>(+[](MlrMTLTexture* t, SEL) -> uint64_t { return t ? t->view_base_layer : 0; }));
-    objc::register_method(g_cls_texture, "bufferOffset", reinterpret_cast<IMP>(+[](MlrMTLTexture* t, SEL) -> uint64_t { return t ? t->tbuf_vk_off : 0; }));
-    objc::register_method(g_cls_texture, "bufferBytesPerRow", reinterpret_cast<IMP>(+[](MlrMTLTexture* t, SEL) -> uint64_t { return t ? t->tbuf_bytes : 0; }));
+    objc::register_method(g_cls_texture, "bufferOffset", reinterpret_cast<IMP>(+[](MlrMTLTexture* t, SEL) -> uint64_t { return t ? t->buf_off : 0; }));
+    objc::register_method(g_cls_texture, "bufferBytesPerRow", reinterpret_cast<IMP>(+[](MlrMTLTexture* t, SEL) -> uint64_t { return t ? t->buf_bpr : 0; }));
     for (const char* s : {"iosurface", "remoteStorageTexture"}) {
         objc::register_method(g_cls_texture, s, reinterpret_cast<IMP>(+[](void*, SEL) -> void* { return nullptr; }));
     }
@@ -313,6 +313,12 @@ void register_classes(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) 
         if (!l->delegate) l->delegate = new void*(nullptr);
         objc::weak_store(l->delegate, d);
     }));
+    // Layer tree: every layer covers the Android surface, so a sublayer needs no parent to be seen. ANGLE's Metal
+    // back end (Astro Duel 2, SDL 3 on ANGLE) puts a CAMetalLayer of its own into the view's backing layer.
+    objc::register_method(g_cls_layer, "addSublayer:", reinterpret_cast<IMP>(&objc::unkept_arg_method));
+    objc::register_method(g_cls_layer, "removeFromSuperlayer", reinterpret_cast<IMP>(+[](void*, SEL) {}));
+    objc::register_method(g_cls_layer, "superlayer", reinterpret_cast<IMP>(+[](void*, SEL) -> void* { return nullptr; }));
+    objc::register_method(g_cls_layer, "setNeedsDisplayOnBoundsChange:", reinterpret_cast<IMP>(+[](void*, SEL, bool) {}));
     objc::register_method(g_cls_layer, "name", reinterpret_cast<IMP>(+[](void*, SEL) -> void* { return nullptr; }));
     objc::register_method(g_cls_layer, "setName:", reinterpret_cast<IMP>(&objc::unkept_arg_method));
     objc::register_method(g_cls_layer, "colorspace", reinterpret_cast<IMP>(+[](MlrCAMetalLayer* l, SEL) -> void* { return l ? l->colorspace : nullptr; }));

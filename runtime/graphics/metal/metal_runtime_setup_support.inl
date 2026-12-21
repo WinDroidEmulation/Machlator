@@ -175,7 +175,7 @@ void register_metalfx_classes(objc::ObjcClass* nsobj) {
         }
         objc::register_method(cls, "outputTextureUsage", reinterpret_cast<objc::IMP>(+[](S*, objc::SEL) -> uint64_t { return 7; }));
         objc::register_method(cls, "encodeToCommandBuffer:",
-            reinterpret_cast<objc::IMP>(+[](S* s, objc::SEL, MlrMTLCommandBuffer* cb) { if (s) mtlfx::encode(s, cb); }));
+            reinterpret_cast<objc::IMP>(+[](S* s, objc::SEL, MlrMTLCommandBuffer* cb) { note_other_work(cb); if (s) mtlfx::encode(s, cb); }));
     }
 
     // MTLFXFrameInterpolatorDescriptor / frame interpolator (docs/metalfx_frame_interpolation.md, stage 1).
@@ -281,7 +281,7 @@ void register_metalfx_classes(objc::ObjcClass* nsobj) {
     }
     objc::register_method(g_cls_fx_interp, "outputTextureUsage", reinterpret_cast<objc::IMP>(+[](FI*, objc::SEL) -> uint64_t { return 7; }));
     objc::register_method(g_cls_fx_interp, "encodeToCommandBuffer:",
-        reinterpret_cast<objc::IMP>(+[](FI* f, objc::SEL, MlrMTLCommandBuffer* cb) { if (f) mtlfx::interpolate_encode(f, cb); }));
+        reinterpret_cast<objc::IMP>(+[](FI* f, objc::SEL, MlrMTLCommandBuffer* cb) { note_other_work(cb); if (f) mtlfx::interpolate_encode(f, cb); }));
 #undef MLR_FX_U64
 #undef MLR_FX_BOOL
 #undef MLR_FX_F32

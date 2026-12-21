@@ -10,16 +10,20 @@ object MtlfxUpscaler {
     const val SGSR2 = 1
     /** AMD FidelityFX Super Resolution 3.1. */
     const val FSR3 = 2
-    /** FSR 3.1 followed by the port's INT8 network (runtime/graphics/nn); needs a package or the speed test. */
+    /** FSR 3.1 followed by the port's INT8 network: no longer offered, a stored one runs as FSR 3.1. */
     const val FSR4 = 3
     /** AMD's FSR 4.1.2 INT8 network (runtime/graphics/fsr4lite), on the GPU. */
     const val FSR4_LITE = 5
     /** The same with its network on the phone's NPU: needs the files of [NpuFiles], runs on the GPU without them. */
     const val FSR4_LITE_NPU = 6
+    /**
+     * Off: no temporal upscaler. The game still draws at its lower render size and asks for a bigger picture, so the
+     * runtime enlarges each frame on its own in one light pass (kImplOff): no history, no ghosting, a softer picture.
+     */
+    const val OFF = 7
 
-    /** The ids in the order they are offered; FSR 4 is Debug-only. Where the Lite's network runs is a switch below them. */
-    fun choices(debugMode: Boolean): List<Int> =
-        if (debugMode) listOf(FSR3, SGSR2, FSR4_LITE, FSR4) else listOf(FSR3, SGSR2, FSR4_LITE)
+    /** The ids in the order they are offered. Where the Lite's network runs is a switch below them. */
+    fun choices(): List<Int> = listOf(FSR3, SGSR2, FSR4_LITE, OFF)
 
     fun isLite(id: Int): Boolean = id == FSR4_LITE || id == FSR4_LITE_NPU
 
@@ -32,15 +36,19 @@ object MtlfxUpscaler {
         FSR4 -> "FSR 4"
         FSR4_LITE -> "FSR 4 Lite"
         FSR4_LITE_NPU -> "FSR 4 Lite (NPU)"
+        OFF -> tr("Off", "Выкл", "Вимк")
         // No choice: the runtime's own simple passes, when neither FSR 3.1 nor SGSR 2 can run for the game's scaler.
         else -> tr("a simple upscaler", "простой апскейлер", "простий апскейлер")
     }
 
-    /** A stored value: nothing, or an id that is no longer offered (0 was the port's own upscaler), means FSR 3.1. */
-    fun stored(value: Int?): Int = if (value != null && (value in SGSR2..FSR4 || isLite(value))) value else FSR3
+    /**
+     * A stored value: nothing, or an id that is no longer offered (0 was the port's own upscaler, 3 the old FSR 4 with
+     * the port's network), means FSR 3.1.
+     */
+    fun stored(value: Int?): Int = if (value != null && (value == SGSR2 || value == FSR3 || isLite(value) || value == OFF)) value else FSR3
 
-    /** The one that runs for a stored choice: outside debug mode a saved FSR 4 runs as FSR 3.1. */
-    fun inUse(saved: Int, debugMode: Boolean): Int = if (saved == FSR4 && !debugMode) FSR3 else saved
+    /** The one that runs for a stored choice (an old FSR 4 that was kept in memory runs as FSR 3.1). */
+    fun inUse(saved: Int): Int = if (saved == FSR4) FSR3 else saved
 
     // What FSR 4 Lite does (MachlatorJni.nativeGetFsr4Lite, kLite* in metal_api.hpp).
     const val LITE_OFF = 0

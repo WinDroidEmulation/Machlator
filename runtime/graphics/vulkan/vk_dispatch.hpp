@@ -208,6 +208,16 @@ void set_device_dispatch(bool device_table);
 // Logs one "Vulkan dispatch:" line with the mode and the counts. The pointers then belong to this one device.
 void load_vulkan_device_functions(VkDevice device);
 
+// The pipelines this run destroyed through vkDestroyPipeline, for the report of a lost GPU. Turnip puts the code of new
+// pipelines where destroyed ones were. MACHLATOR_KEEP_PIPELINES=1 (a test) destroys none of them: `kept` is then true and
+// `count` says how many would have been.
+struct PipelineDestroys {
+    uint64_t count = 0;
+    int64_t last_ns = 0;  // steady clock, 0 = none yet
+    bool kept = false;
+};
+PipelineDestroys pipeline_destroys();
+
 // After vkCreateDevice with VK_KHR_acceleration_structure enabled: resolves MLR_VK_RT_FUNCTIONS through
 // vkGetDeviceProcAddr. false (every missing name logged) when the driver lacks one of them.
 bool load_vulkan_ray_tracing_functions(VkDevice device);

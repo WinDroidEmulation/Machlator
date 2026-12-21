@@ -47,8 +47,7 @@ class MainActivity : Activity() {
         private const val REQ_EXPORT_LOG = 1003
         private const val REQ_EXPORT_LAYOUT = 1004
         private const val REQ_IMPORT_LAYOUT = 1005
-        private const val REQ_PICK_FSR4 = 1006
-        // "_v2": the tab order changed in 0.1.98 (an old index would open another page).
+                // "_v2": the tab order changed in 0.1.98 (an old index would open another page).
         private const val KEY_UI_TAB = "ui_tab_v2"
         /** The executable "Start" opens in a bundle with several (absolute path); absent = ask. */
         private const val KEY_LAUNCH_TARGET = "launch_target"
@@ -626,6 +625,47 @@ class MainActivity : Activity() {
                 "Builds every pipeline the game makes at once, as before. Without this, those it never drew with in earlier runs wait until it draws with them. To compare loading time and new things that appear late.",
                 "Собирает сразу все пайплайны, которые создаёт игра, как раньше. Без этого те, которыми она в прошлых запусках не рисовала, ждут, пока понадобятся. Чтобы сравнить время загрузки и то, не появляются ли новые объекты с опозданием.",
                 "Збирає одразу всі пайплайни, які створює гра, як раніше. Без цього ті, якими вона в минулих запусках не малювала, чекають, доки знадобляться. Щоб порівняти час завантаження й те, чи не з'являються нові об'єкти із запізненням.")),
+            RuntimeSwitch("MACHLATOR_DRAW_TRAIL", "1", tr(
+                "A test for games that end because the graphics chip hangs: the log then names the object it stopped at. Leave \"GPU breadcrumbs\" off. Fewer frames per second.",
+                "Проверка для игр, которые закрываются из-за зависания видеокарты: в логе будет объект, на котором она остановилась. «GPU breadcrumbs» не включайте. Кадров в секунду меньше.",
+                "Перевірка для ігор, які закриваються через зависання відеокарти: у лозі буде об'єкт, на якому вона зупинилася. «GPU breadcrumbs» не вмикайте. Кадрів за секунду менше.")),
+            GameProfiles.hangsWithLrz(game.bundleId).let { itself ->
+                RuntimeSwitch(RuntimeVars.TURNIP_NOLRZ, if (itself) "0" else "1", if (itself) tr(
+                    "On by default for this game: Turnip's LRZ (an early depth test) is off, because with it the graphics chip hangs and the game closes. Untick to compare with another version of Turnip. No effect on Qualcomm's driver.",
+                    "Для этой игры включено по умолчанию: LRZ (ранний тест глубины) в Turnip отключён, потому что с ним видеокарта зависает и игра закрывается. Снимите галочку, чтобы проверить другую версию Turnip. На драйвер Qualcomm не влияет.",
+                    "Для цієї гри типово увімкнено: LRZ (ранній тест глибини) у Turnip вимкнено, бо з ним відеокарта зависає і гра закривається. Зніміть позначку, щоб перевірити іншу версію Turnip. На драйвер Qualcomm не впливає.") else tr(
+                    "Turns off Turnip's LRZ (an early depth test). Try it if a game closes because the graphics chip hangs; it may run slower. No effect on Qualcomm's driver.",
+                    "Отключает LRZ (ранний тест глубины) в Turnip. Попробуйте, если игра закрывается из-за зависания видеокарты; может идти медленнее. На драйвер Qualcomm не влияет.",
+                    "Вимикає LRZ (ранній тест глибини) у Turnip. Спробуйте, якщо гра закривається через зависання відеокарти; може йти повільніше. На драйвер Qualcomm не впливає."), onByDefault = itself)
+            },
+            RuntimeSwitch("MACHLATOR_TURNIP_NO_OVERLAP", "1", tr(
+                "A test for games that lose the graphics chip on Turnip: pixel shaders get separate registers for what comes in and what goes out. Our copy of the driver is changed for this run only. No effect on Qualcomm's driver.",
+                "Проверка для игр, в которых на Turnip отваливается видеокарта: входные и выходные данные пиксельных шейдеров не делят одни и те же регистры. Меняется только наша копия драйвера и только на этот запуск. На драйвер Qualcomm не влияет.",
+                "Перевірка для ігор, у яких на Turnip відвалюється відеокарта: вхідні й вихідні дані піксельних шейдерів не ділять одні й ті самі регістри. Змінюється лише наша копія драйвера й лише на цей запуск. На драйвер Qualcomm не впливає.")),
+            RuntimeSwitch("MACHLATOR_TURNIP_ONE_WAVE", "1", tr(
+                "The stricter form of the test above, if the game is still lost with it: each core of the graphics chip works on one group of pixels at a time. Can be much slower.",
+                "Более строгая проверка, если с предыдущей галочкой видеокарта всё равно отваливается: каждое ядро видеокарты обрабатывает только одну группу пикселей за раз. Может быть намного медленнее.",
+                "Суворіша перевірка, якщо з попередньою позначкою відеокарта все одно відвалюється: кожне ядро відеокарти обробляє лише одну групу пікселів за раз. Може бути значно повільніше.")),
+            RuntimeSwitch("MACHLATOR_TURNIP_HELPER_TEX", "0", tr(
+                "On by default (Turnip, Adreno 8xx): pixel shaders keep their helper pixels until after the last texture read. Stock Turnip ends them earlier and the graphics chip is lost on the reads after that (Resident Evil Village's new game). Untick to compare. Shaders are compiled again once. No effect on Qualcomm's driver.",
+                "По умолчанию включено (Turnip, Adreno 8xx): пиксельные шейдеры держат вспомогательные пиксели до последнего чтения текстуры. Стоковый Turnip отключает их раньше, и на чтениях после этого видеокарта падает (новая игра в Resident Evil Village). Снимите галочку для сравнения. Шейдеры один раз соберутся заново. На драйвер Qualcomm не влияет.",
+                "Типово увімкнено (Turnip, Adreno 8xx): піксельні шейдери тримають допоміжні пікселі до останнього читання текстури. Стоковий Turnip вимикає їх раніше, і на читаннях після цього відеокарта падає (нова гра в Resident Evil Village). Зніміть позначку для порівняння. Шейдери один раз зберуться заново. На драйвер Qualcomm не впливає."), onByDefault = true),
+            RuntimeSwitch("MACHLATOR_TURNIP_NO_SCALAR_ALU", "1", tr(
+                "A test for games that lose the graphics chip on Turnip (Adreno 7xx / 8xx): the shader compiler keeps values that are the same for a whole group of pixels in ordinary registers, not in the group's shared ones. Shaders are compiled again into a cache of their own, and may run slower. No effect on Qualcomm's driver.",
+                "Проверка для игр, в которых на Turnip отваливается видеокарта (Adreno 7xx / 8xx): компилятор шейдеров держит значения, общие для всей группы пикселей, в обычных регистрах, а не в общих регистрах группы. Шейдеры собираются заново в отдельный кэш и могут работать медленнее. На драйвер Qualcomm не влияет.",
+                "Перевірка для ігор, у яких на Turnip відвалюється відеокарта (Adreno 7xx / 8xx): компілятор шейдерів тримає значення, спільні для всієї групи пікселів, у звичайних регістрах, а не в спільних регістрах групи. Шейдери збираються заново в окремий кеш і можуть працювати повільніше. На драйвер Qualcomm не впливає.")),
+            RuntimeSwitch("MACHLATOR_OCCLUSION_QUERIES", "0", tr(
+                "On by default: the graphics chip tells the game which objects are hidden behind others, so it does not draw them. Untick to compare if the graphics chip hangs; the game then draws more and may run slower.",
+                "По умолчанию включено: видеокарта сообщает игре, какие объекты закрыты другими, и та их не рисует. Снимите галочку для сравнения, если видеокарта зависает; игра тогда рисует больше и может идти медленнее.",
+                "Типово увімкнено: відеокарта повідомляє грі, які об'єкти закриті іншими, і та їх не малює. Зніміть позначку для порівняння, якщо відеокарта зависає; гра тоді малює більше й може йти повільніше."), onByDefault = true),
+            RuntimeSwitch("MACHLATOR_KEEP_PIPELINES", "1", tr(
+                "A test for games that end with a lost graphics chip on Turnip: pipelines the game no longer needs are never destroyed, so the driver does not put new shader code in their place. Takes more memory the longer the game runs.",
+                "Проверка для игр, в которых на Turnip отваливается видеокарта: ненужные игре пайплайны никогда не удаляются, и драйвер не кладёт на их место код новых шейдеров. Чем дольше идёт игра, тем больше занимает памяти.",
+                "Перевірка для ігор, у яких на Turnip відвалюється відеокарта: непотрібні грі пайплайни ніколи не видаляються, і драйвер не кладе на їхнє місце код нових шейдерів. Що довше йде гра, то більше займає пам'яті.")),
+            RuntimeSwitch("MACHLATOR_TEXBUF_CHECK", "1", tr(
+                "Turnip: shaders check the range of every read from a buffer texture themselves, as before, although the driver does it too. Slower; if models are torn or stretched, turn it on to compare. Shaders are translated anew once.",
+                "Turnip: шейдеры сами проверяют границы при каждом чтении из буферной текстуры, как раньше, хотя это делает и драйвер. Медленнее; если модели рваные или вытянутые, включите для сравнения. Шейдеры один раз переведутся заново.",
+                "Turnip: шейдери самі перевіряють межі під час кожного читання з буферної текстури, як раніше, хоча це робить і драйвер. Повільніше; якщо моделі рвані чи витягнуті, увімкніть для порівняння. Шейдери один раз перекладуться заново.")),
             RuntimeSwitch("MACHLATOR_SERIAL_COMPUTE", "1", tr(
                 "The game's compute work runs strictly one after another, as before, also where the game allows it side by side. If the picture flickers or has noise, turn it on to compare.",
                 "Вычислительные задачи игры идут строго одна за другой, как раньше, даже там, где игра разрешает выполнять их одновременно. Если картинка мерцает или в ней шум, включите для сравнения.",
@@ -635,6 +675,14 @@ class MainActivity : Activity() {
                 "On by default. No Man's Sky: the map its reflections and ambient light come from is drawn by halves, one per frame, which is faster. Untick to draw it whole in every frame, as the game asks, and compare reflections and speed.",
                 "По умолчанию включено. No Man's Sky: карта, из которой берутся отражения и рассеянный свет, рисуется по половине за кадр, это быстрее. Снимите галочку, чтобы она рисовалась целиком в каждом кадре, как просит игра, и сравните отражения и скорость.",
                 "Типово увімкнено. No Man's Sky: карта, з якої беруться відображення й розсіяне світло, малюється по половині за кадр, це швидше. Зніміть позначку, щоб вона малювалася цілком у кожному кадрі, як просить гра, і порівняйте відображення й швидкість."), onByDefault = true),
+            RuntimeSwitch("MACHLATOR_SKIP_COPY_WAIT", "0", tr(
+                "On by default. No Man's Sky: the game does not stop for the GPU after every texture it copies, so worlds load with fewer freezes. Untick to make it wait as before, if textures look wrong, and compare.",
+                "По умолчанию включено. No Man's Sky: игра не останавливается в ожидании видеокарты после каждой скопированной текстуры, поэтому мир грузится с меньшими фризами. Снимите галочку, чтобы она ждала, как раньше, если текстуры выглядят неправильно, и сравните.",
+                "Типово увімкнено. No Man's Sky: гра не зупиняється в очікуванні відеокарти після кожної скопійованої текстури, тому світ завантажується з меншими фризами. Зніміть позначку, щоб вона чекала, як раніше, якщо текстури виглядають неправильно, і порівняйте."), onByDefault = true),
+            RuntimeSwitch("MACHLATOR_SPARE_BAKES", "0", tr(
+                "On by default. No Man's Sky with a texture size limit: the game paints and compresses its textures on the GPU, and the sizes above the limit are left out, so worlds load with shorter freezes. Untick if ships, creatures or buildings have wrong textures, and compare.",
+                "По умолчанию включено. No Man's Sky с ограничением размера текстур: игра сама рисует и сжимает текстуры на видеокарте, и размеры больше ограничения пропускаются, поэтому мир грузится с более короткими фризами. Снимите галочку, если у кораблей, существ или построек неправильные текстуры, и сравните.",
+                "Типово увімкнено. No Man's Sky з обмеженням розміру текстур: гра сама малює й стискає текстури на відеокарті, і розміри понад обмеження пропускаються, тому світ завантажується з коротшими фризами. Зніміть позначку, якщо в кораблів, істот або будівель неправильні текстури, і порівняйте."), onByDefault = true),
             RuntimeSwitch("MACHLATOR_BINDLESS_FALLBACK", "magenta", tr(
                 "Textures the game samples but never gave show magenta instead of black.",
                 "Текстуры, которые игра читает, но не передала, видны пурпурными, а не чёрными.",
@@ -656,6 +704,10 @@ class MainActivity : Activity() {
                 "On by default: our fast allocator for Turnip's small memory blocks, which builds shaders and pipelines faster. Untick it if the game crashes, to compare. No effect on Qualcomm's driver: it always uses Android's own.",
                 "По умолчанию включено: наш быстрый распределитель мелких блоков памяти для Turnip, он ускоряет сборку шейдеров и пайплайнов. Снимите галочку для сравнения, если игра вылетает. На драйвер Qualcomm не влияет: он всегда берёт память у системы.",
                 "Типово увімкнено: наш швидкий розподілювач дрібних блоків пам'яті для Turnip, він пришвидшує збирання шейдерів і пайплайнів. Зніміть позначку для порівняння, якщо гра вилітає. На драйвер Qualcomm не впливає: він завжди бере пам'ять у системи."), onByDefault = true),
+            RuntimeSwitch("MACHLATOR_ENGINE_OBJECTS", "0", tr(
+                "On by default. Unreal Engine 4 and 5: the engine's own graphics objects are freed as on a Mac, so it knows how much memory its textures take and keeps them sharp. Untick if a game began to crash, and compare.",
+                "По умолчанию включено. Unreal Engine 4 и 5: собственные графические объекты движка освобождаются, как на Mac, поэтому он знает, сколько памяти занимают текстуры, и оставляет их чёткими. Снимите галочку, если игра начала вылетать, и сравните.",
+                "Типово увімкнено. Unreal Engine 4 і 5: власні графічні об'єкти рушія звільняються, як на Mac, тому він знає, скільки пам'яті займають текстури, і лишає їх чіткими. Зніміть позначку, якщо гра почала вилітати, і порівняйте."), onByDefault = true),
             RuntimeSwitch("MACHLATOR_HEAP_SCAN", "1", tr(
                 "Every ~30 s logs how much of the game's placement heaps holds data (which parts could stay without memory). Costs a short pause each time.",
                 "Примерно раз в 30 с пишет в лог, какая часть куч размещения игры заполнена данными (какие части могли бы обойтись без памяти). Каждый раз даёт короткую паузу.",
@@ -702,9 +754,13 @@ class MainActivity : Activity() {
                 "При сбое видеодрайвера лог называет картинку или буфер, которые он читал, в том числе уже удалённые. Без GPU breadcrumbs: их лишние ожидания могут скрыть сбой. Для игр, которые вылетают с потерей видеокарты.",
                 "Під час збою відеодрайвера лог називає картинку або буфер, які він читав, зокрема вже видалені. Без GPU breadcrumbs: їхні зайві очікування можуть приховати збій. Для ігор, які вилітають із втратою відеокарти.")),
             RuntimeSwitch("MACHLATOR_INDIRECT_PLAIN", "1", tr(
-                "Turnip: draws whose size the graphics chip works out itself are given to it as they are, also empty ones, as before. The empty ones are the likely cause of a hung chip; only to compare.",
-                "Turnip: отрисовки, размер которых видеокарта считает сама, передаются ей как есть, даже пустые, как раньше. Пустые — вероятная причина зависания видеокарты; только для сравнения.",
-                "Turnip: малювання, розмір яких відеокарта обчислює сама, передаються їй як є, навіть порожні, як раніше. Порожні — імовірна причина зависання відеокарти; лише для порівняння.")),
+                "Turnip: draws whose size the graphics chip works out itself are given to it as they are, also empty ones. Every game does so since 0.5.29 but Assassin's Creed Shadows; only to compare in that game.",
+                "Turnip: отрисовки, размер которых видеокарта считает сама, передаются ей как есть, даже пустые. С 0.5.29 так делают все игры, кроме Assassin's Creed Shadows; только для сравнения в этой игре.",
+                "Turnip: малювання, розмір яких відеокарта обчислює сама, передаються їй як є, навіть порожні. Від 0.5.29 так роблять усі ігри, крім Assassin's Creed Shadows; лише для порівняння в цій грі.")),
+            RuntimeSwitch("MACHLATOR_INDIRECT_COUNT", "1", tr(
+                "Turnip: the graphics chip leaves out the empty ones of the draws whose size it works out itself, as in 0.4.95 to 0.5.28. A test for games that end with a hung graphics chip.",
+                "Turnip: из отрисовок, размер которых видеокарта считает сама, пустые пропускаются, как в 0.4.95–0.5.28. Проверка для игр, которые вылетают из-за зависания видеокарты.",
+                "Turnip: з малювань, розмір яких відеокарта обчислює сама, порожні пропускаються, як у 0.4.95–0.5.28. Перевірка для ігор, які вилітають через зависання відеокарти.")),
             RuntimeSwitch("MACHLATOR_SCHEDULED_LATE", "1", tr(
                 "A game that shows its frame right after handing it to the graphics chip waits for the chip's earlier work again, as before 0.5.17. Only to compare (Unity games, Lies of P).",
                 "Игра, которая показывает кадр сразу после отправки видеокарте, снова ждёт её предыдущую работу, как до 0.5.17. Только для сравнения (игры на Unity, Lies of P).",
@@ -1341,9 +1397,8 @@ class MainActivity : Activity() {
         mfxSync += { paintMfxBox() }
         paintMfxBox()
         mfxBox.addView(ui.label(tr("MetalFX upscaler (game)", "Апскейлер MetalFX (игры)", "Апскейлер MetalFX (гри)"), top = 8))
-        // FSR 4 and its speed test are in the Debug tab (0.2.26); here FSR 4 shows as the FSR 3.1 it builds on, with a note.
-        val mfxChoices = MtlfxUpscaler.choices(debugMode = false)
-        fun mfxIndex() = MtlfxUpscaler.indexIn(mfxChoices, MtlfxUpscaler.inUse(live.mtlfxUpscaler, debugMode = false))
+        val mfxChoices = MtlfxUpscaler.choices()
+        fun mfxIndex() = MtlfxUpscaler.indexIn(mfxChoices, MtlfxUpscaler.inUse(live.mtlfxUpscaler))
         val (mfxSeg, setMfx) = ui.segmented(mfxChoices.map { MtlfxUpscaler.label(it) }, mfxIndex(), Ui.ACCENT2) { i ->
             // Tapped again, FSR 4 Lite keeps its switch for the NPU.
             if (i != mfxIndex()) live.mtlfxUpscaler = mfxChoices[i]
@@ -1367,10 +1422,12 @@ class MainActivity : Activity() {
                 return
             }
             npuBox.addView(ui.toggle(tr("FSR 4 Lite on the NPU", "FSR 4 Lite на NPU", "FSR 4 Lite на NPU"),
-                tr("Frees the GPU of part of the work; the picture comes one frame later. While the NPU is not ready the GPU " +
-                    "does it.",
-                    "Снимает с видеоядра часть работы; картинка выходит на кадр позже. Пока NPU не готов, работает видеоядро.",
-                    "Знімає з відеоядра частину роботи; картинка виходить на кадр пізніше. Поки NPU не готовий, працює відеоядро."),
+                tr("More FPS, slower controls: the picture comes one frame later (at 40 FPS 25 ms), and frame generation adds " +
+                    "its own delay. For quick controls leave this off. While the NPU is not ready the GPU does the work.",
+                    "Больше FPS, но отклик управления медленнее: картинка выходит на кадр позже (при 40 FPS это 25 мс), а " +
+                        "генерация кадров добавляет свою задержку. Для быстрого отклика не включайте. Пока NPU не готов, работает видеоядро.",
+                    "Більше FPS, але відгук керування повільніший: картинка виходить на кадр пізніше (за 40 FPS це 25 мс), а " +
+                        "генерація кадрів додає свою затримку. Для швидкого відгуку не вмикайте. Поки NPU не готовий, працює відеоядро."),
                 live.mtlfxUpscaler == MtlfxUpscaler.FSR4_LITE_NPU) { on ->
                 live.mtlfxUpscaler = if (on) MtlfxUpscaler.FSR4_LITE_NPU else MtlfxUpscaler.FSR4_LITE
                 live.save(this)
@@ -1381,33 +1438,30 @@ class MainActivity : Activity() {
             else npuBox.addView(ui.body(pack.title, Ui.MUTED, 11.5f))
             Components.npuWarning(pack.arch)?.let { npuBox.addView(ui.body(it, Ui.WARN, 11.5f)) }
         }
-        val fsr4Note = ui.body(tr("FSR 4 is on (Debug tab): FSR 3.1 plus the network.",
-            "Включён FSR 4 (вкладка «Отладка»): FSR 3.1 плюс сеть.",
-            "Увімкнено FSR 4 (вкладка «Налагодження»): FSR 3.1 плюс мережа."), Ui.MUTED, 11f)
         fun paintMfx() {
             setMfx(mfxIndex())
             paintNpu()
-            fsr4Note.visibility = if (live.upscalerInUse() == MtlfxUpscaler.FSR4) View.VISIBLE else View.GONE
         }
         liveSync += { paintMfx() }
         mfxBox.addView(mfxSeg, ui.full(mfxSeg, 8))
-        mfxBox.addView(fsr4Note)
         mfxBox.addView(npuBox)
         paintMfx()
         mfxBox.addView(ui.body(
             tr("When MetalFX is the upscaler chosen in the game's graphics menu. FSR 3.1: AMD FidelityFX Super Resolution " +
                 "3.1, the higher quality and the heavier one, with sharpening. SGSR 2: Snapdragon Game Super Resolution 2 " +
                 "(Qualcomm), built for phone GPUs, lighter, no sharpening. FSR 4 Lite: AMD's FSR 4 neural network in its light " +
-                "version, the steadiest picture and the most work of the three; for recent Snapdragon chips. Also switchable " +
-                "in the game.",
+                "version, the steadiest picture and the most work of the three; for recent Snapdragon chips. Off: the frame " +
+                "is only enlarged, softer, with the least work. Also switchable in the game.",
                 "Когда в графическом меню игры выбран апскейлер MetalFX. FSR 3.1 — AMD FidelityFX Super Resolution 3.1: " +
                 "качественнее и тяжелее, с резкостью. SGSR 2 — Snapdragon Game Super Resolution 2 (Qualcomm): сделан для " +
                 "GPU телефонов, легче, без резкости. FSR 4 Lite — облегчённая нейросеть AMD FSR 4: самая устойчивая " +
-                "картинка и больше всего работы из трёх; для новых Snapdragon. Переключается и в игре.",
+                "картинка и больше всего работы из трёх; для новых Snapdragon. Выкл — кадр просто увеличивается: мягче, " +
+                "меньше всего работы. Переключается и в игре.",
                 "Коли в графічному меню гри вибрано апскейлер MetalFX. FSR 3.1 — AMD FidelityFX Super Resolution 3.1: " +
                 "якісніший і важчий, із різкістю. SGSR 2 — Snapdragon Game Super Resolution 2 (Qualcomm): зроблений для " +
                 "GPU телефонів, легший, без різкості. FSR 4 Lite — полегшена нейромережа AMD FSR 4: найстійкіша " +
-                "картинка й найбільше роботи з трьох; для нових Snapdragon. Перемикається і в грі."),
+                "картинка й найбільше роботи з трьох; для нових Snapdragon. Вимк — кадр просто збільшується: м'якше, " +
+                "найменше роботи. Перемикається і в грі."),
             Ui.DIM, 11f,
         ))
         val oldIni = File(dataDir(), "config_overrides/user.ini")
@@ -2139,7 +2193,7 @@ class MainActivity : Activity() {
             debugMode,
         ) { on ->
             debugMode = on
-            live.debugMode = on  // FSR 4 applies only in debug mode
+            live.debugMode = on  // Debug-only choices apply only in debug mode
             debugBody.visibility = if (on) View.VISIBLE else View.GONE
             savePrefs()
             refreshStatus()
@@ -2275,6 +2329,15 @@ class MainActivity : Activity() {
             "По одній НАЗВА=значення в рядку, ставляться процесу цієї гри під час запуску, після змінних її скрипта " +
                 "запуску. Для діагностичних перемикачів рантайму (MACHLATOR_...) і драйвера. Лише в режимі " +
                 "налагодження; кожне значення пишеться в лог."), Ui.DIM, 11f))
+        // An empty field is every switch at its default: what is on by itself has a line only when it was turned off.
+        diag.addView(ui.ghost(tr("Reset", "Сбросить", "Скинути"), Ui.DANGER) {
+            envVarsField.setText("")
+            switchesValue.text = runtimeSwitchesLabel()
+            savePrefs()
+        }, ui.full(View(this), 8))
+        diag.addView(ui.body(tr("Empties the field and puts every switch back to its default: the ones on by default are ticked again, the others are not.",
+            "Очищает поле и возвращает все переключатели к значениям по умолчанию: включённые по умолчанию снова отмечены, остальные — нет.",
+            "Очищає поле й повертає всі перемикачі до типових значень: типово увімкнені знову позначені, решта — ні."), Ui.DIM, 11f))
         debugBody.addView(diag, ui.panelLp())
 
         val tu = ui.panel(Ui.ACCENT)
@@ -2545,107 +2608,8 @@ class MainActivity : Activity() {
         }
         ab.addView(cpuSeg, ui.full(cpuSeg, 6))
         debugBody.addView(ab, ui.panelLp())
-        debugBody.addView(buildFsr4Panel(), ui.panelLp())
         return col
     }
-
-    /**
-     * Debug: FSR 4 (FSR 3.1 plus the port's INT8 network), its speed test and its network package. Moved here from the
-     * Graphics page, the in-game panel and Components in 0.2.26; with debug mode on they work as before, with it off a
-     * saved FSR 4 runs as FSR 3.1 and the speed test stays off (LiveSettings.upscalerInUse / fsr4BenchmarkInUse).
-     */
-    private fun buildFsr4Panel(): View {
-        val p = ui.panel(Ui.ACCENT2)
-        p.addView(ui.header("07", "FSR 4", "MLR_FSR4"))
-        var syncing = false
-        lateinit var useSw: Switch
-        val (useRow, useSwitch) = ui.toggle(
-            tr("FSR 4 as the MetalFX upscaler", "FSR 4 как апскейлер MetalFX", "FSR 4 як апскейлер MetalFX"),
-            tr("FSR 3.1 upscales, then the port's INT8 network refines the picture on the GPU. Needs a package (below) " +
-                "or the speed test; falls back to FSR 3.1 when the network cannot run. Off: FSR 3.1.",
-                "FSR 3.1 увеличивает кадр, затем сеть INT8 порта дорабатывает картинку на GPU. Нужен пакет (ниже) или " +
-                "тест скорости; если сеть не может работать, остаётся FSR 3.1. Выкл — FSR 3.1.",
-                "FSR 3.1 збільшує кадр, потім мережа INT8 порту доопрацьовує картинку на GPU. Потрібен пакет (нижче) або " +
-                "тест швидкості; якщо мережа не може працювати, залишається FSR 3.1. Вимк — FSR 3.1."),
-            live.mtlfxUpscaler == MtlfxUpscaler.FSR4,
-        ) { on ->
-            if (syncing) return@toggle
-            if (on && !Components.fsr4Available(this, live)) {
-                Toast.makeText(this, LiveSettings.FSR4_NEEDS_PACKAGE, Toast.LENGTH_LONG).show()
-                syncing = true; useSw.isChecked = false; syncing = false
-                return@toggle
-            }
-            live.mtlfxUpscaler = if (on) MtlfxUpscaler.FSR4 else MtlfxUpscaler.FSR3
-            live.save(this)
-            liveSync.forEach { it() }
-            refreshStatus()
-        }
-        useSw = useSwitch
-        p.addView(useRow)
-        val (benchRow, benchSw) = ui.toggle(
-            tr("FSR 4 speed test", "Тест скорости FSR 4", "Тест швидкості FSR 4"),
-            tr("The network runs on random weights and leaves the picture as it is: its GPU time (log MLR_FSR4, Full " +
-                "HUD) without a package. Works with FSR 4 chosen.",
-                "Сеть работает на случайных весах и не меняет картинку: её время на GPU (лог MLR_FSR4, полный HUD) " +
-                    "без пакета. Работает при выбранном FSR 4.",
-                "Мережа працює на випадкових вагах і не змінює картинку: її час на GPU (лог MLR_FSR4, повний HUD) без " +
-                "пакета. Працює з вибраним FSR 4."),
-            live.fsr4Benchmark,
-        ) { on ->
-            if (syncing) return@toggle
-            live.fsr4Benchmark = on
-            live.save(this)
-            refreshStatus()
-        }
-        p.addView(benchRow)
-        liveSync += {
-            syncing = true
-            val fsr4 = live.mtlfxUpscaler == MtlfxUpscaler.FSR4
-            if (useSw.isChecked != fsr4) useSw.isChecked = fsr4
-            if (benchSw.isChecked != live.fsr4Benchmark) benchSw.isChecked = live.fsr4Benchmark
-            syncing = false
-        }
-
-        // The network package: shared by all games (files/fsr4), installed and removed here.
-        val pkgBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        fun paintPackage() {
-            pkgBox.removeAllViews()
-            val pkg = Components.fsr4Package(this)
-            val name = if (pkg.isFile) Components.fsr4Name(pkg).ifEmpty { "fsr4.mlrnn" } else ""
-            pkgBox.addView(ui.label(tr("Network package (all games)", "Пакет сети (для всех игр)", "Пакет мережі (для всіх ігор)"), top = 10))
-            pkgBox.addView(ui.body(
-                if (pkg.isFile) tr("Installed · $name · ", "Установлен · $name · ", "Встановлено · $name · ") + sizeText(pkg.length())
-                else tr("Not installed: FSR 4 needs the speed test", "Не установлен — FSR 4 работает только с тестом скорости",
-                    "Не встановлено — FSR 4 працює лише з тестом швидкості"),
-                if (pkg.isFile) Ui.TEXT else Ui.MUTED, 12.5f))
-            pkgBox.addView(ui.ghost(tr("Choose a .mlrnn file", "Выбрать файл .mlrnn", "Вибрати файл .mlrnn")) {
-                startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                    addCategory(Intent.CATEGORY_OPENABLE)
-                    type = "*/*"
-                }, REQ_PICK_FSR4)
-            }, ui.full(View(this), 8))
-            // Two taps, like every other deletion: the package is the player's own file.
-            if (pkg.isFile) pkgBox.addView(ui.confirmButton(tr("Delete the package", "Удалить пакет", "Видалити пакет"),
-                tr("Tap again to delete", "Ещё раз — удалить", "Ще раз — видалити")) {
-                Components.deleteFsr4Package(this)
-                paintPackage()
-            }, ui.full(View(this), 6))
-        }
-        fsr4PackageChanged = { paintPackage() }
-        paintPackage()
-        p.addView(pkgBox)
-        p.addView(ui.body(tr("The weights come from a .mlrnn package; none ship with the app. Without a package the " +
-            "speed test runs the network on random weights and leaves the picture as it is. Also switchable in the " +
-            "game while debug mode is on.",
-            "Веса берутся из пакета .mlrnn, в приложение они не входят. Без пакета тест скорости гоняет сеть на " +
-            "случайных весах, картинку не меняя. В игре тоже переключается, пока включён режим отладки.",
-            "Ваги беруться з пакета .mlrnn, до застосунку вони не входять. Без пакета тест швидкості ганяє мережу на " +
-            "випадкових вагах, не змінюючи картинку. У грі теж перемикається, поки увімкнено режим налагодження."), Ui.DIM, 11f))
-        return p
-    }
-
-    /** Repaints the FSR 4 package line after a package was installed. */
-    private var fsr4PackageChanged: () -> Unit = {}
 
     private fun refreshTuDebug() {
         if (!::tuDebugExtra.isInitialized) return
@@ -2670,8 +2634,6 @@ class MainActivity : Activity() {
         if (splitDraws == MachlatorJni.SPLIT_DRAWS_ON) parts += tr("draw split on", "разбиение draw вкл", "розбиття draw увімк")
         if (splitDraws == MachlatorJni.SPLIT_DRAWS_OFF) parts += tr("draw split off", "разбиение draw выкл", "розбиття draw вимк")
         if (abFlags != 0) parts += "A/B 0x" + Integer.toHexString(abFlags)
-        if (live.mtlfxUpscaler == MtlfxUpscaler.FSR4) parts += "FSR 4"
-        if (live.fsr4Benchmark) parts += tr("FSR 4 speed test", "тест скорости FSR 4", "тест швидкості FSR 4")
         return parts.joinToString(" · ")
     }
 
@@ -2759,6 +2721,7 @@ class MainActivity : Activity() {
         playStatusBox.removeAllViews()
         playStatusBox.addView(
             if (game.profileId.isNotEmpty() || GameProfiles.hasMemoryProfile(game.bundleId)) ui.stat(tr("Game profile", "Профиль игры", "Профіль гри"), tr("Yes", "Есть", "Є"), Ui.OK)
+            else if (GameLibrary.isConfirmed(game)) ui.stat(tr("Game profile", "Профиль игры", "Профіль гри"), tr("Not needed: supported", "Не нужен: поддерживается", "Не потрібен: підтримується"), Ui.OK)
             else ui.stat(tr("Game profile", "Профиль игры", "Профіль гри"), tr("None: experimental", "Нет: экспериментально", "Немає: експериментально"), Ui.WARN))
         playStatusBox.addView(ui.stat(tr("Render", "Рендер", "Рендер"), resolutionLabel(), Ui.TEXT))
         playStatusBox.addView(ui.stat(tr("Driver", "Драйвер", "Драйвер"), driver?.name ?: tr("System", "Системный", "Системний"), if (driver != null) Ui.ACCENT2 else Ui.TEXT))
@@ -3099,7 +3062,8 @@ class MainActivity : Activity() {
                 javaOptionsText().lines().joinToString(" ") { it.trim() }).trim()
             val saving = listOfNotNull(textureMaxSide().takeIf { it > 0 }?.let { "${RuntimeVars.TEXTURE_MAX}=$it" },
                 if (sparseHeaps()) "${RuntimeVars.SPARSE_HEAPS}=1" else null)
-            val env = saving + options.env + (if (java.isEmpty()) emptyList() else listOf("_JAVA_OPTIONS=$java")) +
+            val driverVars = if (GameProfiles.hangsWithLrz(game.bundleId)) listOf("${RuntimeVars.TURNIP_NOLRZ}=1") else emptyList()
+            val env = saving + driverVars + options.env + (if (java.isEmpty()) emptyList() else listOf("_JAVA_OPTIONS=$java")) +
                 (if (dbg) LogStorage.parseEnvVars(envVarsText()) else emptyList())
             putExtra(GameActivity.EXTRA_ENV_VARS, env.toTypedArray())
             putExtra(GameActivity.EXTRA_GPU_TURBO, live.gpuTurbo)
@@ -3212,7 +3176,6 @@ class MainActivity : Activity() {
         if (resultCode != RESULT_OK || uri == null) return
         if (::saves.isInitialized && saves.onResult(requestCode, uri)) return
         when (requestCode) {
-            REQ_PICK_FSR4 -> Components.installFsr4Package(this, uri) { fsr4PackageChanged() }
             REQ_EXPORT_LAYOUT -> {
                 val text = layoutExportText ?: return
                 layoutExportText = null

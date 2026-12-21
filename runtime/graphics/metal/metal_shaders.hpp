@@ -231,6 +231,39 @@ uint32_t translator_ab();
 // reads of such buffers are OpImageFetch (air_lower_textures.cpp tb_fetch_fn). Off when the device lacks update-after-
 // bind / dynamic indexing for uniform texel buffers: a cache variant of its own (_q64). Set before the first shader.
 constexpr uint32_t kTexelBufferBinding = 8;
+// Texture buffers have slots of their own (2026-12-20): gpuResourceID = texture base + kTexBufHandleBit + slot, the images'
+// = texture base + slot. Unreal makes one texture per typed view of a buffer: ~120000 live ones in Dead Island 2's
+// world next to ~11000 images, and with one numbering for both the 65536 slots ran out, so everything made after that
+// read as empty. The texture-buffer tables (TexBufEntry, bindings kTexelBufferBinding and kStorageTexelBufferBinding)
+// have texture_buffer_slots() entries: kMaxTexBufSlots, or kSmallTexBufSlots on a device whose descriptor limits hold no
+// more (a cache variant of its own, _q4096). A power of two: shaders mask with it. Slot 0 is never given out (a nil
+// texture binding), nor is the last one (where a nil handle in an argument buffer lands). Set before the first shader.
+constexpr uint32_t kTexBufHandleBit = 0x40000u;
+constexpr uint32_t kMaxTexBufSlots = 0x40000u;
+constexpr uint32_t kSmallTexBufSlots = 0x10000u;
+void set_texture_buffer_slots(uint32_t slots);
+uint32_t texture_buffer_slots();
+// Whether a read through a uniform texel buffer view compares the element with the table's count itself. A view spans
+// exactly that many elements (register_texture_buffer) and an empty slot has the fallback view (zeros), so the check
+// repeats the hardware's where the driver vouches for that: Turnip offers robustBufferAccess2 (a texel read past the
+// view gives zeros) and builds the same code and descriptors with or without it. There the check is left out: it took
+// 22 % of the instructions of Dead Island 2's vertex shaders, which fetch each vertex stream that way (2026-12-20).
+// Every other driver keeps it, as does MACHLATOR_TEXBUF_CHECK=1 (launcher Debug, Runtime switches). A cache variant of
+// its own (_q8192). Set before the first shader.
+void set_texel_read_check(bool on);
+bool texel_read_check();
+// Helper invocations kept alive through every texel read of a fragment shader (Turnip on Adreno 8xx, 2026-12-21).
+// ir3 ends helper invocations ((eq)) after the last instruction that needs them, and a read with an explicit LOD or a
+// fetch does not: stock Turnip then runs the last bindless (s2en) reads of Resident Evil Village's PS_Forward with the
+// helpers gone, and the GPU faults on addresses that are pixel data. BioSensor MK-V's tex_s2en_helpers_quirk keeps them
+// until after the last s2en read (its dump: (eq) right after it; with the quirk off the game crashes there too).
+// SpirvBuilder::keep_helpers_through_texel_reads does the same from the shader: every read passes one component through
+// two horizontal quad swaps, an identity that ir3 counts as a use of helpers. (0.5.43 used OpGroupNonUniformQuadBroadcast
+// from SubgroupLocalInvocationId & 3: no crash, but pixels took their quad neighbours' texels, so that index is not the
+// hardware quad position on Adreno 8xx; a swap done twice returns the own value whatever the lane layout.)
+// MACHLATOR_TURNIP_HELPER_TEX=0 (launcher Debug, Runtime switches, on by default) leaves it out. Cache variant _q65536.
+void set_helper_texel_reads(bool on);
+bool helper_texel_reads();
 // Texture-buffer kinds of the signed 8- / 16-bit formats (metal_runtime texture_buffer_layout): stored as their unsigned
 // twins (kinds 4, 6, 8), sign-extended when read.
 constexpr uint32_t kTexBufKindR8Sint = 23, kTexBufKindRGBA8Sint = 24, kTexBufKindR16Sint = 25;
@@ -708,6 +741,10 @@ public:
     void add_execution_mode(uint32_t fn_id, uint32_t mode, std::initializer_list<uint32_t> params = {});
     void add_decorate(uint32_t target, uint32_t decoration, std::initializer_list<uint32_t> params = {});
     void add_member_decorate(uint32_t struct_type, uint32_t member, uint32_t decoration, std::initializer_list<uint32_t> params = {});
+    // From here on every OpImageSample* / OpImageFetch / OpImageGather / OpImageDrefGather / OpImageRead with a 32-bit
+    // result passes one component through two horizontal OpGroupNonUniformQuadSwap (an identity), so the driver keeps
+    // helper invocations until after the read (set_helper_texel_reads). Fragment shaders only.
+    void keep_helpers_through_texel_reads();
 
     uint32_t type_void();
     uint32_t type_bool();
@@ -778,6 +815,8 @@ private:
     static void push_joined(std::vector<uint32_t>& out, uint16_t opcode, std::initializer_list<uint32_t> head, std::span<const uint32_t> tail);
     static void push_str(std::vector<uint32_t>& out, const char* s);
     void note_result_type(uint16_t opcode, const uint32_t* operands, size_t count);
+    bool emit_texel_read_kept(uint16_t opcode, const uint32_t* operands, size_t count);
+    bool keep_helpers_ = false;  // keep_helpers_through_texel_reads
 
     uint32_t next_id_ = 1;
     uint32_t blocks_begun_ = 0;

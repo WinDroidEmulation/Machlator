@@ -443,7 +443,10 @@ std::atomic<int> g_ir_dumps{0};
 // of those pipelines when they are created (at most kHotDumpMax), so the costliest shaders of the last run can be
 // inspected without knowing them in advance.
 constexpr size_t kHotKeep = 4;   // per category (render pipelines, compute pipelines)
-constexpr int kHotDumpMax = 24;  // 8 until 0.1.51: the carried-over list is longer, render keys were never reached
+// 8 until 0.1.51: the carried-over list is longer, render keys were never reached. 24 until 0.5.24: a run after a lost
+// GPU has the pipelines of that command buffer on top (note_lost_pipelines).
+constexpr int kHotDumpMax = 64;
+constexpr size_t kLostDumpMax = 48;
 std::mutex g_hot_mtx;
 std::unordered_map<std::string, double> g_hot_ms;      // pipeline key -> max ms/frame seen this session
 std::unordered_set<std::string> g_hot_wanted;          // keys from the previous session's .hot file
@@ -482,8 +485,30 @@ void load_hot_pipelines() {
     const std::vector<std::string> done = read_hot_keys(hot_done_path(path));
     std::vector<std::string> keys = read_hot_keys(path);
     if (keys.empty()) keys = read_hot_keys(legacy_hot_file_path());  // 0.1.68/0.1.69 location
+    // The launcher's switch MACHLATOR_DUMP_PIPELINES ("vs:..+fs:.." / "cs:..", comma separated): dumped in every run,
+    // also after an earlier run dumped them, to compare what two driver builds or driver settings make of one shader
+    // (BioSensor MK-V with and without its tex_s2en_helpers_quirk on Resident Evil Village's PS_Forward, 2026-12-21).
+    std::vector<std::string> forced;
+    if (const char* v = std::getenv("MACHLATOR_DUMP_PIPELINES"); v && *v) {
+        std::string s(v);
+        size_t pos = 0;
+        while (pos <= s.size()) {
+            size_t end = s.find(',', pos);
+            if (end == std::string::npos) end = s.size();
+            std::string k = s.substr(pos, end - pos);
+            while (!k.empty() && k.front() == ' ') k.erase(k.begin());
+            while (!k.empty() && k.back() == ' ') k.pop_back();
+            if ((k.rfind("vs:", 0) == 0 && k.find('+') != std::string::npos) || k.rfind("cs:", 0) == 0) {
+                forced.push_back(std::move(k));
+            }
+            pos = end + 1;
+        }
+    }
     std::string list;
     std::lock_guard<std::mutex> lk(g_hot_mtx);
+    for (auto& k : forced) {
+        if (g_hot_wanted.insert(k).second) list += " " + k + " (MACHLATOR_DUMP_PIPELINES)";
+    }
     for (auto& k : keys) {
         if (std::find(done.begin(), done.end(), k) != done.end()) continue;
         if (g_hot_wanted.insert(k).second) list += " " + k;
@@ -559,6 +584,24 @@ void save_hot_pipelines() {
     for (const auto& k : out) std::fprintf(f, "%s\n", k.c_str());
     std::fclose(f);
     std::rename(tmp.c_str(), path.c_str());
+}
+
+// The GPU was lost: the pipelines of the command buffers it was in join the list, so the next run logs what the driver
+// made of them. Until 0.5.24 a report had the fault's addresses and the shaders' names but never their code, which
+// differs from one driver build to the next (Resident Evil Village on Turnip: pixel positions used as addresses).
+void note_lost_pipelines(const std::vector<std::string>& keys) {
+    if (keys.empty() || hot_file_path().empty()) return;
+    const std::vector<std::string> done = read_hot_keys(hot_done_path(hot_file_path()));
+    size_t fresh = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_hot_mtx);
+        for (const std::string& k : keys) {
+            if (std::find(done.begin(), done.end(), k) == done.end() && g_hot_wanted.insert(k).second) ++fresh;
+        }
+    }
+    save_hot_pipelines();
+    MLR_LOGE(kTag, "The next start logs the driver's code of the %zu pipelines the GPU was lost in (%zu of them new, "
+             "lines \"IR3 ...\", once): play up to the same place and send that log as well", keys.size(), fresh);
 }
 
 // Whether `key` ("vs:..+fs:.." or "cs:..") is a hot pipeline of the previous session still waiting for its dump.
@@ -1059,6 +1102,9 @@ std::string breadcrumb_stage_tag(const std::string& tok, const char* stage) {
 // Set once a suspect was picked while the GPU was still stuck (5 s watchdog). The DEVICE_LOST dump that usually
 // follows seconds later sees a window of newer submissions that never started and must not blame those.
 std::atomic<bool> g_bc_hang_dumped{false};
+// The shaders the breadcrumbs point at: the first unfinished draw, then the rest of its render pass (or the unfinished
+// dispatch). Under g_trace_mtx. lost_pipelines() takes them first.
+std::string g_lost_suspect_trace;
 
 // Per-draw breadcrumbs of the suspect render pass `pass_seq` (caller holds g_trace_mtx): which draw did not finish,
 // and the buffers that draw and the next one were given.
@@ -1112,6 +1158,7 @@ void dump_pass_draws(uint32_t pass_seq) {
         std::lock_guard dlock(g_draw_bc_mtx);
         sus_desc = (*g_draw_bc_info)[draws[first_open] % kDrawBcSlots].desc;
     }
+    g_lost_suspect_trace = sus_desc + "\n" + g_lost_suspect_trace;
     for (const std::string& tok : breadcrumb_shader_tokens(sus_desc)) {
         for (const char* stage : {"vs:", "fs:"}) {
             const std::string tag = breadcrumb_stage_tag(tok, stage);
@@ -1312,12 +1359,18 @@ void dump_breadcrumbs(bool from_hang_watchdog = false) {
         MLR_LOGE("MLR_MTL", "  %s #%u: %s%s", k == sus_idx ? "SUSPECT  " : (landed(s) ? "completed" : "pending  "), s,
                  g_bc_desc[s % kBcSlots].c_str(), ia ? (" " + describe_indirect_args(ia)).c_str() : "");
     }
+    // While the GPU hung the watchdog has already picked the right one; a later dump sees newer, unstarted work.
+    std::string hang_suspect;
+    if (!from_hang_watchdog && g_bc_hang_dumped.load()) hang_suspect = g_lost_suspect_trace;
+    g_lost_suspect_trace = window_untouched ? std::string() : g_bc_desc[seqs[sus_idx] % kBcSlots];
     if (g_bc_desc[seqs[sus_idx] % kBcSlots].rfind("render pass", 0) == 0) {
         dump_pass_draws(seqs[sus_idx]);
     } else if (g_draw_bc_on && sus_idx + 1 < seqs.size() &&
                g_bc_desc[seqs[sus_idx + 1] % kBcSlots].rfind("render pass", 0) == 0) {
         dump_pass_draws(seqs[sus_idx + 1]);  // a pass right after an unfinished non-draw unit
     }
+    if (window_untouched) g_lost_suspect_trace.clear();
+    if (!hang_suspect.empty()) g_lost_suspect_trace = std::move(hang_suspect);
 
     // Timing (bc_sample_landings): when the GPU reached the suspect, how long it stayed there, and where the time of
     // the window went. Only breadcrumbs younger than kBcSlots have their own landing time.
@@ -1508,6 +1561,31 @@ void dump_unfinished_submits(size_t count) {
     }
     if (shown == 0) MLR_LOGE("MLR_MTL", "No unfinished command buffer known (finished up to #%llu)",
                              static_cast<unsigned long long>(done));
+}
+
+// The pipelines the breadcrumbs point at, if they were on (until 0.5.25 left out: Resident Evil Village was lost in command
+// buffer #8586, the fences named #8596, and the shader in question was never logged). Then those of the oldest two
+// unfinished command buffers that have shaders: the GPU was lost in the first of them, or in the next if the first had
+// ended and its fence was not seen yet.
+std::vector<std::string> lost_pipelines() {
+    std::vector<std::string> keys;
+    const uint64_t done = g_finished_ok_seq.load(std::memory_order_acquire);
+    std::lock_guard lock(g_trace_mtx);
+    for (size_t pos = 0; pos < g_lost_suspect_trace.size();) {  // line by line: the draw's own pipeline before the pass's
+        const size_t end = std::min(g_lost_suspect_trace.find('\n', pos), g_lost_suspect_trace.size());
+        pick_lost_pipelines(std::string_view(g_lost_suspect_trace).substr(pos, end - pos), kLostDumpMax, keys);
+        pos = end + 1;
+    }
+    const uint64_t n = std::min<uint64_t>(g_recent_submit_seq, g_recent_submits.size());
+    int taken = 0;
+    for (uint64_t i = g_recent_submit_seq - n; i < g_recent_submit_seq && taken < 2; ++i) {
+        const RecentSubmit& r = g_recent_submits[i % g_recent_submits.size()];
+        if (r.seq <= done) continue;
+        const size_t before = keys.size();
+        pick_lost_pipelines(r.text, kLostDumpMax, keys);
+        if (keys.size() != before) ++taken;
+    }
+    return keys;
 }
 
 void dump_recent_submits() {

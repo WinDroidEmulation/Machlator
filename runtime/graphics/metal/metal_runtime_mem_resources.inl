@@ -24,6 +24,7 @@ struct ImageOwner {
     uint32_t w = 0, h = 0, layers = 0, mips = 0, samples = 0, fmt = 0, usage = 0, type = 0;
     uint64_t created_frame = 0;
     uint32_t caller = 0;  // g_image_callers index, 0 = not taken
+    uint64_t object = 0;  // the MTLTexture it was made for, veiled (start_holder_search); never followed as a pointer
 };
 // Where in the game textures are made, for the census: the innermost three of its return addresses (game_addresses), by
 // number. Taken for images of kImageCallerBytes and more; guarded by g_release_mtx like the owners.
@@ -55,11 +56,19 @@ std::mutex g_release_mtx;  // guards everything below
 std::unordered_map<VkImage, ImageOwner> g_image_owners;
 std::vector<DeferredRelease> g_releases;
 size_t g_release_armed = 0;  // entries at the head of g_releases whose ticket has its number (reap_released_resources)
-std::vector<uint64_t> g_free_tex_ids;
-// machlator_slot_quarantine: freed slots with the present count they were freed at, oldest first.
-std::deque<std::pair<uint64_t, uint64_t>> g_quarantined_tex_ids;
+// The ids of one kind of texture: base + slot, slots 1 .. slots - 2 (metal_shaders.hpp kTexBufHandleBit says why not the
+// first and the last). Guarded by g_release_mtx.
+struct TextureIds {
+    uint64_t base;
+    const char* what;
+    uint32_t next = 1;
+    std::vector<uint64_t> free;
+    // machlator_slot_quarantine: freed slots with the present count they were freed at, oldest first.
+    std::deque<std::pair<uint64_t, uint64_t>> quarantined;
+    uint64_t refused = 0;  // textures that got no slot
+};
+TextureIds g_image_ids{kTexIdBase, "images"}, g_tbuf_ids{kTexIdBase + kTexBufHandleBit, "texture buffers"};
 std::atomic<uint32_t> g_slot_quarantine_frames{0};
-std::atomic<uint64_t> g_next_tex_id{0x10000002ULL};
 std::atomic<uint64_t> g_stat_freed_buffers{0}, g_stat_freed_buffer_bytes{0}, g_stat_freed_images{0},
     g_stat_recycled_slots{0}, g_stat_pipelines_retired{0};
 
@@ -77,34 +86,39 @@ void retire_pipelines(std::vector<VkPipeline> pipes) {
     g_releases.push_back(std::move(d));
 }
 
-uint64_t alloc_texture_id() {
+// An id for a new image (or view of one) or texture buffer. With every slot taken the answer is the base of the kind: its
+// slot holds the fallback, so the texture reads as empty and the next one freed goes to the next one made. (Until
+// 2026-12-20 ids simply went on past the table and those were never freed, so a full table stayed full for good.)
+uint64_t alloc_texture_id(bool buffer = false) {
+    if (buffer) ensure_bindless_infra();  // how many slots there are
+    TextureIds& ids = buffer ? g_tbuf_ids : g_image_ids;
+    const uint32_t end = (buffer ? g_tbuf_slots : kMaxBindlessTextures) - 1;
+    uint64_t refused = 0;
     {
         std::lock_guard lock(g_release_mtx);
-        if (g_slot_quarantine_frames.load(std::memory_order_relaxed) != 0) {
-            // Diagnostic (machlator_slot_quarantine): only slots that waited long enough; otherwise a fresh id.
-            const uint64_t now = g_present_count.load(std::memory_order_relaxed);
-            if (!g_quarantined_tex_ids.empty() &&
-                g_quarantined_tex_ids.front().second + g_slot_quarantine_frames.load(std::memory_order_relaxed) <= now) {
-                const uint64_t id = g_quarantined_tex_ids.front().first;
-                g_quarantined_tex_ids.pop_front();
-                return id;
-            }
-            if (g_next_tex_id.load(std::memory_order_relaxed) - 0x10000001ULL < kMaxBindlessTextures - 1024 ||
-                g_quarantined_tex_ids.empty()) {
-                return g_next_tex_id.fetch_add(1, std::memory_order_relaxed);
-            }
-            // The table is nearly full: the oldest waiting slot is used anyway.
-            const uint64_t id = g_quarantined_tex_ids.front().first;
-            g_quarantined_tex_ids.pop_front();
+        const uint32_t frames = g_slot_quarantine_frames.load(std::memory_order_relaxed);
+        if (!ids.quarantined.empty() &&
+            (ids.quarantined.front().second + frames <= g_present_count.load(std::memory_order_relaxed) ||
+             ids.next + 1024 >= end)) {
+            // Diagnostic (machlator_slot_quarantine): only slots that waited long enough; otherwise a fresh id, until the
+            // table is nearly full.
+            const uint64_t id = ids.quarantined.front().first;
+            ids.quarantined.pop_front();
             return id;
         }
-        if (!g_free_tex_ids.empty()) {
-            const uint64_t id = g_free_tex_ids.back();
-            g_free_tex_ids.pop_back();
+        if (!ids.free.empty()) {
+            const uint64_t id = ids.free.back();
+            ids.free.pop_back();
             return id;
         }
+        if (ids.next < end) return ids.base + ids.next++;
+        refused = ++ids.refused;
     }
-    return g_next_tex_id.fetch_add(1, std::memory_order_relaxed);
+    if ((refused & (refused - 1)) == 0) {
+        MLR_LOGW(kTag, "All %u slots for %s are taken: the new one reads as empty (x%llu)", end - 1, ids.what,
+                 static_cast<unsigned long long>(refused));
+    }
+    return ids.base;
 }
 
 // A new image (refs = 1, owned by `tex`) and the views created with it.
@@ -139,6 +153,7 @@ void image_owner_create(MlrMTLTexture* tex, std::initializer_list<VkImageView> v
     o.usage = static_cast<uint32_t>(tex->usage);
     o.type = static_cast<uint32_t>(tex->texture_type);
     o.created_frame = g_present_count.load(std::memory_order_relaxed);
+    o.object = holders::veil(reinterpret_cast<uint64_t>(tex));
     if (o.alloc_bytes != 0 && (o.memory != VK_NULL_HANDLE || o.suballoc != 0)) {
         o.kind = (tex->usage & 0x4 /* MTLTextureUsageRenderTarget */) ? 1 : 2;
         g_img_bytes_by_kind[o.kind].fetch_add(o.alloc_bytes, std::memory_order_relaxed);
@@ -258,9 +273,8 @@ void mtl_texture_dtor(objc::ObjcObject* obj) {
     if (t->own_mask == 0) return;
     DeferredRelease d;
     d.ticket = make_retire_ticket();
-    if ((t->own_mask & kTexOwnSlot) && t->gpu_id >= 0x10000001ULL &&
-        t->gpu_id - 0x10000001ULL < kMaxBindlessTextures) {
-        d.slot = static_cast<uint32_t>(t->gpu_id - 0x10000001ULL);
+    if ((t->own_mask & kTexOwnSlot) && t->gpu_id > kTexIdBase && t->gpu_id != g_tbuf_ids.base) {  // the bases: no slot
+        d.slot = static_cast<uint32_t>(t->gpu_id - kTexIdBase);  // with kTexBufHandleBit for a texture buffer
         std::lock_guard dlock(g_bindless_mtx);
         if (SlotDiag* sd = slot_diag_locked(t->gpu_id)) {
             sd->state = 2;
@@ -280,9 +294,41 @@ void mtl_texture_dtor(objc::ObjcObject* obj) {
     if (d.slot != UINT32_MAX || d.image != VK_NULL_HANDLE) g_releases.push_back(std::move(d));
 }
 
-// Points every binding of `slot` back at the fallback descriptors (before its views are destroyed).
+// A released texture buffer's slot: the fallback view and an empty table entry again, its own view goes (the GPU is done
+// with the slot: retire ticket).
+void reset_texbuf_slot(uint32_t slot) {
+    if (slot >= g_tbuf_slots) return;
+    std::lock_guard lock(g_bindless_mtx);
+    if (slot < g_tbuf_views.size() && g_tbuf_views[slot] != VK_NULL_HANDLE) {
+        if (g_tbuf_fallback_view != VK_NULL_HANDLE) {
+            VkWriteDescriptorSet w[2]{{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+            w[0].dstSet = g_bindless_set;
+            w[0].dstBinding = kTexelBufferBinding;
+            w[0].dstArrayElement = slot;
+            w[0].descriptorCount = 1;
+            w[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+            w[0].pTexelBufferView = &g_tbuf_fallback_view;
+            w[1] = w[0];
+            w[1].dstBinding = kStorageTexelBufferBinding;
+            w[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+            vkUpdateDescriptorSets(g_vk->device(), g_texel_writes_on ? 2 : 1, w, 0, nullptr);
+        }
+        vkDestroyBufferView(g_vk->device(), g_tbuf_views[slot], nullptr);
+        g_tbuf_views[slot] = VK_NULL_HANDLE;
+    }
+    if (g_tbuf_table.mapped) {
+        std::memset(static_cast<uint8_t*>(g_tbuf_table.mapped) + sizeof(TexBufEntry) * slot, 0, sizeof(TexBufEntry));
+    }
+}
+
+// Points every binding of `slot` back at the fallback descriptors (before its views are destroyed). With
+// kTexBufHandleBit: a texture buffer's.
 void reset_bindless_slot(uint32_t slot) {
     if (!g_bindless_ready.load(std::memory_order_acquire)) return;
+    if (slot & kTexBufHandleBit) {
+        reset_texbuf_slot(slot & (kTexBufHandleBit - 1));
+        return;
+    }
     struct Spec {
         uint32_t binding;
         VkDescriptorType type;
@@ -316,34 +362,10 @@ void reset_bindless_slot(uint32_t slot) {
     }
     std::lock_guard lock(g_bindless_mtx);
     if (n) vkUpdateDescriptorSets(g_vk->device(), n, w, 0, nullptr);
-    if (slot < g_tbuf_views.size() && g_tbuf_views[slot] != VK_NULL_HANDLE) {
-        // The texture buffer's native view (register_texture_buffer): the GPU is done with the slot (retire ticket), so
-        // the slot points back at the fallback view and the view goes.
-        if (g_tbuf_fallback_view != VK_NULL_HANDLE) {
-            VkWriteDescriptorSet tw{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-            tw.dstSet = g_bindless_set;
-            tw.dstBinding = kTexelBufferBinding;
-            tw.dstArrayElement = slot;
-            tw.descriptorCount = 1;
-            tw.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
-            tw.pTexelBufferView = &g_tbuf_fallback_view;
-            vkUpdateDescriptorSets(g_vk->device(), 1, &tw, 0, nullptr);
-            if (g_texel_writes_on) {
-                tw.dstBinding = kStorageTexelBufferBinding;
-                tw.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
-                vkUpdateDescriptorSets(g_vk->device(), 1, &tw, 0, nullptr);
-            }
-        }
-        vkDestroyBufferView(g_vk->device(), g_tbuf_views[slot], nullptr);
-        g_tbuf_views[slot] = VK_NULL_HANDLE;
-    }
     if (SlotDiag* d = slot_diag_locked(0x10000001ULL + slot)) {
         d->state = 3;
         d->obj = nullptr;
         d->depth_view = 0;
-    }
-    if (g_tbuf_table.mapped && slot < kMaxBindlessTextures) {
-        std::memset(static_cast<uint8_t*>(g_tbuf_table.mapped) + sizeof(TexBufEntry) * slot, 0, sizeof(TexBufEntry));
     }
 }
 
@@ -479,7 +501,7 @@ void reap_released_resources() MLR_EXCLUDES(g_init_mtx, g_submit_mtx) {
         if (!d.pipelines.empty()) g_stat_pipelines_retired.fetch_add(d.pipelines.size(), std::memory_order_relaxed);
         if (d.slot != UINT32_MAX) {
             reset_bindless_slot(d.slot);
-            freed_ids.push_back(0x10000001ULL + d.slot);
+            freed_ids.push_back(kTexIdBase + d.slot);
         }
         if (d.image != VK_NULL_HANDLE) {
             {
@@ -539,11 +561,15 @@ void reap_released_resources() MLR_EXCLUDES(g_init_mtx, g_submit_mtx) {
     if (!freed_ids.empty()) {
         g_stat_recycled_slots.fetch_add(freed_ids.size(), std::memory_order_relaxed);
         std::lock_guard lock(g_release_mtx);
-        if (g_slot_quarantine_frames.load(std::memory_order_relaxed) != 0) {
-            const uint64_t now = g_present_count.load(std::memory_order_relaxed);
-            for (uint64_t id : freed_ids) g_quarantined_tex_ids.emplace_back(id, now);
-        } else {
-            g_free_tex_ids.insert(g_free_tex_ids.end(), freed_ids.begin(), freed_ids.end());
+        const bool wait = g_slot_quarantine_frames.load(std::memory_order_relaxed) != 0;
+        const uint64_t now = g_present_count.load(std::memory_order_relaxed);
+        for (uint64_t id : freed_ids) {
+            TextureIds& ids = is_tbuf_id(id) ? g_tbuf_ids : g_image_ids;
+            if (wait) {
+                ids.quarantined.emplace_back(id, now);
+            } else {
+                ids.free.push_back(id);
+            }
         }
     }
 }
@@ -711,6 +737,7 @@ extern "C" void darwin_log_memory_owners();  // darwin_memory.cpp: "Memory by ow
 
 uint64_t dev_max_working_set(MlrMTLDevice*, objc::SEL) {
     g_stat_q_working_set.fetch_add(1, std::memory_order_relaxed);  // "Memory queries" line (M5)
+    if (const uint64_t told = g_working_set_answer.load(std::memory_order_relaxed)) return told;  // the game's profile
     constexpr uint64_t kCap = 3ULL * 1024 * 1024 * 1024;  // 3 GiB cap so heaps stay <= 850 MiB (< Adreno 1 GiB maxAlloc)
     // With a reduced machine size the GPU share shrinks with it (3/8 of it, as 3 GiB is of an 8 GiB machine); the same
     // rule for a phone with less RAM than that (a 6 GB phone gets ~2.1 GiB; 12 GB phones keep the 3 GiB cap).
@@ -1609,14 +1636,19 @@ uint32_t texture_max_side() {
 uint32_t texture_mip_skip(const MlrMTLTextureDescriptor* d) {
     const uint32_t side = texture_max_side();
     if (!side || !d || (d->texture_type != 2 && d->texture_type != 3) || d->sample_count > 1 || t_tbuf_backing) return 0;
-    if (!(d->usage & 0x1) || (d->usage & ~0x11ULL) || d->mipmap_level_count < 2) return 0;  // ShaderRead [| PixelFormatView]
+    // The canvas a game bakes such a texture on (bake_skip.hpp): RGBA8, ShaderRead | RenderTarget [| PixelFormatView].
+    const bool canvas = g_spare_bakes.load(std::memory_order_relaxed) && d->texture_type == 2 &&
+                        (d->pixel_format == 70 || d->pixel_format == 71) && (d->usage & ~0x10ULL) == 0x5 &&
+                        bake_canvas_shape(d->width, d->height, d->mipmap_level_count);
+    if (!canvas && (!(d->usage & 0x1) || (d->usage & ~0x11ULL))) return 0;  // ShaderRead [| PixelFormatView]
+    if (d->mipmap_level_count < 2) return 0;
     const uint64_t longest = std::max(d->width, d->height);
     uint32_t skip = 0;
     while ((longest >> skip) > side) ++skip;
     if (skip == 0 || skip >= d->mipmap_level_count || ((d->width | d->height) & ((1ULL << skip) - 1))) return 0;
     uint32_t blk_bytes = 4, blk_dim = 1;
     vk_format_block_info(mtl_pixel_format_to_vk(d->pixel_format), blk_bytes, blk_dim);
-    return blk_dim > 1 ? skip : 0;
+    return blk_dim > 1 || canvas ? skip : 0;
 }
 // The game's level `level` of `t` as the image's, relative to the view; false: the image goes without it.
 bool tex_level_there(const MlrMTLTexture* t, uint64_t& level) {
@@ -1628,7 +1660,7 @@ bool tex_level_there(const MlrMTLTexture* t, uint64_t& level) {
 void* dev_new_texture(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* desc) {
     auto* tex = static_cast<MlrMTLTexture*>(objc::alloc_object(g_cls_texture, sizeof(MlrMTLTexture)));
     tex->device = dev;
-    tex->gpu_id = alloc_texture_id();
+    tex->gpu_id = alloc_texture_id(desc && desc->texture_type == 9);
     objc::set_object_dtor(tex, &mtl_texture_dtor);  // acts only on what own_mask marks as owned
     if (!desc) return tex;
     tex->mtl_pixel_format = desc->pixel_format;
@@ -1692,6 +1724,8 @@ void* dev_new_texture(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* des
             tex->own_mask |= kTexOwnTbufBacking;
             tex->tbuf_vk = backing->vk_buf.buffer;
             tex->tbuf_vk_off = off;
+            tex->buf_off = off;
+            tex->buf_bpr = t_tbuf_backing ? t_tbuf_backing_bpr : backing->vk_buf.size;
             register_texture_buffer(tex, backing->vk_buf.device_address + off,
                                     backing->vk_buf.mapped ? static_cast<uint8_t*>(backing->vk_buf.mapped) + off : nullptr,
                                     backing->vk_buf.size - off);
@@ -1758,6 +1792,15 @@ void* dev_new_texture(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* des
             }
             tex->mip_skip_bytes = bytes;
             g_stat_tex_cap.fetch_add(1, std::memory_order_relaxed);
+            if (desc->usage & 0x4) {
+                const uint64_t n = g_stat_bake_canvases.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n <= 8) {
+                    MLR_LOGI(kTag, "Baked textures: canvas %llux%llu made as %llux%llu (texture size limit)",
+                             static_cast<unsigned long long>(tex->width), static_cast<unsigned long long>(tex->height),
+                             static_cast<unsigned long long>(tex->width >> tex->mip_skip),
+                             static_cast<unsigned long long>(tex->height >> tex->mip_skip));
+                }
+            }
             g_stat_tex_cap_bytes.fetch_add(bytes, std::memory_order_relaxed);
         }
         // MTLTextureType: 5 = Cube (arrayLength 1), 6 = CubeArray (arrayLength = cube count), 7 = 3D.
@@ -1907,6 +1950,8 @@ void* dev_new_texture(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* des
             tex->tbuf_backing = alias_buf;  // Metal's texture.buffer: a strong reference, dropped in mtl_texture_dtor
             objc::retain_object(alias_buf);
             tex->own_mask |= kTexOwnTbufBacking;
+            tex->buf_off = t_tbuf_backing_off;
+            tex->buf_bpr = t_tbuf_backing_bpr;
         }
         const auto create = [&] {
             return g_vk->create_image(
@@ -2317,7 +2362,7 @@ void* tex_new_view(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSR
         v->cpu_shadow = nullptr;  // the parent's
         v->cpu_shadow_bpp = 0;
     }
-    v->gpu_id = alloc_texture_id();
+    v->gpu_id = alloc_texture_id(t && t->tbuf_backing);
     objc::set_object_dtor(v, &mtl_texture_dtor);
     if (t && t->mip_skip && levels.length) {
         // The game's range as the image's; a range of left-out levels alone shows the image's first one.
@@ -2458,6 +2503,10 @@ void* tex_new_view(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSR
         // above) are deduplicated when the image is destroyed.
         image_owner_add_view(v, {v->vk_img.view, v->array_view, v->storage_view, v->cube_view, v->r64_view});
         v->own_mask |= kTexOwnSlot;
+        if (v->tbuf_backing) {  // a view of a 2D texture over a buffer: the same memory, so it holds the buffer too
+            objc::retain_object(v->tbuf_backing);
+            v->own_mask |= kTexOwnTbufBacking;
+        }
         // Level views of 32-bit float textures with levels (depth pyramids, written level by level through these):
         // the first 64, with whether they can be written (Death Stranding's culling pyramid stays zero, 0.4.31).
         if (t->vk_img.format == VK_FORMAT_R32_SFLOAT && t->vk_img.mip_levels > 1) {
@@ -2537,6 +2586,50 @@ void* tex_new_view_swizzle(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t t
     return v;
 }
 
+// A game that piles up one kind of large image (Dead Island 2, 0.5.22: 37 pictures of its movies a second, 5.5 GiB in 17 s)
+// still holds the objects itself, or their images would be gone. Once a run, when kPileOf images of one kind are alive, its
+// memory is searched for what points at some of them (game/memory_holders.hpp), on a thread of its own.
+constexpr size_t kPileOf = 150;
+constexpr uint64_t kPileBytes = 4ULL << 20;  // of one image
+void start_holder_search(const std::string& what, std::vector<std::pair<uint64_t, uint64_t>> pile) {
+    static std::atomic<bool> s_done{false};
+    if (s_done.exchange(true)) return;
+    // (frame it was made in, object): some of every age. The newest are in use, so they are left out.
+    std::sort(pile.begin(), pile.end());
+    const size_t old = pile.size() * 9 / 10;
+    std::vector<uint64_t> roots;
+    std::string counts;
+    {
+        std::lock_guard lock(g_release_mtx);  // an object on the list is not freed while its image is there
+        std::unordered_set<uint64_t> alive;
+        for (const auto& [img, o] : g_image_owners) {
+            if (o.refs == 1) alive.insert(o.object);
+        }
+        for (size_t i = 0; i < 24; ++i) {
+            const uint64_t object = pile[i * old / 24].second;
+            if (!alive.contains(object)) continue;
+            void* isa = nullptr;
+            const auto* tex = reinterpret_cast<const objc::ObjcObject*>(holders::veil(object));
+            if (!holders::read_self(holders::veil(object), &isa, sizeof(isa)) || isa != static_cast<void*>(g_cls_texture)) continue;
+            roots.push_back(object);
+            counts += (counts.empty() ? "" : " ") + std::to_string(objc::retain_count(tex));
+        }
+    }
+    MLR_LOGW(kTag, "Pile of images: %zu of %s. Looking for what in the game holds %zu of them (references: %s)", pile.size(),
+             what.c_str(), roots.size(), counts.c_str());
+    if (roots.empty()) return;
+    std::thread([roots = std::move(roots)] {
+        pthread_setname_np(pthread_self(), "mlr-holders");
+        const auto t0 = std::chrono::steady_clock::now();
+        holders::Options o;
+        o.game_address = [](uint64_t a) { return objc::game_vm_address(reinterpret_cast<const void*>(a)); };
+        o.line = [](const std::string& l) { MLR_LOGI(kTag, "Pile of images, held by %s", l.c_str()); };
+        const uint64_t read = holders::Search(std::move(o)).run(roots);
+        MLR_LOGI(kTag, "Pile of images: search done, %.0f MiB read in %.1f s", static_cast<double>(read) / (1 << 20),
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    }).detach();
+}
+
 // Memory census (once a minute from the perf log): the largest live images and buffers, and how the images split by
 // size. What a phone with less RAM must lose has to be found here first (docs/memory-8gb.md).
 void log_memory_census() {
@@ -2604,6 +2697,7 @@ void log_memory_census() {
     };
     std::map<std::string, Sum> kinds;
     std::map<uint32_t, Sum> places;
+    std::map<std::string, std::vector<std::pair<uint64_t, uint64_t>>> piles;  // (frame, object) of the large ones
     for (const Img& e : imgs) {
         const ImageOwner& o = e.o;
         char what[96];
@@ -2612,6 +2706,7 @@ void log_memory_census() {
         Sum& k = kinds[what];
         ++k.n;
         k.bytes += e.bytes;
+        if (e.bytes >= kPileBytes) piles[what].push_back({o.created_frame, o.object});
         Sum& p = places[o.caller];
         ++p.n;
         p.bytes += e.bytes;
@@ -2646,6 +2741,9 @@ void log_memory_census() {
     MLR_LOGI(kTag, "Memory census, images by kind (%zu kinds; MiB = count of kind): %s", kinds.size(), by_kind.c_str());
     MLR_LOGI(kTag, "Memory census, images by the place in the game that made them (MiB = count, innermost call first): %s",
              by_place.c_str());
+    for (auto& [what, pile] : piles) {
+        if (pile.size() >= kPileOf) start_holder_search(what, std::move(pile));
+    }
 
     struct Buf {
         uint64_t size;

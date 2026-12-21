@@ -693,28 +693,9 @@ void wl_fsr4_pin_worker_non_prime(const char *worker_name) {
 static void rt_teardown_locked(void) {
     qnn_rt *rt = &g_rt;
     if (rt->has_power_id && rt->perf) {
-        QnnHtpPerfInfrastructure_PowerConfig_t dcvs, hmx;
-        memset(&dcvs, 0, sizeof dcvs);
-        dcvs.option = QNN_HTP_POWER_OPT_DCVS_V3;
-        dcvs.dcvsV3Config.contextId = rt->power_id;
-        dcvs.dcvsV3Config.setDcvsEnable = 1;
-        dcvs.dcvsV3Config.setSleepLatency = 1;
-        dcvs.dcvsV3Config.setSleepDisable = 1;
-        dcvs.dcvsV3Config.setBusParams = 1;
-        dcvs.dcvsV3Config.busVoltageCornerMin = QNN_HTP_VCORNER_DISABLE;
-        dcvs.dcvsV3Config.busVoltageCornerTarget = QNN_HTP_VCORNER_DISABLE;
-        dcvs.dcvsV3Config.busVoltageCornerMax = QNN_HTP_VCORNER_DISABLE;
-        dcvs.dcvsV3Config.setCoreParams = 1;
-        dcvs.dcvsV3Config.coreVoltageCornerMin = QNN_HTP_VCORNER_DISABLE;
-        dcvs.dcvsV3Config.coreVoltageCornerTarget = QNN_HTP_VCORNER_DISABLE;
-        dcvs.dcvsV3Config.coreVoltageCornerMax = QNN_HTP_VCORNER_DISABLE;
-        memset(&hmx, 0, sizeof hmx);
-        hmx.option = QNN_HTP_POWER_OPT_HMX_V2;
-        hmx.hmxV2Config.hmxVoltageCornerMin = QNN_HTP_EXP_VCORNER_DISABLE;
-        hmx.hmxV2Config.hmxVoltageCornerTarget = QNN_HTP_EXP_VCORNER_DISABLE;
-        hmx.hmxV2Config.hmxVoltageCornerMax = QNN_HTP_EXP_VCORNER_DISABLE;
-        const QnnHtpPerfInfrastructure_PowerConfig_t *cfgs[] = {&dcvs, has_hmx_clock() ? &hmx : NULL, NULL};
-        if (rt->perf->setPowerConfig) rt->perf->setPowerConfig(rt->power_id, cfgs);
+        // The whole "idle" profile, not a bare list of votes: a setting with power mode 0 and sleep latency 0 was
+        // refused here (error 13003), while the library takes this profile.
+        (void)apply_power_profile(rt, "idle");
         if (rt->perf->destroyPowerConfigId) rt->perf->destroyPowerConfigId(rt->power_id);
         rt->has_power_id = 0;
     }

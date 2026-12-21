@@ -11,6 +11,10 @@ ROOT = Path(__file__).resolve().parents[2]
 TESTS = {
     "compile_governor": ["tests/test_metal_logic/compile_governor_test.cpp",
                          "runtime/graphics/metal/compile_governor.cpp"],
+    "bake_skip": ["tests/test_metal_logic/bake_skip_test.cpp"],
+    "copy_wait": ["tests/test_metal_logic/copy_wait_test.cpp"],
+    "draw_trail": ["tests/test_metal_logic/draw_trail_test.cpp"],
+    "lost_pipelines": ["tests/test_metal_logic/lost_pipelines_test.cpp"],
     "driver_heap": ["tests/test_metal_logic/driver_heap_test.cpp"],
     "function_index": ["tests/test_metal_logic/function_index_test.cpp"],
     "gpu_addresses": ["tests/test_metal_logic/gpu_addresses_test.cpp"],
@@ -22,6 +26,7 @@ TESTS = {
     "scene_rule": ["tests/test_metal_logic/scene_rule_test.cpp"],
     "spirv_undef": ["tests/test_metal_logic/spirv_undef_test.cpp"],
     "split_pass": ["tests/test_metal_logic/split_pass_test.cpp"],
+    "turnip_patch": ["tests/test_metal_logic/turnip_patch_test.cpp"],
 }
 OUT = "/tmp/mlr_metal_logic_test"
 

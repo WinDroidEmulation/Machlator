@@ -55,8 +55,10 @@ class KeyboardMouse(
 
         private fun has(d: InputDevice, source: Int) = d.sources and source == source
 
+        // scrcpy's mouse (UHID) is a real one that Android does not call external.
         private fun isMouse(d: InputDevice, pads: List<InputDevice>): Boolean =
-            d.isExternal && PhysicalGamepad.rejectReason(d) == null && PointerSources.isPointer(d.sources) &&
+            (d.isExternal || d.name == "scrcpy") &&
+                PhysicalGamepad.rejectReason(d) == null && PointerSources.isPointer(d.sources) &&
                 // The touchpad of a DualShock / DualSense comes as a mouse of its own with the controller's ids.
                 pads.none { it.vendorId == d.vendorId && it.productId == d.productId }
 

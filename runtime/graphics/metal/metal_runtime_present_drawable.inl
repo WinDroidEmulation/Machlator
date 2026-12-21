@@ -303,7 +303,8 @@ MlrCAMetalDrawable* next_drawable(MlrCAMetalLayer* l, MlrMTLTexture* own, const 
     // present pass tone-maps it).
     if (own || lw != sc_ext.width || lh != sc_ext.height || framegen::wanted() || fsr_present_on() ||
         g_vk->swapchain_rotation() != 0 ||
-        g_vk->hdr_output_active() || g_layer_pq.load(std::memory_order_acquire)) {
+        g_vk->hdr_output_active() || g_layer_pq.load(std::memory_order_acquire) ||
+        g_drawable_own_format.load(std::memory_order_relaxed)) {
         if (MlrMTLTexture* backing = own ? own : composite_backing_texture(l, lw, lh, sc_ext, img_idx)) {
             backing->fg_drawable = true;
             __atomic_store_n(&backing->fg_base_seq, uint64_t{0}, __ATOMIC_RELAXED);

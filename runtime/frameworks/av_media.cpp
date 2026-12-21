@@ -271,8 +271,18 @@ bool feed_decoder(AMediaCodec* codec, AMediaExtractor* ex, bool* input_eos) {
     return true;
 }
 
+// Pictures in memory, ours and those a game holds through its CVPixelBuffers (the 10 s movie line).
+std::atomic<int> g_frames_alive{0};
+// Set once the image reader gave no readable picture (c2.qti.avc.decoder on an Adreno 825: the second plane has no
+// address). The movies after that go to byte buffers at once: the attempt cost each of them 0.1 - 0.15 s.
+std::atomic<bool> g_image_reader_useless{false};
+
 std::shared_ptr<VideoFrame> new_frame(int w, int h, int64_t pts) {
-    auto f = std::make_shared<VideoFrame>();
+    g_frames_alive.fetch_add(1, std::memory_order_relaxed);
+    std::shared_ptr<VideoFrame> f(new VideoFrame(), [](VideoFrame* p) {
+        delete p;
+        g_frames_alive.fetch_sub(1, std::memory_order_relaxed);
+    });
     f->width = w;
     f->height = h;
     f->pts_us = pts;
@@ -675,7 +685,15 @@ void Playback::set_mix(float volume, std::shared_ptr<AudioTap> tap) {
     cv_.notify_all();
 }
 
+void Playback::note_locked(const char* what, double value) {
+    if (++notes_ > 40) return;
+    MLR_LOGI(kTag, "movie '%s' at %.3f s: the game asks for %s %.3f%s%s", path_.substr(path_.rfind('/') + 1).c_str(),
+             time_locked(now_us()) / 1e6, what, value, clock_running_ ? " (it plays)" : ended_ ? " (it is at its end)" : " (it stands)",
+             notes_ == 40 ? "; no more of this" : "");
+}
+
 void Playback::play_locked() {
+    if (!want_play_.load(std::memory_order_relaxed)) note_locked("rate", rate_.load(std::memory_order_relaxed));
     if (ended_) {
         if (keep_rate_at_end_.load(std::memory_order_relaxed)) {
             want_play_.store(true, std::memory_order_release);
@@ -692,6 +710,7 @@ void Playback::play_locked() {
 
 void Playback::pause() {
     std::lock_guard<std::mutex> lk(mu_);
+    if (want_play_.load(std::memory_order_relaxed)) note_locked("rate", 0.0);
     want_play_.store(false, std::memory_order_release);
     if (clock_running_) {
         const int64_t now = now_us();
@@ -712,6 +731,7 @@ void Playback::seek(int64_t us) {
     std::lock_guard<std::mutex> lk(mu_);
     if (info_.duration_us > 0) us = std::min(us, info_.duration_us);
     us = std::max<int64_t>(0, us);
+    note_locked("time", us / 1e6);
     ++seek_gen_;
     seek_target_us_ = us;
     clock_media_us_ = us;
@@ -729,9 +749,34 @@ void Playback::drop_stale_locked(int64_t t) {
     bool dropped = false;
     while (frames_.size() >= 2 && frames_[1]->pts_us <= t + slack) {
         frames_.pop_front();
+        ++stat_dropped_;
         dropped = true;
     }
     if (dropped) cv_.notify_all();
+}
+
+// The queue is full and the game has not asked for a while (a long frame): the decoder would stand still, and the game
+// would then get pictures from before its long frame, one by one. AVFoundation's output follows the clock. A queue of
+// kMaxQueuedFrames pictures covers the ordinary distance between two questions, so only a clear lag counts.
+void Playback::drop_passed_locked(int64_t now) {
+    if (!clock_running_ || frames_.size() < 2) return;
+    const int64_t t = time_locked(now);
+    if (t - frames_.front()->pts_us > std::max<int64_t>(250000, frame_us_ * static_cast<int64_t>(kMaxQueuedFrames))) {
+        drop_stale_locked(t);
+    }
+}
+
+void Playback::report_locked(int64_t now) {
+    if (stat_report_us_ == 0) stat_report_us_ = now;
+    if (now - stat_report_us_ < 10000000) return;
+    MLR_LOGI(kTag, "movie '%s' 10 s: at %.3f s, %u pictures handed out, %u dropped unseen | a picture's time against the time "
+             "asked: at most %.0f ms behind, %.0f ms ahead; the last one asked %.3f, given %.3f | pictures in memory, all "
+             "movies: %d (%zu waiting here)", path_.substr(path_.rfind('/') + 1).c_str(), time_locked(now) / 1e6, stat_given_,
+             stat_dropped_, stat_late_us_ / 1e3, stat_early_us_ / 1e3, stat_asked_us_ / 1e6, stat_pts_us_ / 1e6,
+             g_frames_alive.load(std::memory_order_relaxed), frames_.size());
+    stat_report_us_ = now;
+    stat_given_ = stat_dropped_ = 0;
+    stat_late_us_ = stat_early_us_ = 0;
 }
 
 bool Playback::has_new_frame(int64_t t) {
@@ -746,6 +791,11 @@ std::shared_ptr<VideoFrame> Playback::frame_for(int64_t t, int64_t* pts) {
     if (!frames_.empty() && frames_.front()->pts_us <= t + frame_us_ / 2) {
         last_ = frames_.front();
         frames_.pop_front();
+        ++stat_given_;
+        stat_asked_us_ = t;
+        stat_pts_us_ = last_->pts_us;
+        stat_late_us_ = std::max(stat_late_us_, t - last_->pts_us);
+        stat_early_us_ = std::max(stat_early_us_, last_->pts_us - t);
         if (want_bgra_.load(std::memory_order_relaxed)) make_bgra(*last_);  // decoded before the output asked for it
         cv_.notify_all();
     }
@@ -764,6 +814,7 @@ void Playback::check_end() {
             start_clock_locked(now);
         }
         if (!clock_running_ || ended_) return;
+        report_locked(now);
         const int64_t t = time_locked(now);
         const bool at_end = info_.duration_us > 0 ? t >= info_.duration_us : (video_eos_ && frames_.empty());
         if (!at_end) return;
@@ -805,7 +856,7 @@ void Playback::video_thread() {
     AImageReader* reader = nullptr;
     ANativeWindow* window = nullptr;
     bool to_surface = false;
-    if (codec && AImageReader_new(info_.width, info_.height, AIMAGE_FORMAT_YUV_420_888, 4, &reader) == AMEDIA_OK &&
+    if (codec && !g_image_reader_useless.load(std::memory_order_relaxed) && AImageReader_new(info_.width, info_.height, AIMAGE_FORMAT_YUV_420_888, 4, &reader) == AMEDIA_OK &&
         AImageReader_getWindow(reader, &window) == AMEDIA_OK &&
         AMediaCodec_configure(codec, fmt, window, nullptr, 0) == AMEDIA_OK) {
         to_surface = true;
@@ -851,8 +902,9 @@ void Playback::video_thread() {
         // The image reader gave nothing three times in a row (0.2.50, c2.qti.avc.decoder: every picture lost): the
         // decoder is set up again to byte buffers, from the key frame before the first picture not shown.
         if (to_surface && surface_lost >= 3 && frames_out == 0) {
-            MLR_LOGW(kTag, "movie: the image reader gives no pictures; decoding to byte buffers from %.3f s",
-                     discard_before / 1e6);
+            MLR_LOGW(kTag, "movie: the image reader gives no pictures; decoding to byte buffers from %.3f s (and the movies "
+                     "after this one)", discard_before / 1e6);
+            g_image_reader_useless.store(true, std::memory_order_relaxed);
             AMediaCodec_stop(codec);
             AMediaCodec_delete(codec);
             AImageReader_delete(reader);
@@ -890,6 +942,7 @@ void Playback::video_thread() {
                 MLR_LOGI(kTag, "movie: seek to %.3f s", discard_before / 1e6);
                 continue;
             }
+            if (frames_.size() >= kMaxQueuedFrames) drop_passed_locked(now_us());
             if (frames_.size() >= kMaxQueuedFrames || video_eos_) {
                 cv_.wait_for(lk, std::chrono::milliseconds(10));
                 lk.unlock();
@@ -1333,7 +1386,7 @@ struct TrackDecoder::Impl {
         matrix = info.height >= 720 ? 709 : 601;
         if (start_us > 0) AMediaExtractor_seekTo(src.ex, start_us, AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC);
         if (video) {
-            if (!start_video_codec(true)) return fail("the " + info.video_mime + " decoder did not start");
+            if (!start_video_codec(!g_image_reader_useless.load(std::memory_order_relaxed))) return fail("the " + info.video_mime + " decoder did not start");
         } else {
             codec = AMediaCodec_createDecoderByType(info.audio_mime.c_str());
             if (!codec || AMediaCodec_configure(codec, fmt, nullptr, nullptr, 0) != AMEDIA_OK || AMediaCodec_start(codec) != AMEDIA_OK) {
@@ -1367,7 +1420,9 @@ struct TrackDecoder::Impl {
             if (stop->load(std::memory_order_acquire)) return -1;
             // The image reader gave nothing three times in a row: byte buffers, from the key frame before.
             if (to_surface && surface_lost >= 3 && frames_out == 0) {
-                MLR_LOGW(kTag, "asset reader: the image reader gives no pictures; decoding to byte buffers");
+                MLR_LOGW(kTag, "asset reader: the image reader gives no pictures; decoding to byte buffers (and the movies after "
+                         "this one)");
+                g_image_reader_useless.store(true, std::memory_order_relaxed);
                 close_codec();
                 if (!start_video_codec(false)) return fail("the decoder did not start to byte buffers either"), -1;
                 AMediaExtractor_seekTo(src.ex, start_us, AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC);

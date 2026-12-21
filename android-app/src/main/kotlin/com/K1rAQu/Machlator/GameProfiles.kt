@@ -68,6 +68,12 @@ object GameProfiles {
         savesMemoryByItself(bundleId, ramMb) && memoryProfile(bundleId)!!.sparseHeaps
 
     /**
+     * Games whose GPU hangs on Turnip while its LRZ is on (MACHLATOR_TURNIP_NOLRZ, configure_driver in game_runner.cpp):
+     * they start without it unless the player unticks the switch. Only games a run without LRZ has helped.
+     */
+    fun hangsWithLrz(bundleId: String): Boolean = bundleId.startsWith("com.plaion.DeadIsland2", ignoreCase = true)
+
+    /**
      * What a game's Java starts with here (by bundle id; owner, 2026-12-19), before the player's own options, which win.
      * Project Zomboid: its Mac build asks for ZGC, which cannot run here, so its Java falls back to G1 with a heap of 3 GB.
      * The values are the ones the Zomdroid port settled on for Build 42: short collections, unused heap given back soon,

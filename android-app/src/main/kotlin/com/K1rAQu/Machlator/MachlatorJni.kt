@@ -476,6 +476,11 @@ object MachlatorJni {
     @JvmStatic
     external fun nativeRecordingState(out: LongArray): String
 
+    // The HUD in the video from the next picture on: a direct buffer of [h] lines, [row] bytes each, premultiplied RGBA, at
+    // ([x], [y]) of the upright video. Null = none. False: not taken (no recording runs).
+    @JvmStatic
+    external fun nativeSetRecordingHud(pixels: java.nio.ByteBuffer?, row: Int, x: Int, y: Int, w: Int, h: Int): Boolean
+
     // How the game's picture fills the surface when its shape is another one (a game that does not follow the screen's
     // size): ScreenShape.FILL_*. May be called before the game starts.
     @JvmStatic

@@ -738,6 +738,62 @@ ObjcClass* rt_lookup_class_logged(const char* name) {
     return c;
 }
 
+// --- Objects in memory of the game's own allocator (objc_runtime.hpp) -------------------------------------------------
+// No header can stand in front of such an object, so what the runtime keeps about it lies behind it: class_getInstanceSize
+// answers with room for it, and objc_constructInstance fills it in. Its isa is always the runtime's class, so one load and
+// a bit test tell every other object apart; nothing is ever read in front of these objects (the first one of a page has
+// memory there that may not be mapped).
+namespace {
+struct GameObjTrailer {
+    uint64_t magic;
+    std::atomic<int32_t> refcount;
+    std::atomic<uint32_t> flags;  // kHdrAssoc
+};
+static_assert(sizeof(GameObjTrailer) == 16);
+constexpr uint64_t kGameObjMagic = 0x4D4C5247414D454FULL;
+constexpr uint32_t kGameClassesMax = 64;
+ObjcClass* g_game_mem_classes[kGameClassesMax] = {};
+std::atomic<uint32_t> g_game_mem_count{0};
+std::atomic<uint64_t> g_game_mem_mask{0};
+std::atomic<uint64_t> g_game_mem_made{0}, g_game_mem_freed{0};
+std::vector<std::string> g_game_mem_roots;  // written before any image is registered
+
+inline uint64_t game_mem_bit(const void* isa) {
+    return 1ULL << ((static_cast<uint64_t>(reinterpret_cast<uintptr_t>(isa)) * kImpHashMul) >> 58);
+}
+inline size_t game_obj_body(const ObjcClass* cls) { return (cls->instance_size + 15) & ~size_t{15}; }
+
+// The trailer of an object in the game's memory; nullptr for any other object.
+inline GameObjTrailer* game_obj(const ObjcObject* obj) {
+    const uint64_t mask = g_game_mem_mask.load(std::memory_order_acquire);
+    if (mask == 0) return nullptr;
+    const void* const isa = obj->isa;
+    if (!(mask & game_mem_bit(isa))) return nullptr;
+    const uint32_t n = g_game_mem_count.load(std::memory_order_acquire);
+    for (uint32_t i = 0; i < n; ++i) {
+        const ObjcClass* const cls = g_game_mem_classes[i];
+        if (static_cast<const void*>(cls) != isa) continue;
+        auto* t = reinterpret_cast<GameObjTrailer*>(const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(obj)) +
+                                                    game_obj_body(cls));
+        return t->magic == (kGameObjMagic ^ reinterpret_cast<uintptr_t>(obj)) ? t : nullptr;
+    }
+    return nullptr;
+}
+}  // namespace
+
+void add_game_memory_root(const char* class_name) {
+    if (class_name) g_game_mem_roots.emplace_back(class_name);
+}
+
+void mark_game_memory_class(ObjcClass* cls) {
+    const uint32_t n = g_game_mem_count.load(std::memory_order_relaxed);
+    if (!cls || cls->game_memory || n >= kGameClassesMax) return;
+    cls->game_memory = true;
+    g_game_mem_classes[n] = cls;
+    g_game_mem_count.store(n + 1, std::memory_order_release);
+    g_game_mem_mask.fetch_or(game_mem_bit(cls), std::memory_order_release);
+}
+
 // --- Object life cycle of the game's classes (objc_runtime.hpp) ------------------------------------------------------
 namespace {
 // Off by default since 0.1.77: on in 0.1.74-0.1.76 it crashed Palworld (a guest -dealloc freed through the game's own
@@ -831,6 +887,8 @@ ObjcObject* alloc_object(ObjcClass* cls, size_t size_bytes) {
         cls_sz = sizeof(ObjcObject);
     }
     size_t body_sz = std::max<size_t>(std::max<size_t>(size_bytes, cls_sz), sizeof(ObjcObject));
+    // Such an instance made here ([super allocWithZone:] up to NSObject's) is an ordinary object: zeros where game_obj looks.
+    if (cls && cls->game_memory) body_sz = std::max(body_sz, game_obj_body(cls) + sizeof(GameObjTrailer));
     auto* raw = static_cast<uint8_t*>(std::calloc(1, sizeof(HostObjHeader) + body_sz));
     if (!raw) {
         MLR_LOGE(kTag, "calloc failed in alloc_object(body_sz=%zu)", body_sz);
@@ -854,7 +912,10 @@ bool is_valid_heap_objc_ptr(const void* p) {
     uintptr_t u = reinterpret_cast<uintptr_t>(p) & 0x00FFFFFFFFFFFFFFULL;
     return u >= 0x10000ULL && (u & 0x7ULL) == 0;
 }
+// An object in the game's memory has no header: an empty one, which no caller takes for one of ours.
+HostObjHeader g_no_header{};
 HostObjHeader* header_of(ObjcObject* obj) {
+    if (game_obj(obj)) return &g_no_header;
     return reinterpret_cast<HostObjHeader*>(reinterpret_cast<uint8_t*>(obj) - sizeof(HostObjHeader));
 }
 }  // namespace
@@ -921,6 +982,8 @@ const ObjcClass* object_class(const void* obj) {
 }
 
 namespace {
+void weak_clear_for(ObjcObject* obj);
+
 // Blocks are not host objects (no header in front): a heap block keeps its count in its flags. Until 0.3.8 objc_retain and
 // objc_release did nothing on one, so every block ARC code copied (objc_retainBlock ... objc_release) stayed for ever.
 bool is_malloc_block(const ObjcObject* obj) {
@@ -940,10 +1003,35 @@ void drop_associations(ObjcObject* obj) {
         if (a.owned) release_object(static_cast<ObjcObject*>(a.value));
     }
 }
+
+// The last reference of an object in the game's memory went: its -dealloc, which ends in objc_destructInstance and gives
+// the memory back. Nothing of the object may be read once that has run.
+void release_game_object(ObjcObject* obj, GameObjTrailer* t) {
+    if (t->refcount.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+    weak_clear_for(obj);
+    t->refcount.store(kDeallocatingCount, std::memory_order_relaxed);
+    count_object_freed(static_cast<ObjcClass*>(obj->isa));
+    g_lc_deallocs.fetch_add(1, std::memory_order_relaxed);
+    g_game_mem_freed.fetch_add(1, std::memory_order_relaxed);
+    static const SEL s_dealloc = register_selector("dealloc");
+    mlr_objc_msgSend(obj, s_dealloc);
+}
+
+// The reference count of an object of the runtime or of the game's memory; nullptr for anything else.
+std::atomic<int32_t>* count_of(ObjcObject* obj) {
+    if (!is_valid_heap_objc_ptr(obj)) return nullptr;
+    if (GameObjTrailer* const t = game_obj(obj)) return &t->refcount;
+    HostObjHeader* const hdr = header_of(obj);
+    return hdr->magic == kHostObjMagic ? &hdr->refcount : nullptr;
+}
 }  // namespace
 
 void retain_object(ObjcObject* obj) {
     if (!is_valid_heap_objc_ptr(obj)) return;
+    if (GameObjTrailer* const t = game_obj(obj)) {
+        t->refcount.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     auto* hdr = reinterpret_cast<HostObjHeader*>(reinterpret_cast<uint8_t*>(obj) - sizeof(HostObjHeader));
     if (hdr->magic == kHostObjMagic) {
         hdr->refcount.fetch_add(1, std::memory_order_relaxed);
@@ -953,12 +1041,11 @@ void retain_object(ObjcObject* obj) {
 }
 
 bool try_retain_object(ObjcObject* obj) {
-    if (!is_valid_heap_objc_ptr(obj)) return false;
-    auto* hdr = reinterpret_cast<HostObjHeader*>(reinterpret_cast<uint8_t*>(obj) - sizeof(HostObjHeader));
-    if (hdr->magic != kHostObjMagic) return false;
-    int32_t rc = hdr->refcount.load(std::memory_order_relaxed);
+    std::atomic<int32_t>* const count = count_of(obj);
+    if (!count) return false;
+    int32_t rc = count->load(std::memory_order_relaxed);
     while (rc > 0) {
-        if (hdr->refcount.compare_exchange_weak(rc, rc + 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+        if (count->compare_exchange_weak(rc, rc + 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
             return true;
         }
     }
@@ -967,10 +1054,8 @@ bool try_retain_object(ObjcObject* obj) {
 
 int64_t retain_count(const ObjcObject* obj) {
     if (!obj) return 0;
-    if (!is_valid_heap_objc_ptr(obj)) return 1;
-    const auto* hdr = reinterpret_cast<const HostObjHeader*>(reinterpret_cast<const uint8_t*>(obj) - sizeof(HostObjHeader));
-    if (hdr->magic == kHostObjMagic) {
-        const int32_t rc = hdr->refcount.load(std::memory_order_relaxed);
+    if (const std::atomic<int32_t>* const count = count_of(const_cast<ObjcObject*>(obj))) {
+        const int32_t rc = count->load(std::memory_order_relaxed);
         return rc > 0 ? rc : 1;
     }
     return 1;
@@ -1061,11 +1146,15 @@ void* weak_store(void** slot, void* value) {
     auto* nv = static_cast<ObjcObject*>(value);
     std::lock_guard lock(g_weak_mtx);
     auto* old = static_cast<ObjcObject*>(*slot);
-    if (old && host_object(old)) weak_unregister_locked(old, slot);
+    if (old && count_of(old)) weak_unregister_locked(old, slot);
     // An object already on its way out is stored as nil, as objc4 does for a deallocating object.
-    if (nv && host_object(nv) && header_of(nv)->refcount.load(std::memory_order_acquire) <= 0) nv = nullptr;
+    const std::atomic<int32_t>* const count = nv ? count_of(nv) : nullptr;
+    if (count) {
+        const int32_t n = count->load(std::memory_order_acquire);
+        if (n <= 0 || n >= kDeallocatingCount / 2) nv = nullptr;
+    }
     *slot = nv;
-    if (nv && host_object(nv)) weak_register_locked(nv, slot);
+    if (nv && count) weak_register_locked(nv, slot);
     return nv;
 }
 
@@ -1074,8 +1163,9 @@ void* weak_load_retained(void** slot) {
     std::lock_guard lock(g_weak_mtx);
     auto* obj = static_cast<ObjcObject*>(*slot);
     if (!obj) return nullptr;
-    if (!host_object(obj)) return obj;
-    auto& rc = header_of(obj)->refcount;
+    std::atomic<int32_t>* const count = count_of(obj);
+    if (!count) return obj;
+    auto& rc = *count;
     int32_t n = rc.load(std::memory_order_acquire);
     while (n > 0 && !rc.compare_exchange_weak(n, n + 1, std::memory_order_acq_rel)) {}
     return n <= 0 ? nullptr : obj;
@@ -1093,6 +1183,10 @@ void weak_move(void** dst, void** src) {  // objc_moveWeak: dst takes src's obje
 
 void release_object(ObjcObject* obj) {
     if (!is_valid_heap_objc_ptr(obj)) return;
+    if (GameObjTrailer* const t = game_obj(obj)) {
+        release_game_object(obj, t);
+        return;
+    }
     auto* hdr = reinterpret_cast<HostObjHeader*>(reinterpret_cast<uint8_t*>(obj) - sizeof(HostObjHeader));
     if (hdr->magic == kHostObjMagic) {
         if (hdr->refcount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
@@ -1127,7 +1221,7 @@ void release_object(ObjcObject* obj) {
 
 void set_object_dtor(ObjcObject* obj, void (*dtor)(ObjcObject*)) {
     if (!is_valid_heap_objc_ptr(obj)) return;
-    auto* hdr = reinterpret_cast<HostObjHeader*>(reinterpret_cast<uint8_t*>(obj) - sizeof(HostObjHeader));
+    HostObjHeader* const hdr = header_of(obj);
     if (hdr->magic == kHostObjMagic) hdr->dtor = dtor;
 }
 
@@ -1450,6 +1544,14 @@ namespace {
 // `ra`: where the call came from (the game's code for objc_autorelease and -autorelease, ours otherwise).
 ObjcObject* autorelease_from(ObjcObject* obj, const void* ra) {
     if (!is_valid_heap_objc_ptr(obj)) return obj;
+    if (game_obj(obj)) {
+        if (!autorelease_enabled()) return obj;
+        PoolTls& t = pool_tls();
+        t.objs.push_back(obj);
+        count_event(kStArAdded, g_ar_added);
+        if (t.depth == 0) count_event(kStArNoPool, g_ar_no_pool);
+        return obj;
+    }
     auto* hdr = reinterpret_cast<HostObjHeader*>(reinterpret_cast<uint8_t*>(obj) - sizeof(HostObjHeader));
     if (hdr->magic != kHostObjMagic) {
         if (is_malloc_block(obj) && autorelease_enabled()) pool_tls().objs.push_back(obj);
@@ -1597,7 +1699,8 @@ constexpr uint32_t kArcReturnMarker = 0xAA1D03FD;  // mov x29, x29
 ObjcObject* autorelease_return_value(ObjcObject* obj, const void* ra) {
     if (!is_valid_heap_objc_ptr(obj)) return obj;
     HostObjHeader* hdr = header_of(obj);
-    if (hdr->magic != kHostObjMagic) return obj;  // constant / static object: autorelease_object ignores it too
+    // Constant / static object: autorelease_object ignores it too. One in the game's memory goes to the pool.
+    if (hdr->magic != kHostObjMagic) return game_obj(obj) ? autorelease_object(obj) : obj;
     ObjcClass* cls = hdr->cls;
     if (!cls || !cls->pool_managed.load(std::memory_order_relaxed) || !autorelease_enabled()) {
         stat_add(kStRvNotManaged);
@@ -1750,10 +1853,13 @@ void log_object_stats(double secs, uint64_t frames) {
              static_cast<unsigned long long>(added - released), ckpt.c_str(),
              by_ignored.empty() ? " none" : by_ignored.c_str());
     MLR_LOGI(kTag, "ObjC object life cycle (game classes, whole run): %s | .cxx_construct %llu, -dealloc %llu, "
-             ".cxx_destruct %llu", object_lifecycle() ? "on" : "OFF (machlator_no_objc_lifecycle)",
+             ".cxx_destruct %llu | objects in the game's own memory: %llu made, %llu freed by their -dealloc",
+             object_lifecycle() ? "on" : "off",
              static_cast<unsigned long long>(g_lc_constructed.load(std::memory_order_relaxed)),
              static_cast<unsigned long long>(g_lc_deallocs.load(std::memory_order_relaxed)),
-             static_cast<unsigned long long>(g_lc_destructed.load(std::memory_order_relaxed)));
+             static_cast<unsigned long long>(g_lc_destructed.load(std::memory_order_relaxed)),
+             static_cast<unsigned long long>(g_game_mem_made.load(std::memory_order_relaxed)),
+             static_cast<unsigned long long>(g_game_mem_freed.load(std::memory_order_relaxed)));
     if (g_frame_pools.load(std::memory_order_relaxed)) {
         MLR_LOGI(kTag, "Frame autorelease pools (whole run): renewed %llu, objects released %llu, renewals waiting for "
                  "a pool of the game %llu, closed with a pool of the game %llu",
@@ -2191,10 +2297,10 @@ ObjcObject* ns_alloc_with_zone(ObjcClass* cls, SEL, void*) {
     return alloc_object(norm, norm ? norm->instance_size : sizeof(ObjcObject));
 }
 // NSObject +alloc: with the object life cycle on, a game class that overrides +allocWithZone: gets it (objc4
-// _objc_rootAlloc -> [cls allocWithZone:nil] for a class with custom AWZ).
+// _objc_rootAlloc -> [cls allocWithZone:nil] for a class with custom AWZ). A class of add_game_memory_root always does.
 ObjcObject* ns_alloc(ObjcClass* cls, SEL) {
     ObjcClass* norm = normalize_class(cls);
-    if (norm && norm->custom_alloc_with_zone && g_lifecycle.load(std::memory_order_relaxed)) {
+    if (norm && norm->custom_alloc_with_zone && (norm->game_memory || g_lifecycle.load(std::memory_order_relaxed))) {
         static const SEL s_awz = register_selector("allocWithZone:");
         return static_cast<ObjcObject*>(mlr_objc_msgSend(cls, s_awz, nullptr));
     }
@@ -2202,7 +2308,8 @@ ObjcObject* ns_alloc(ObjcClass* cls, SEL) {
 }
 // objc_alloc / objc_opt_new: a game class with its own +alloc gets the message (objc4 callAlloc with custom AWZ).
 bool sends_alloc(ObjcClass* norm) {
-    return norm && (norm->custom_alloc || norm->custom_alloc_with_zone) && g_lifecycle.load(std::memory_order_relaxed);
+    return norm && (norm->custom_alloc || norm->custom_alloc_with_zone) &&
+           (norm->game_memory || g_lifecycle.load(std::memory_order_relaxed));
 }
 ObjcObject* ns_init(ObjcObject* self, SEL) { return self; }
 // +new is +alloc then -init sent to the instance: a class's own -init (MTLRenderPassDescriptor's makes its attachment
@@ -2443,17 +2550,39 @@ bool rt_class_addMethod(ObjcClass* cls, SEL sel, IMP imp, const char* types) {
 }
 size_t rt_class_getInstanceSize(ObjcClass* cls) {
     const ObjcClass* c = cls ? normalize_class(cls) : nullptr;
+    if (c && c->game_memory) return game_obj_body(c) + sizeof(GameObjTrailer);  // the runtime's record goes behind it
     return c ? c->instance_size : 0;
 }
 // objc_constructInstance / objc_destructInstance: the caller owns the memory (UE4 placement-constructs ObjC objects in
 // its own allocations); the runtime only sets the isa. Associated objects of such an instance are not cleared.
 void* rt_objc_constructInstance(ObjcClass* cls, void* bytes) {
     if (!cls || !bytes) return nullptr;
+    if (ObjcClass* const norm = normalize_class(cls); norm && norm->game_memory) {
+        auto* const obj = static_cast<ObjcObject*>(bytes);
+        auto* const t = reinterpret_cast<GameObjTrailer*>(static_cast<uint8_t*>(bytes) + game_obj_body(norm));
+        obj->isa = norm;
+        t->refcount.store(1, std::memory_order_relaxed);
+        t->flags.store(0, std::memory_order_relaxed);
+        t->magic = kGameObjMagic ^ reinterpret_cast<uintptr_t>(obj);
+        count_object_created(norm);
+        g_game_mem_made.fetch_add(1, std::memory_order_relaxed);
+        if (norm->cxx_construct_in_chain) run_cxx_constructors(obj, norm);
+        return obj;
+    }
     static_cast<ObjcObject*>(bytes)->isa = cls;
     remember_guest_isa(bytes, cls);  // the game owns this memory: no header, so keep the class it was given
     return bytes;
 }
-void* rt_objc_destructInstance(void* obj) { return obj; }
+void* rt_objc_destructInstance(void* p) {
+    auto* const obj = static_cast<ObjcObject*>(p);
+    if (!is_valid_heap_objc_ptr(obj)) return p;
+    if (GameObjTrailer* const t = game_obj(obj)) {
+        run_cxx_destructors(obj, static_cast<ObjcClass*>(obj->isa));
+        if (t->flags.load(std::memory_order_acquire) & kHdrAssoc) drop_associations(obj);
+        t->magic = 0;  // the caller gives the memory away next: a late release of this address does nothing
+    }
+    return p;
+}
 ObjcClass* rt_object_getClass(void* obj) {
     if (!obj || !is_valid_heap_objc_ptr(obj)) return nullptr;
     return static_cast<ObjcObject*>(obj)->isa;
@@ -2461,6 +2590,8 @@ ObjcClass* rt_object_getClass(void* obj) {
 ObjcClass* rt_object_setClass(void* obj, ObjcClass* cls) {
     if (!obj || !is_valid_heap_objc_ptr(obj)) return nullptr;
     ObjcClass* old = static_cast<ObjcObject*>(obj)->isa;
+    // Unreal sets the class objc_constructInstance has just set, for every object it makes: no reason to drop the cache.
+    if (normalize_class(old) == normalize_class(cls) && game_obj(static_cast<ObjcObject*>(obj))) return old;
     static_cast<ObjcObject*>(obj)->isa = cls;
     remember_guest_isa(obj, cls);
     imp_cache_invalidate();  // the cache is keyed by isa: an isa swap to a class with other methods must not hit
@@ -2512,8 +2643,12 @@ void rt_objc_setAssociatedObject(void* obj, const void* key, void* value, uintpt
             old = slot;
             slot = {value, owned};
             auto* o = static_cast<ObjcObject*>(obj);
-            if (is_valid_heap_objc_ptr(o) && header_of(o)->magic == kHostObjMagic) {
-                header_of(o)->flags.fetch_or(kHdrAssoc, std::memory_order_release);
+            if (is_valid_heap_objc_ptr(o)) {
+                if (GameObjTrailer* const t = game_obj(o)) {
+                    t->flags.fetch_or(kHdrAssoc, std::memory_order_release);
+                } else if (header_of(o)->magic == kHostObjMagic) {
+                    header_of(o)->flags.fetch_or(kHdrAssoc, std::memory_order_release);
+                }
             }
         } else if (auto it = g_assoc_objects.find(obj); it != g_assoc_objects.end()) {
             if (auto k = it->second.find(key); k != it->second.end()) {
@@ -2842,7 +2977,7 @@ void register_macho_objc_metadata(const loader::LoadedImage& img) {
     }
     // Whether an instance needs the object life cycle (constructors at +alloc, -dealloc and destructors at the last
     // release): any class from it up to the root has one of them. Superclasses of other images are linked already.
-    size_t with_lifecycle = 0, with_custom_alloc = 0, with_ctor = 0;
+    size_t with_lifecycle = 0, with_custom_alloc = 0, with_ctor = 0, in_game_memory = 0;
     for (const auto& pc : pending) {
         bool any = false, ctor = false;
         for (const ObjcClass* c = pc.host; c; c = c->superclass) {
@@ -2854,22 +2989,28 @@ void register_macho_objc_metadata(const loader::LoadedImage& img) {
         with_lifecycle += any ? 1 : 0;
         with_ctor += ctor ? 1 : 0;
         // Class methods of the game's classes in the chain (host classes below never count: their +alloc is ours).
-        bool alloc = false, awz = false;
+        bool alloc = false, awz = false, game_root = false;
         {
             std::lock_guard lock(g_objc_mtx);
             for (const ObjcClass* c = pc.host; c && c != g_ns_object_class; c = c->superclass) {
                 if (!c->isa || !c->from_game) continue;
                 alloc = alloc || c->isa->methods.count("alloc") != 0;
                 awz = awz || c->isa->methods.count("allocWithZone:") != 0;
+                for (const std::string& r : g_game_mem_roots) game_root = game_root || (c->name && r == c->name);
             }
         }
         pc.host->custom_alloc = alloc;
         pc.host->custom_alloc_with_zone = awz;
         with_custom_alloc += (alloc || awz) ? 1 : 0;
+        if (game_root && (alloc || awz)) {
+            mark_game_memory_class(pc.host);
+            in_game_memory += pc.host->game_memory ? 1 : 0;
+        }
     }
     MLR_LOGI(kTag, "Guest classes with .cxx_construct / .cxx_destruct / -dealloc in their chain: %zu of %zu (constructors "
-             "run at +alloc: %zu), with their own +alloc / +allocWithZone: %zu (object life cycle %s)", with_lifecycle,
-             pending.size(), with_ctor, with_custom_alloc, object_lifecycle() ? "on" : "off");
+             "run at +alloc: %zu), with their own +alloc / +allocWithZone: %zu, of them in the game's own memory, with "
+             "their -dealloc: %zu (object life cycle of the others %s)", with_lifecycle, pending.size(), with_ctor,
+             with_custom_alloc, in_game_memory, object_lifecycle() ? "on" : "off");
     // Pass 2b: categories (__objc_catlist), after every class of the image is known. Lies of P (UE4) adds methods to
     // host classes this way (NSThread +gameThread / -isGameThread, NSWindow, NSApplication, NSString helpers), and to
     // its own classes. category_t: name, cls, instanceMethods, classMethods, protocols, instanceProperties. cls is a

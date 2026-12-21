@@ -555,8 +555,12 @@ std::atomic<uint64_t> g_last_logged_shader_total{0};
 
 // 65536 since 0.1.38: the open world keeps > 15000 textures live (8192 overflowed ~100 s into the game: ids past the
 // table wrapped onto other slots / texture-buffer entries, then a GPU fault). Must match kBindlessTextureSlots in
-// air_lower.hpp.
+// air_lower.hpp. Images only since 2026-12-20; texture buffers: g_tbuf_slots.
 constexpr uint32_t kMaxBindlessTextures = 65536;
+constexpr uint64_t kTexIdBase = 0x10000001ULL;  // air_lower.hpp kTexGpuIdBase
+// Slots of the texture-buffer tables (metal_shaders.hpp texture_buffer_slots(); set in ensure_bindless_infra).
+uint32_t g_tbuf_slots = kMaxTexBufSlots;
+inline bool is_tbuf_id(uint64_t gpu_id) { return gpu_id - kTexIdBase - kTexBufHandleBit < kTexBufHandleBit; }
 constexpr uint32_t kMaxBindlessSamplers = 1024;
 constexpr VkDeviceSize kArgsRingBytes = 16ULL * 1024 * 1024;
 
@@ -568,7 +572,7 @@ vk::VkAllocatedBuffer g_null_buf{};
 uint64_t g_null_bda = 0;
 
 // Texture buffers (MTLTextureTypeTextureBuffer) have no VkImage: translated shaders read/write/atomically
-// update the backing MTLBuffer memory through BDA. This table, indexed by bindless texture slot, holds
+// update the backing MTLBuffer memory through BDA. This table, indexed by texture-buffer slot (g_tbuf_slots), holds
 // {u64 address, u32 element count, u32 meta = bytes_per_element | kind << 8} (air_lower.hpp kTexBufKind*).
 // Its address is push-constant member 4.
 struct TexBufEntry {
@@ -638,6 +642,12 @@ SamplerDiag* sampler_diag_locked(uint64_t gpu_id) {
 // set_dispatch_guard: written before the game starts, read by the recording threads.
 uint8_t g_dispatch_guard_hash[6] = {};
 DispatchGuardFn g_dispatch_guard_fn = nullptr;
+std::atomic<bool> g_skip_copy_waits{false};      // skip_texture_copy_waits (copy_wait.hpp)
+// spare_left_out_bakes (bake_skip.hpp), and what it did in this run: canvases made smaller and passes into them, compression
+// draws recorded with their count in memory, and those that were spared.
+std::atomic<bool> g_spare_bakes{false};
+std::atomic<uint64_t> g_stat_bake_canvases{0}, g_stat_bake_canvas_passes{0}, g_stat_bake_draws{0}, g_stat_bake_spared{0};
+std::atomic<uint64_t> g_working_set_answer{0};   // set_working_set_answer: what dev_max_working_set says, 0 = its own
 // set_split_pass: written before the game starts (width 0 = none); the history is the recording threads' (its mutex).
 SplitPass g_split_pass{};
 std::mutex g_split_mtx;

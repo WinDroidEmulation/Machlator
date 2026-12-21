@@ -29,6 +29,7 @@
 #include "../../graphics/vulkan/perf_hint.hpp"
 #include "../../objc/objc_runtime.hpp"
 #include "../../frameworks/darwin_compat_shims.hpp"
+#include "unreal_config_dirs.hpp"
 
 namespace machlator::engines::unreal {
 namespace {
@@ -245,7 +246,8 @@ void log_preferences_settings() {
 // Console variables for an A/B test (2026-12-07, Palworld: the player is not drawn): the game's shipping build takes
 // no -ExecCmds, -DPCVars or -ini: switches (none of those strings is in the binary), but it applies [SystemSettings] of
 // its saved Engine.ini (<HOME>/Library/Application Support/Epic/<project>/Saved/Config/Mac/Engine.ini, the runtime's
-// own folder for the game, never a file of the game). The lines of <log dir>/machlator_ue_cvars.txt ("r.ForceLOD=0" or
+// own folder for the game, never a file of the game; a UE 4 game's under Library/Preferences: unreal_config_dirs.hpp).
+// The lines of <log dir>/machlator_ue_cvars.txt ("r.ForceLOD=0" or
 // "r.ForceLOD 0"; '#' comments) are put under [SystemSettings] there at every start; the lines put there last time are
 // taken out first (their list: Engine.ini.mlr_cvars), so deleting the file undoes the test. The first original is kept
 // as Engine.ini.mlr_bak. Path from MACHLATOR_UE_CVARS (the runner sets it).
@@ -300,33 +302,8 @@ void apply_user_cvars() {
         for (std::string l; std::getline(in, l);) take(l, "the game's settings", true);
     }
     if (!src) src = "the game's settings";
-    // The saved config folder: Epic/<project>/Saved (the engine's default), or a game's own
-    // <company>/<project>[/<store>]/Saved (Frostpunk 2: 11bitstudios/Frostpunk2/MacSteam/Saved; up to 0.2.38 only
-    // Epic/ was looked at, and the file was never applied to it). Up to three levels under Application Support.
     const std::string support = std::string(home) + "/Library/Application Support";
-    std::vector<std::string> dirs;
-    std::function<void(const std::string&, int)> walk = [&](const std::string& at, int depth) {
-        struct stat st{};
-        const std::string cfg = at + "/Saved/Config/Mac";
-        if (depth > 0 && ::stat(cfg.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
-            dirs.push_back(cfg);
-            return;
-        }
-        if (depth >= 3) return;
-        DIR* d = opendir(at.c_str());
-        if (!d) return;
-        std::vector<std::string> subs;
-        while (dirent* e = readdir(d)) {
-            if (e->d_name[0] == '.' || std::strcmp(e->d_name, "Unreal Engine") == 0) continue;
-            subs.emplace_back(e->d_name);
-        }
-        closedir(d);
-        for (const auto& s : subs) {
-            const std::string p = at + "/" + s;
-            if (::stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) walk(p, depth + 1);
-        }
-    };
-    walk(support, 0);
+    std::vector<ConfigDir> dirs = saved_config_dirs(home);
     if (dirs.empty() && !wanted.empty()) {
         // A first start: the engine makes the folder when it first saves its settings. Unreal 5's default one,
         // Epic/<project>/Saved/Config/Mac (<project>: the one folder beside Engine under Contents/UE), is made now so
@@ -344,18 +321,17 @@ void apply_user_cvars() {
             const std::string cfg = support + "/Epic/" + projects[0] + "/Saved/Config/Mac";
             fs::create_directories(cfg, ec);
             if (!ec) {
-                dirs.push_back(cfg);
+                dirs.push_back({cfg, "Epic/" + projects[0]});
                 MLR_LOGI(kTag, "UE cvars: no saved config folder yet; made Unreal's default one, Epic/%s/Saved/Config/Mac",
                          projects[0].c_str());
             }
         }
     }
     if (dirs.empty()) {
-        if (!wanted.empty()) MLR_LOGW(kTag, "UE cvars: no saved config folder yet (under %s): start the game once, then again", support.c_str());
+        if (!wanted.empty()) MLR_LOGW(kTag, "UE cvars: no saved config folder yet (under %s/Library): start the game once, then again", home);
         return;
     }
-    for (const auto& dir : dirs) {
-        const std::string p = dir.substr(support.size() + 1, dir.size() - support.size() - 1 - std::strlen("/Saved/Config/Mac"));
+    for (const auto& [dir, p] : dirs) {
         struct stat st{};
         const std::string ini = dir + "/Engine.ini", list = ini + ".mlr_cvars";
         std::vector<std::string> ours, lines;
@@ -482,7 +458,15 @@ public:
             MLR_LOGI(kTag, "Frame autorelease pools: on (renewed after each presentDrawable:, nested in the "
                      "game's pools)");
         } else {
-            MLR_LOGW(kTag, "Frame autorelease pools: off (machlator_no_objc_lifecycle exists)");
+            MLR_LOGI(kTag, "Frame autorelease pools: off (they come with the object life cycle, which is off)");
+        }
+        // The engine's Metal objects live in memory of its own allocator, and the -dealloc of one of them
+        // (FMetalDeferredStats) counts the memory of freed textures down for the texture streamer.
+        if (const char* v = std::getenv("MACHLATOR_ENGINE_OBJECTS"); v && std::strcmp(v, "0") == 0) {
+            MLR_LOGW(kTag, "The engine's own Objective-C objects are not freed (MACHLATOR_ENGINE_OBJECTS=0): its texture "
+                     "streamer counts freed textures as taken");
+        } else {
+            objc::add_game_memory_root("FApplePlatformObject");
         }
         // ADPF: Unreal builds a frame on GameThread, "RenderThread N" and RHIThread. The core's list has GameThread and
         // the committing thread (the RHI thread); without this the render thread got no hint.

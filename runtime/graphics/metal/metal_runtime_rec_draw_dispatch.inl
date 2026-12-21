@@ -11,6 +11,9 @@
 void draw_breadcrumb_locked(MlrMTLRenderCommandEncoder* enc, const char* kind, uint64_t count, uint64_t inst,
                             int64_t base_vertex, uint64_t first, const MlrMTLBuffer* ib, uint64_t ib_off,
                             uint32_t ib_type_bytes, uint64_t indirect_addr = 0) {
+    if (__builtin_expect(trail::g_on, 0)) {
+        trail::mark_locked(enc, kind, count, inst, first, base_vertex, ib, ib_off, ib_type_bytes, indirect_addr);
+    }
     if (!g_draw_bc_on || !enc->cmd_buf || !bc_wanted(enc->cmd_buf)) return;
     const PFN_vkCmdWriteBufferMarkerAMD mark = g_vk->write_buffer_marker();
     if (!mark && !g_draw_bc_record_only) return;  // Mali: records without the GPU marker (g_draw_bc_record_only)
@@ -296,6 +299,29 @@ void draw_bounds_check(const MlrMTLRenderCommandEncoder* enc, uint64_t prim, uin
     }
 }
 
+bool skip_empty_indirect();
+
+// A draw into a compression target (bake_skip.hpp), recorded with its vertex count in memory: blit_buf_to_tex makes it 0 if
+// the texture turns out to go without the level. False: draw as always.
+bool draw_spareable_locked(MlrMTLRenderCommandEncoder* enc, uint64_t vcount, uint64_t inst_count, uint64_t vstart,
+                           uint64_t base_inst) {
+    if (!enc->bake_image || enc->rec != enc->cmd_buf || base_inst != 0) return false;
+    const VkDrawIndirectCommand args{static_cast<uint32_t>(vcount), static_cast<uint32_t>(inst_count),
+                                     static_cast<uint32_t>(vstart), 0};
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceSize off = 0;
+    uint8_t* host = nullptr;
+    if (!alloc_args_ring(enc->rec, enc->cmd_buf, &args, sizeof(args), &buf, &off, &host) || !host) return false;
+    if (skip_empty_indirect()) {
+        vkCmdDrawIndirectCount(enc->rec->cmd, buf, off, buf, off, 1, sizeof(args));
+    } else {
+        vkCmdDrawIndirect(enc->rec->cmd, buf, off, 1, sizeof(args));
+    }
+    enc->cmd_buf->scratch_draws.drawn(enc->bake_image, enc->bake_level, reinterpret_cast<uint32_t*>(host));
+    g_stat_bake_draws.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
 void enc_draw_primitives_impl(
     MlrMTLRenderCommandEncoder* enc,
     uint64_t prim,
@@ -328,9 +354,11 @@ void enc_draw_primitives_impl(
         apply_raster_state_locked(enc);
         bind_vertex_buffers_locked(enc);
         if (enc->dp_pass) frame_probe::dp_draw_begin(enc, "draw", vcount * std::max<uint64_t>(1, inst_count));
-        vkCmdDraw(enc->rec->cmd, static_cast<uint32_t>(vcount),
-                  static_cast<uint32_t>(std::max<uint64_t>(1, inst_count)),
-                  static_cast<uint32_t>(vstart), static_cast<uint32_t>(base_inst));
+        if (!draw_spareable_locked(enc, vcount, inst_count, vstart, base_inst)) {
+            vkCmdDraw(enc->rec->cmd, static_cast<uint32_t>(vcount),
+                      static_cast<uint32_t>(std::max<uint64_t>(1, inst_count)),
+                      static_cast<uint32_t>(vstart), static_cast<uint32_t>(base_inst));
+        }
         frame_probe::dp_draw_end(enc);
         draw_breadcrumb_locked(enc, "draw", vcount, std::max<uint64_t>(1, inst_count), 0, vstart, nullptr, 0, 0);
     }
@@ -680,15 +708,27 @@ void enc_draw_indexed_impl(
 // GPU 3 s on "0 indices x 4294967295 instances" of a shader without loops. The first word of the arguments is the
 // vertex / index count, so it is given as the draw count too, with at most one draw: 0 vertices = no draw at all, any
 // other count = the one draw as before. Our own counts of 0 never get here (direct draws leave them out on the CPU).
-// MACHLATOR_INDIRECT_PLAIN=1: the plain indirect draw, as up to 0.4.94 (to compare).
+// 0.4.95 to 0.5.28 did so for every game. Since 0.5.29 only where an engine module asks for it
+// (leave_out_empty_indirect_draws): Resident Evil Village ran for up to 14 minutes with plain indirect draws and lost
+// the GPU in an indexed indirect draw in every run with the counted ones that reached its world, with the same driver
+// file; whether the counted draw is the cause is not proven, but nobody else is known to need it.
+// MACHLATOR_INDIRECT_COUNT=1: counted for this game too; MACHLATOR_INDIRECT_PLAIN=1: plain for every game.
+std::atomic<bool> g_leave_out_empty_indirect{false};
+
 bool skip_empty_indirect() {
     static const bool s_on = [] {
-        const char* v = std::getenv("MACHLATOR_INDIRECT_PLAIN");
-        const bool plain = v && v[0] == '1';
-        const bool on = !plain && g_vk->is_mesa_turnip() && g_vk->has_draw_indirect_count();
+        const auto set = [](const char* name) {
+            const char* v = std::getenv(name);
+            return v && v[0] == '1';
+        };
+        const bool plain = set("MACHLATOR_INDIRECT_PLAIN");
+        const bool asked = g_leave_out_empty_indirect.load(std::memory_order_acquire) || set("MACHLATOR_INDIRECT_COUNT");
+        const bool on = asked && !plain && g_vk->is_mesa_turnip() && g_vk->has_draw_indirect_count();
         MLR_LOGI(kTag, "Indirect draws without vertices: %s",
                  on ? "left out by the GPU (the vertex count is the draw count)"
-                 : plain ? "drawn as they are (MACHLATOR_INDIRECT_PLAIN=1)" : "drawn as they are (not Turnip, or no drawIndirectCount)");
+                 : plain ? "drawn as they are (MACHLATOR_INDIRECT_PLAIN=1)"
+                 : !asked ? "drawn as they are (the usual way; MACHLATOR_INDIRECT_COUNT=1 leaves them out)"
+                          : "drawn as they are (not Turnip, or no drawIndirectCount)");
         return on;
     }();
     return s_on;
@@ -1231,6 +1271,7 @@ void* make_compute_encoder(MlrMTLCommandBuffer* cb, uint64_t dispatch_type) {
     enc->barrier_due = true;  // the object is calloc'ed
     hot_add(dispatch_type == 1 ? kHotComputeEncConcurrent : kHotComputeEncSerial);
     if (cb) ++cb->enc_since_rp;  // render pass statistics
+    note_other_work(cb);
     return adopt_cb_transient(cb, enc);
 }
 void* cb_compute_encoder(MlrMTLCommandBuffer* cb, objc::SEL) { return make_compute_encoder(cb, 0); }
@@ -1728,16 +1769,15 @@ std::vector<BcRes> cenc_bc_resources(const MlrMTLComputeCommandEncoder* enc) {
     }
     if (g_tbuf_table.mapped) {
         for (uint32_t i = 0; i < 64; ++i) {
-            const uint32_t id = enc->cs_args.textures[i];
-            if (id < 0x10000001u || id - 0x10000001u >= kMaxBindlessTextures) continue;
+            const uint32_t slot = enc->cs_args.textures[i] - kTexBufHandleBit;  // the args hold slots, not ids
+            if (slot >= g_tbuf_slots) continue;
             TexBufEntry e{};
-            std::memcpy(&e, static_cast<const uint8_t*>(g_tbuf_table.mapped) + sizeof(TexBufEntry) * (id - 0x10000001u),
-                        sizeof(e));
+            std::memcpy(&e, static_cast<const uint8_t*>(g_tbuf_table.mapped) + sizeof(TexBufEntry) * slot, sizeof(e));
             if (!e.addr) continue;
             BcRes r;
             r.kind = 't';
             r.idx = static_cast<uint8_t>(i);
-            r.tex_id = id;
+            r.tex_id = static_cast<uint32_t>(kTexIdBase) + kTexBufHandleBit + slot;
             r.elems = e.elems;
             r.bpp = e.meta & 0xFF;
             r.base = r.addr = e.addr;

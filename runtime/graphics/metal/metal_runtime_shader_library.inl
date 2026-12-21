@@ -803,6 +803,10 @@ MTLSizeAndAlign dev_heap_size_and_align(MlrMTLDevice*, objc::SEL, uint64_t len) 
 // heapTextureSizeAndAlignWithDescriptor: the game also sizes texture READBACK buffers with it. A fixed 64 KiB
 // answer made copyFromTexture:toBuffer: of a 456x256 RGBA8 texture (466944 bytes) overflow its 65536-byte buffer
 // (0.1.13 logs: "destination too small", copy skipped). Report the real footprint of all mips/slices.
+// Under the texture size limit (texture_mip_skip) too: all the game's levels, also those the image goes without, as on a
+// Mac. The game brings those levels in all the same, and may size the memory it unpacks them into with this answer:
+// Death Stranding wrote a whole 1024x1024 texture into room for its 512x512 levels and died with every limit (log
+// 20261220_081411, memcpy past the end of the block on its file thread). The image still takes only its own levels' memory.
 MTLSizeAndAlign heap_tex_texel_size_and_align(const MlrMTLTextureDescriptor* d);
 // With the Debug switch "Textures in the game's heap memory" (heapmem::g_tex_place) a placement heap's texture is bound
 // in the heap at the game's offset, so the game must reserve what the image really takes: the answer is the larger of
@@ -865,7 +869,7 @@ MTLSizeAndAlign heap_tex_texel_size_and_align(const MlrMTLTextureDescriptor* d) 
     const uint64_t samples = std::max<uint64_t>(1, d->sample_count);
     const uint32_t mips = static_cast<uint32_t>(std::clamp<uint64_t>(d->mipmap_level_count, 1, 16));
     uint64_t total = 0;
-    for (uint32_t m = texture_mip_skip(d); m < mips; ++m) {
+    for (uint32_t m = 0; m < mips; ++m) {
         const uint64_t w = std::max<uint64_t>(1, d->width >> m);
         const uint64_t h = std::max<uint64_t>(1, d->height >> m);
         const uint64_t dz = is_3d ? std::max<uint64_t>(1, d->depth >> m) : 1;

@@ -2767,6 +2767,7 @@ struct GCControllerObj : objc::ObjcObject {
     GCGamepadObj* gamepad;
     int64_t player_index;
     void* handler_queue;
+    void* paused_handler;  // -controllerPausedHandler, Block_copy'd: void (^)(GCController*), on a press of the menu button
 };
 
 std::mutex g_gp_mtx;
@@ -2892,6 +2893,7 @@ using GcButtonFn = void (*)(void*, void*, float, bool);
 using GcAxisFn = void (*)(void*, void*, float);
 using GcPadFn = void (*)(void*, void*, float, float);
 using GcGamepadFn = void (*)(void*, void*, void*);
+using GcPausedFn = void (*)(void*, void*);  // GCControllerPausedHandler void (^)(GCController*)
 
 void gc_set_handler(void** slot, void* block, const char* what, const char* elem, bool whole_pad = false) {
     if (block) g_gc_handlers_set.store(true, std::memory_order_release);
@@ -3047,6 +3049,12 @@ void pump_virtual_gamepad() {
     GCGamepadObj* gp = g_vctrl->gamepad;
     for (int s = 0; s < kSlotPadBase; ++s) {
         if (nv[s] != ov[s]) gc_fire_button(gp->buttons[s], ov[s], nv[s]);
+    }
+    // macOS calls -controllerPausedHandler as the menu button goes down, besides the button's own handlers. Baldur's
+    // Gate 3 (issue 114) takes its Start from there only: up to 0.5.44 the block was dropped and Start did nothing.
+    if (nv[kSlotMenu] > kAnalogPressedThreshold && ov[kSlotMenu] <= kAnalogPressedThreshold) {
+        void* blk = __atomic_load_n(&g_vctrl->paused_handler, __ATOMIC_ACQUIRE);
+        if (auto fn = reinterpret_cast<GcPausedFn>(gc_block_invoke(blk))) fn(blk, g_vctrl);
     }
     for (int p = 0; p < 3; ++p) {
         GCElementObj* pad = gp->pads[p];
@@ -3730,9 +3738,14 @@ void register_virtual_game_controller() {
         if (c) c->handler_queue = q;
         if (q) MLR_LOGW(kTag, "GameController: custom handlerQueue %p ignored, handlers run on the main run loop", q);
     }));
-    // macOS 10.9's way to hear of the pause button; the menu button reports it here like any other.
-    objc::register_method(cls_ctrl, "setControllerPausedHandler:", reinterpret_cast<IMP>(+[](GCControllerObj*, objc::SEL, void*) {}));
-    objc::register_method(cls_ctrl, "controllerPausedHandler", reinterpret_cast<IMP>(+[](GCControllerObj*, objc::SEL) -> void* { return nullptr; }));
+    // macOS 10.9's way to hear of the pause button, still called on a press of the menu button (pump_virtual_gamepad),
+    // as well as the button's own handlers. Up to 0.5.44 the block was dropped: Baldur's Gate 3's Start did nothing.
+    objc::register_method(cls_ctrl, "setControllerPausedHandler:", reinterpret_cast<IMP>(+[](GCControllerObj* c, objc::SEL, void* blk) {
+        if (c) gc_set_handler(&c->paused_handler, blk, "controllerPausedHandler", "controller", true);
+    }));
+    objc::register_method(cls_ctrl, "controllerPausedHandler", reinterpret_cast<IMP>(+[](GCControllerObj* c, objc::SEL) -> void* {
+        return c ? __atomic_load_n(&c->paused_handler, __ATOMIC_ACQUIRE) : nullptr;
+    }));
     for (const char* nil_sel : {"haptics", "light", "motion", "battery"}) {
         objc::register_method(cls_ctrl, nil_sel, reinterpret_cast<IMP>(+[](GCControllerObj*, objc::SEL) -> void* { return nullptr; }));
     }
@@ -4514,6 +4527,8 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     });
 
     g_cls_nsdict = objc::register_class("NSDictionary", nsobj, sizeof(CFDictObj));
+    // Released with its pool only after CoreHaptics read it (core_haptics.cpp, the one place that vouches for one).
+    objc::set_owed_on_autorelease(g_cls_nsdict, true);
     objc::register_class_method(g_cls_nsdict, "dictionary", reinterpret_cast<objc::IMP>(&nsdict_cls_dict));
     objc::register_class_method(g_cls_nsdict, "dictionaryWithObjects:forKeys:count:",
         reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* cls, objc::SEL, void* const* vals, void* const* keys, uint64_t count) -> void* {
@@ -4541,16 +4556,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     // not answer it). Every Mac has that file and the runtime has no /System, so the standard contents - the version
     // the rest of the runtime reports (kern.osproductversion "15.5", kern.osversion "24F74",
     // -[NSProcessInfo operatingSystemVersion]) - are answered for it when the disk has no copy.
-    static constexpr char kSystemVersionPlist[] =
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
-        "<plist version=\"1.0\">\n<dict>\n"
-        "  <key>ProductBuildVersion</key><string>24F74</string>\n"
-        "  <key>ProductCopyright</key><string>1983-2025 Apple Inc.</string>\n"
-        "  <key>ProductName</key><string>macOS</string>\n"
-        "  <key>ProductUserVisibleVersion</key><string>15.5</string>\n"
-        "  <key>ProductVersion</key><string>15.5</string>\n"
-        "</dict>\n</plist>\n";
+    // The text is darwin::system_version_plist(); remap_darwin_path also serves it as a file.
     objc::register_class_method(g_cls_nsdict, "dictionaryWithContentsOfFile:",
         reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* cls, objc::SEL, void* path) -> void* {
             if (!path) return nullptr;
@@ -4560,7 +4566,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             bool synthetic = false;
             std::string bytes = read_file_bytes(darwin::remap_darwin_path(t.c_str()));
             if (bytes.empty() && standard) {
-                bytes = kSystemVersionPlist;
+                bytes = darwin::system_version_plist();
                 synthetic = true;
             }
             if (bytes.empty()) {
@@ -5175,10 +5181,17 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         }
         return l;
     }));
+    // -[NSView makeBackingLayer]: AppKit makes a new layer for a view that wants one. Here it is a CAMetalLayer (the
+    // only layer class, it covers the screen). SDL 3's GLES path (Astro Duel 2 on ANGLE) turns wantsLayer on and hands
+    // [view layer] to eglCreateWindowSurface: nil gave "Could not create GLES window surface".
     objc::register_method(g_cls_nsview, "makeBackingLayer", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* v, objc::SEL) -> void* {
         if (!v) return nullptr;
-        std::lock_guard lock(AppKitState::mtx());
-        return AppKitState::views()[v].layer;
+        {
+            std::lock_guard lock(AppKitState::mtx());
+            if (void* l = AppKitState::views()[v].layer) return l;
+        }
+        objc::ObjcClass* cls = objc::lookup_class("CAMetalLayer");
+        return cls ? objc::mlr_objc_msgSend(reinterpret_cast<objc::ObjcObject*>(cls), objc::register_selector("layer")) : nullptr;
     }));
     objc::register_method(g_cls_nsview, "window", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* v, objc::SEL) -> void* {
         if (!v) return AppKitState::main_window();
@@ -5277,7 +5290,11 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     }));
     g_cls_nscursor = objc::register_class("NSCursor", nsobj);
     g_cls_nsworkspace = objc::register_class("NSWorkspace", nsobj);
-    g_cls_cametallayer = objc::register_class("CAMetalLayer", nsobj);
+    // CAMetalLayer is a CALayer, as in QuartzCore: ANGLE's Metal back end (Astro Duel 2, SDL 3 GLES) takes a window
+    // only when [window isKindOfClass:[CALayer class]], and the loader would otherwise make CALayer a placeholder.
+    objc::ObjcClass* ca_layer = objc::lookup_class("CALayer");
+    if (!ca_layer) ca_layer = objc::register_class("CALayer", nsobj);
+    g_cls_cametallayer = objc::register_class("CAMetalLayer", ca_layer);
 
     // Additional ObjC classes from cyberpunk's 62 imports
     const char* extra_classes[] = {
@@ -6257,6 +6274,13 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         }));
         objc::register_method(item_cls, "setPreferredForwardBufferDuration:", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, double) {}));
         objc::register_method(item_cls, "isPlaybackLikelyToKeepUp", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> bool { return true; }));
+        // YES for a file on a Mac, and Unreal Engine 4 needs it for the normal speed too: without it the rates it supports
+        // are [0, 0) (FAvfMediaPlayer::GetSupportedRates), its facade refuses rate 1.0 and keeps 0, and then takes only
+        // the picture of this very moment from its queue. One picture missed in a long frame blocked the queue, and every
+        // later one stayed with its texture (Dead Island 2, logs 2026-12-20: 8 MiB a picture, 30 a second, up to 5.5 GiB).
+        objc::register_method(item_cls, "canPlayFastForward", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> bool { return true; }));
+        // Nothing is played backwards here.
+        objc::register_method(item_cls, "canPlayFastReverse", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> bool { return false; }));
         objc::register_method(player_cls, "currentItem", reinterpret_cast<objc::IMP>(+[](PlayerObj* p, objc::SEL) -> void* { return p ? p->item : nullptr; }));
         objc::register_method(player_cls, "play", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL) {
             MLR_AV_TRACE("-[AVPlayer play]");
@@ -7348,6 +7372,24 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     };
     reg_cf("___CFConstantStringClassReference", g_cls_nsstring);
     reg_cf("_kCFAllocatorDefault", &g_cf_allocator_default);
+    // SystemConfiguration: reqwest builds a dynamic store to query the guest's proxy settings.
+    // The guest has no configured proxies. Both Create and Copy return objects the caller releases.
+    for (const auto& [symbol, key] : std::initializer_list<std::pair<const char*, const char*>>{
+             {"_kSCDynamicStoreUseSessionKeys", "UseSessionKeys"},
+             {"_kSCPropNetProxiesHTTPEnable", "HTTPEnable"}, {"_kSCPropNetProxiesHTTPPort", "HTTPPort"},
+             {"_kSCPropNetProxiesHTTPProxy", "HTTPProxy"}, {"_kSCPropNetProxiesHTTPSEnable", "HTTPSEnable"},
+             {"_kSCPropNetProxiesHTTPSPort", "HTTPSPort"}, {"_kSCPropNetProxiesHTTPSProxy", "HTTPSProxy"}}) {
+        resolver.register_host_library_symbol("SystemConfiguration", symbol, new void*(framework_string_constant(key)));
+    }
+    resolver.register_host_library_symbol("SystemConfiguration", "_SCDynamicStoreCreateWithOptions",
+        reinterpret_cast<void*>(+[](void*, void*, void*, void*, void*) -> void* {
+            return cf_dict_create_mutable(nullptr, 0, nullptr, nullptr);
+        }));
+    resolver.register_host_library_symbol("SystemConfiguration", "_SCDynamicStoreCopyProxies",
+        reinterpret_cast<void*>(+[](void*) -> void* {
+            return cf_dict_create_mutable(nullptr, 0, nullptr, nullptr);
+        }));
+
     reg_cf("_kCFBooleanTrue", &g_cf_boolean_true_ptr);
     reg_cf("_kCFBooleanFalse", &g_cf_boolean_false_ptr);
     // The objects themselves: what a constant @YES / @NO literal (-fobjc-constant-literals) is bound to.

@@ -152,6 +152,7 @@ struct Opt {
     bool still = false;       // nothing moves
     uint16_t bad_half = 0;    // in frame 4, some pixels have this in one channel: a half, 0x7c00 = infinite, 0x7e00 = not a number
     int bad_channel = 0;
+    int bad_exposure = -1;    // in frame 4 the exposure texture holds this half (>= 0)
 };
 static constexpr uint32_t kBadAt[][2] = {{100, 60}, {320, 180}, {321, 180}, {500, 300}};
 struct Res { Pic last, before; double ms = 0; uint32_t npu_frames = 0; std::string npu_state; bool made = false; Pic low; };
@@ -178,7 +179,8 @@ static Res run(const Opt& o) {
         auto* c16 = static_cast<uint16_t*>(up.p);
         auto* df = reinterpret_cast<float*>(static_cast<char*>(up.p) + o_dep);
         auto* m16 = reinterpret_cast<uint16_t*>(static_cast<char*>(up.p) + o_mot);
-        reinterpret_cast<uint16_t*>(static_cast<char*>(up.p) + o_exp)[0] = half(1.f / o.gain);
+        reinterpret_cast<uint16_t*>(static_cast<char*>(up.p) + o_exp)[0] =
+            o.bad_exposure >= 0 && n == 4 ? uint16_t(o.bad_exposure) : half(1.f / o.gain);
         r.low.assign(size_t(o.rw) * o.rh * 3, 0.f);
 #pragma omp parallel for
         for (int y = 0; y < int(ih); y++) for (uint32_t x = 0; x < iw; x++) {
@@ -411,6 +413,22 @@ int main(int argc, char** argv) {
                         still ? "still" : "moving", ch, bad, first, most, off));
             }
         }
+    }
+    // The game's exposure may be unusable for a frame too: an engine that makes its targets anew hands over one it has not
+    // written yet, or one measured from a picture that was not there. The frames after it must be the picture again.
+    for (const int bad : {0x0000, 0x0001, 0x7bff, 0x7c00, 0x7e00, 0xfc00, 0xbc00}) {
+        Opt c;
+        c.gain = 8;
+        c.exposure_tex = true;
+        const Res clean = run(c);
+        Opt o = c;
+        o.bad_exposure = bad;
+        const Res b = run(o);
+        float most = 0, least = 1e9f;
+        for (const float v : b.last) { most = std::max(most, std::isfinite(v) ? std::fabs(v) : 1e9f); least = std::min(least, v); }
+        const double d = b.made ? psnr(b.last, clean.last) : 0.;
+        check(b.made && most < 3.f && d > 30., F("exposure 0x%04x for one frame: %.2f dB from the clean run 7 frames later, %.4g to %.4g",
+                                                 unsigned(bad), d, least, most));
     }
     if (argc > 1 && !std::strcmp(argv[1], "bad")) return g_bad != 0;
 

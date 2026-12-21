@@ -327,6 +327,10 @@ bool wait_for_surface() {
     return got;
 }
 
+// The game copied between a drawable and a texture of another format in a way that only a drawable of the layer's own
+// format can do right (blit_tex_to_tex): every later drawable is composited.
+std::atomic<bool> g_drawable_own_format{false};
+
 // Offscreen texture behind composited drawables (see MlrCAMetalDrawable::composite). One per layer size and
 // format: frames are ordered on the single queue and every composite ends with a barrier against all later
 // work, so the next frame's writes never overtake the previous frame's copy out of it.

@@ -97,6 +97,16 @@ class GameRecorder(private val activity: Activity, private val live: LiveSetting
         }
     }
 
+    private val hudCard = RecordedHud()
+
+    /**
+     * The HUD as it stands now into the video (the player can leave it out). After the HUD's own update: [card] is its view,
+     * [surface] the game's picture. The mark above is another view and never in the video.
+     */
+    fun showHud(card: View, surface: View) {
+        if (asked && state[0] == RECORDING) hudCard.send(card.takeIf { live.recordHud }, surface, state[5].toInt(), state[6].toInt())
+    }
+
     private fun finished(saved: Boolean, why: String) {
         val f = file
         if (saved && f != null) {
@@ -124,6 +134,7 @@ class GameRecorder(private val activity: Activity, private val live: LiveSetting
     }
 
     private companion object {
+        const val RECORDING = 2L
         const val SAVING = 3L
         const val REQUEST_MICROPHONE = 41
     }
